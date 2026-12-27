@@ -928,16 +928,6 @@ function recordNav({ cmd, parsed, args, operator, now, text }) {
     .run(newId("cmd"), cmd, `feishu:${operator}`, "feishu", JSON.stringify(args), text, parsed.key, now);
 }
 
-function legacyFormDeleted(rows, batch, form) {
-  const deleted = cardDeletedDrafts(rows);
-  if (!deleted.length) return deleted;
-  const ids = new Set([...batch.map((r) => r.publish_id), ...deleted.map((r) => r.publishId)]);
-  const fields = editFieldNames(rows.filter((r) => ids.has(r.publish_id)).map((r) => ({ publishId: r.publish_id, platform: r.platform })));
-  const submitted = new Set(fields.filter(({ title, body, at, visibility }) =>
-    [title, body, at, visibility].some((name) => name && Object.hasOwn(form, name))).map((r) => r.publishId));
-  return deleted.filter((r) => submitted.has(r.publishId));
-}
-
 async function handleNav({ cmd, parsed, args, evt, channel, binding, log, now, handlers }) {
   const done = { ok: true, message: "已处理。" };
   const gone = async (cutId) => {
@@ -975,17 +965,29 @@ async function handleNav({ cmd, parsed, args, evt, channel, binding, log, now, h
     const cutId = args.cutId;
     // 表单提交（publish.edit 带 cutId）：每条改动交给 publish.edit（平台规则、留痕都在命令里）。这里只校验格式。
     const { rows, batch, first } = loadCut(cutId);
-    const form = evt.form_value ?? {};
     const when = whenOf(args);
-    const rendered = Array.isArray(args.publishIds)
+    const hasPublishIds = Array.isArray(args.publishIds);
+    if (!hasPublishIds) {
+      // 旧表单没保留稿件编号，删除后不能再用当前行序解释旧字段。
+      const deleted = cardDeletedDrafts(rows);
+      if (deleted.length) {
+        const reasons = deletionLines(deleted).join("；");
+        const message = batch.length ? `${reasons}；这张卡片是旧的，没有保存，请在下面重新修改。` : `${reasons}，没有保存。`;
+        const card = renderEdit(cutId, { now, when, note: { error: true, text: message } });
+        await updateCard(channel, evt, card || buildCardResult({ title: first?.cut_title ?? "这支成片", lines: [message], groupName: groupNameOf(first?.group_id), ok: false }), log);
+        return { ok: false, message, deleted };
+      }
+    }
+    const form = evt.form_value ?? {};
+    const rendered = hasPublishIds
       ? args.publishIds.map((id) => rows.find((r) => r.publish_id === id)).filter(Boolean)
       : batch;
-    if (batch.length && Array.isArray(args.publishIds) && rendered.length !== args.publishIds.length) {
+    if (batch.length && hasPublishIds && rendered.length !== args.publishIds.length) {
       const message = "平台稿已经变了，请在刷新后的表单里重新修改。";
       await updateCard(channel, evt, renderEdit(cutId, { now, when, note: { error: true, text: message } }), log);
       return { ok: false, message };
     }
-    const deleted = Array.isArray(args.publishIds) ? cardDeletedDrafts(rendered) : legacyFormDeleted(rows, batch, form);
+    const deleted = hasPublishIds ? cardDeletedDrafts(rendered) : [];
     const notes = deletionLines(deleted);
     if (deleted.length && !rendered.some((r) => batch.includes(r))) {
       const message = `${notes.join("；")}，没有保存。`;

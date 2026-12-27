@@ -907,17 +907,20 @@ test("ACC-delete-05 旧飞书卡片撤销跳过和保存表单说明被删除的
       const [cutId] = f.cutIds;
       const deleted = kind === "没有删除稿" ? null : f.draft("bilibili");
       const live = kind === "只有删除稿" ? null : f.draft("xiaohongshu");
-      if (deleted) remove({ publishId: f.draft("douyin") });
+      const unrelated = deleted ? f.draft("douyin") : null;
+      if (unrelated) remove({ publishId: unrelated });
       const publishIds = [deleted, live].filter(Boolean);
       const undo = command === "publish.unskip";
+      const legacyOnlyDeleted = !undo && !live;
       if (undo) handlers["publish.skip"]({ cutId });
       const now = Date.now();
       const key = `old-${command}:${cutId}`;
-      const action = !undo && !live
+      const action = legacyOnlyDeleted
         ? { cmd: "card.save_edit", args: { cutId }, key, exp: now + 60e3 }
         : cardCallbackValue(command, undo ? { publishId: publishIds[0], publishIds } : { cutId, publishIds }, { key, now, ttlMs: 60e3 });
       if (deleted) remove({ publishId: deleted });
       const deletedBefore = deleted && row(deleted);
+      const before = legacyOnlyDeleted && [dump(), counts()];
       const operator = "offline-delete-test";
       const updates = [];
       const form = { ...(deleted ? { title_bilibili: "不能保存" } : {}), ...(live ? { title_xiaohongshu: "只改正常稿" } : {}) };
@@ -937,14 +940,23 @@ test("ACC-delete-05 旧飞书卡片撤销跳过和保存表单说明被删除的
       } else {
         assert.equal(result.ok, false);
         assert.doesNotMatch(card, /已经处理过|没有改动/);
-        if (!undo) assert.match(card, /没有保存/);
+        if (legacyOnlyDeleted) {
+          assert.match(result.message, /B站这条已经删除；抖音这条已经删除，没有保存/);
+          assert.match(card, /没有保存/);
+          assert.deepEqual([dump(), counts()], before);
+        }
       }
       if (deleted) {
-        assert.deepEqual(result.deleted, [{
+        const expected = [{
           publishId: deleted, platform: "bilibili", handle: store.getAccount(f.accounts.bilibili).handle, reason: "B站这条已经删除",
-        }]);
+        }];
+        if (legacyOnlyDeleted) expected.push({
+          publishId: unrelated,
+          platform: "douyin", handle: store.getAccount(f.accounts.douyin).handle, reason: "抖音这条已经删除",
+        });
+        assert.deepEqual(result.deleted, expected);
         assert.equal(card.split("B站这条已经删除").length - 1, 1);
-        assert.doesNotMatch(card, /抖音这条已经删除/);
+        assert.equal(card.includes("抖音这条已经删除"), legacyOnlyDeleted);
         assert.deepEqual(row(deleted), deletedBefore);
       } else {
         assert.doesNotMatch(card, /已经删除/);
@@ -952,6 +964,55 @@ test("ACC-delete-05 旧飞书卡片撤销跳过和保存表单说明被删除的
       }
     });
   }
+});
+
+test("ACC-delete-05 不带稿件编号的旧表单有删除稿时整张不保存", async (t) => {
+  const { cardActions } = await import("../src/cards.mjs");
+  for (const scenario of ["同平台第一条已删除", "已删 B 站稿后补了小红书", "没有删除稿"]) await t.test(scenario, async () => {
+    const f = fixture();
+    const [cutId] = f.cutIds;
+    const first = f.draft("bilibili");
+    let second;
+    const form = { title_bilibili: "旧表单里的第一条标题" };
+    if (scenario === "同平台第一条已删除") {
+      const groupId = store.addGroup({ name: `同平台组 ${seq}` }).id;
+      const accountId = store.addAccount({ platform: "bilibili", handle: `@second${seq}`, groupId }).id;
+      second = store.createPublish({ workId: f.workId, cutId, accountId }).id;
+      form.title_bilibili_2 = "旧表单里的第二条标题";
+    }
+    const now = Date.now();
+    const key = `legacy-form:${cutId}`;
+    const action = { cmd: "card.save_edit", args: { cutId }, key, exp: now + 60e3 };
+    const deleted = scenario !== "没有删除稿";
+    if (deleted) remove({ publishId: first });
+    if (scenario === "已删 B 站稿后补了小红书") second = f.draft("xiaohongshu");
+    const before = [dump(), counts()];
+    const titles = [first, second].filter(Boolean).map((id) => store.resolvePublishCopy(id).title);
+    const operator = "offline-delete-test";
+    const updates = [];
+    const result = await handleCardEvent({
+      evt: { action_value: action, operator_id: operator, message_id: key, form_value: form },
+      channel: { channel: "feishu", updateCard: async ({ messageId, card }) => { updates.push({ messageId, card }); } },
+      binding: { external_user_id: operator },
+      handlers, now,
+    });
+    assert.equal(updates.length, 1);
+    assert.equal(updates[0].messageId, key);
+    if (deleted) {
+      assert.equal(result.ok, false);
+      assert.match(result.message, /B站这条已经删除；这张卡片是旧的，没有保存，请在下面重新修改/);
+      assert.deepEqual(result.deleted.map(({ publishId }) => publishId), [first]);
+      assert.deepEqual([dump(), counts()], before);
+      assert.deepEqual([first, second].map((id) => store.resolvePublishCopy(id).title), titles);
+      const save = cardActions(updates[0].card).find(({ cmd }) => cmd === "publish.edit");
+      assert.deepEqual(save?.args.publishIds, [second]);
+      assert.match(JSON.stringify(updates[0].card), /请在下面重新修改/);
+    } else {
+      assert.deepEqual(result, { ok: true, message: "已处理。" });
+      assert.equal(store.resolvePublishCopy(first).title, form.title_bilibili);
+      assert.match(JSON.stringify(updates[0].card), /已改好 1 处/);
+    }
+  });
 });
 
 test("ACC-delete-05 整个作品删掉后，成片和作品的入口也说已经删除", async () => {

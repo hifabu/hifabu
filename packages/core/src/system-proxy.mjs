@@ -17,11 +17,13 @@ const INTERNET_SETTINGS = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\I
 const configs = new WeakMap();
 
 /** 只给 network-route.mjs 用：取出 configured 结果里的原始设置；不是本模块给出的对象返回 null。 */
-export const systemProxyConfig = (result) => configs.get(result) ?? null;
+export const systemProxyConfig = (result) => configs.get(result)?.config ?? null;
+/** 只给放行指纹使用。包含 PAC 地址等私有设置。 */
+export const systemProxyFingerprintInputs = (result) => configs.get(result)?.inputs ?? null;
 
-function result(status, reason = null, config = {}) {
+function result(status, reason = null, config = {}, inputs = null) {
   const out = Object.freeze({ status, reason });
-  configs.set(out, config);
+  configs.set(out, { config, inputs });
   return out;
 }
 
@@ -117,10 +119,10 @@ function failureReason(err) {
   return "command_failed";
 }
 
-function finish(config) {
+function finish(config, inputs) {
   const { https, other, socks, pac, autoDetect } = config;
   const any = https != null || other || socks != null || pac || autoDetect;
-  return any ? result("configured", null, config) : result("none");
+  return any ? result("configured", null, config, inputs) : result("none", null, {}, inputs);
 }
 
 // ---------------------------------------------------------------- macOS：scutil --proxy
@@ -149,15 +151,29 @@ function* readMac() {
   };
   const list = dict.ExceptionsList ?? [];
   if (!Array.isArray(list) || list.some((x) => typeof x !== "string")) throw malformed();
-  return finish({
+  const config = {
     https: endpoint("HTTPS"),
     other: enabled("HTTPEnable") || enabled("FTPEnable"), // 配了代理，但管不到 HTTPS
     socks: endpoint("SOCKS"),
     pac: enabled("ProxyAutoConfigEnable"),
     autoDetect: enabled("ProxyAutoDiscoveryEnable"),
     bypass: [...list, ...(enabled("ExcludeSimpleHostnames") ? ["<local>"] : [])],
+  };
+  const endpoints = ["HTTPS", "HTTP", "FTP", "SOCKS"].map((kind) => dict[`${kind}Enable`] === "1" ? [
+    typeof dict[`${kind}Proxy`] === "string" ? dict[`${kind}Proxy`].trim().toLowerCase() : null,
+    typeof dict[`${kind}Port`] === "string" ? dict[`${kind}Port`].replace(/^0+(?=\d+$)/, "") : null,
+    dict[`${kind}User`] ?? null,
+    dict[`${kind}Password`] ?? null,
+  ] : null);
+  return finish(config, {
+    endpoints,
+    pac: config.pac ? dict.ProxyAutoConfigURLString ?? "" : null,
+    autoDetect: config.autoDetect,
+    bypass: normalizedList(config.bypass),
   });
 }
+
+const normalizedList = (values) => [...new Set(values.map((value) => value.trim().toLowerCase()))].sort();
 
 /** scutil 的字典文本 → 对象。括号不配对、有认不出的行，都算损坏。 */
 function parseScutil(text) {
@@ -201,15 +217,24 @@ function* readWindows(env) {
   const enable = /^0x([01])$/.exec(values.get("proxyenable") ?? "");
   if (!enable) throw malformed();
   const isStatic = enable[1] === "1";
-  // 两处记录说法不一，不知道系统实际按哪个走。
-  if (isStatic !== Boolean(flags & 2)) throw new ReadProblem("inconsistent");
-
-  return finish({
-    ...(isStatic ? parseProxyServer(values.get("proxyserver") ?? "") : {}),
+  const flagsStatic = Boolean(flags & 2);
+  const server = values.get("proxyserver") ?? "";
+  const config = {
+    ...(isStatic ? parseProxyServer(server) : {}),
     pac: Boolean(flags & 4) || Boolean(values.get("autoconfigurl")),
     autoDetect: Boolean(flags & 8),
     bypass: (values.get("proxyoverride") ?? "").split(/[;\s]+/).filter(Boolean),
-  });
+  };
+  const inputs = {
+    isStatic, flagsStatic,
+    server: isStatic || flagsStatic ? server.split(/[;\s]+/).filter(Boolean).sort() : [],
+    pac: config.pac ? values.get("autoconfigurl") ?? "" : null,
+    autoDetect: config.autoDetect,
+    bypass: normalizedList(config.bypass),
+  };
+  // 保留固定选路的拒绝，同时给放行留出可比对的已读输入。
+  if (isStatic !== flagsStatic) return result("failed", "inconsistent", {}, inputs);
+  return finish(config, inputs);
 }
 
 /** reg query 的输出 → Map（名字转小写）。没有键名那一行就算损坏。 */

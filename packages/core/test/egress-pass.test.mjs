@@ -10,8 +10,10 @@ import { buildHandlers } from "../src/adapters.mjs";
 import { createCoreHandlers } from "../src/handlers.mjs";
 import { createRunner, queuePublish } from "../src/runner.mjs";
 import { publishClickLedger, publishSubmissionLedger } from "../src/publish-flow.mjs";
-import { resolveRoute } from "../src/network-route.mjs";
+import { legacyApiProxyFor, publishRouteFingerprints, resolveRoute } from "../src/network-route.mjs";
 import { readSystemProxy, readSystemProxySync } from "../src/system-proxy.mjs";
+import { proxyFor as youtubeProxyFor } from "../../adapter-youtube/src/proxy.mjs";
+import { proxyFor as tikTokProxyFor } from "../../adapter-tiktok-api/src/proxy.mjs";
 import { ADAPTER_SAMPLE_REQUESTS } from "../../driver-browser/test/fixtures/sample-requests.mjs";
 
 let home, db, group, domestic, overseas, now;
@@ -341,16 +343,17 @@ function fakeProxySettings(t) {
   // The system proxy is the only source for the fake TikTok browser and the
   // injected auto selector. Keep the developer machine's proxy out of the test.
   store.removeAccount(overseas);
-  const keys = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"].flatMap((key) => [key, key.toLowerCase()]);
-  const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  const keys = [
+    ...["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"].flatMap((key) => [key, key.toLowerCase()]),
+    "HIFABU_DOMESTIC_PROXY", "TIKTOK_API_BASE", "YOUTUBE_API_BASE", "GOOGLE_TOKEN_BASE",
+  ];
+  // Model distinct case variants even on Windows, where process.env aliases them.
+  const previous = process.env;
+  process.env = { ...previous };
   for (const key of keys) delete process.env[key];
-  t.after(() => {
-    for (const [key, value] of Object.entries(previous)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-  });
+  t.after(() => { process.env = previous; });
   let port = 54321;
+  let systemSettings;
   let reads = 0;
   const run = (command, args, options) => {
     assert.equal(command, "/usr/sbin/scutil");
@@ -359,15 +362,18 @@ function fakeProxySettings(t) {
     if (options.timeout != null) assert.ok(options.timeout > 0 && options.timeout <= 2000);
     reads++;
     if (port === null) throw Object.assign(new Error("read failed"), { code: "ETIMEDOUT" });
-    return `<dictionary> {\n  HTTPSEnable : 1\n  HTTPSPort : ${port}\n  HTTPSProxy : 127.0.0.1\n}\n`;
+    return `<dictionary> {\n${systemSettings ?? httpsSystemProxy(port)}\n}\n`;
   };
   const readSystem = () => readSystemProxySync({ platform: "darwin", run });
   return {
     switchTo: (value) => { port = value; }, readSystem, reads: () => reads,
+    setSystem: (settings) => { systemSettings = settings; },
     asyncRead: () => readSystemProxy({ platform: "darwin", run: async (...args) => run(...args) }),
     select: ({ salt }) => resolveRoute({ env: {}, system: readSystem(), hosts: ["www.tiktok.com"], salt }),
   };
 }
+
+const httpsSystemProxy = (port) => `HTTPSEnable : 1\nHTTPSPort : ${port}\nHTTPSProxy : 127.0.0.1`;
 
 const grantIntl = (readSystem) => egress.changePublishPass({
   groupId: group, line: "intl", action: "grant", confirmationCode: notice("intl").publishPass.code, readSystem,
@@ -606,3 +612,173 @@ test("ACC-egress-pass-01 同类一个账号登录后可再放行，另一个保�
   assert.equal(egress.publishPassIds().get(api), id);
   assert.equal(notice("intl").publishPass.label, "撤销放行");
 });
+
+const apiTargets = {
+  youtube: ["https://www.googleapis.com", "https://oauth2.googleapis.com"],
+  "tiktok-api": ["https://open.tiktokapis.com"],
+};
+const adapterProxyFor = { youtube: youtubeProxyFor, "tiktok-api": tikTokProxyFor };
+const localProxy = "http://127.0.0.1:54321";
+const newLocalProxy = "http://127.0.0.1:54322";
+const credentialProxy = "http://private-operator:private-first@127.0.0.1:54321";
+
+test("ACC-egress-pass-01 两个旧接口适配器的 proxyFor 与放行计算一致", () => {
+  const targets = [
+    ...Object.values(apiTargets).flat(), "https://uploads.example.test:444", "http://uploads.example.test",
+    "https://[::1]", "https://uploads.example.test.",
+  ];
+  const cases = [
+    {},
+    { HTTPS_PROXY: localProxy, https_proxy: newLocalProxy, no_proxy: "*" },
+    { HTTPS_PROXY: localProxy, https_proxy: newLocalProxy, NO_PROXY: "oauth2.googleapis.com", no_proxy: "*" },
+    { https_proxy: credentialProxy, no_proxy: "*.example.test:444, [::1]" },
+    { ALL_PROXY: "fallback.test:8080", HTTP_PROXY: "http-proxy.test:80" },
+    { HTTPS_PROXY: "http://[broken-first", HTTP_PROXY: newLocalProxy },
+    { HTTPS_PROXY: localProxy, NO_PROXY: ".example.test:0444,oauth2.googleapis.com" },
+  ];
+  for (const env of cases) {
+    for (const url of targets) {
+      const proxy = legacyApiProxyFor(url, env);
+      assert.equal(proxy, youtubeProxyFor(url, env));
+      assert.equal(proxy, tikTokProxyFor(url, env));
+    }
+  }
+});
+
+test("ACC-egress-pass-01 Windows 可比对已读取的 PAC 地址和互相冲突的代理设置", () => {
+  const settings = (url, enable, flags, proxy = "private-proxy.test:54321") => readSystemProxySync({
+    platform: "win32",
+    run: (_command, args) => args.includes("DefaultConnectionSettings")
+      ? `HKEY_CURRENT_USER\\Connections\n    DefaultConnectionSettings    REG_BINARY    0000000000000000${flags}000000\n`
+      : `HKEY_CURRENT_USER\\Internet Settings\n    ProxyEnable    REG_DWORD    ${enable}\n    ProxyServer    REG_SZ    ${proxy}\n    AutoConfigURL    REG_SZ    ${url}\n`,
+  });
+  const salt = "test-machine-route-salt";
+  const read = (system) => publishRouteFingerprints({ env: {}, system, salt }).account("tiktok");
+  const before = settings("https://private-pac.test/before", "0x0", "05");
+  const after = settings("https://private-pac.test/after", "0x0", "05");
+  assert.ok(read(before).legacy);
+  assert.notEqual(read(before).legacy, read(after).legacy);
+  const inconsistent = settings("", "0x1", "01");
+  const changed = settings("", "0x1", "01", "private-proxy.test:54322");
+  assert.equal(inconsistent.reason, "inconsistent");
+  assert.deepEqual(read(inconsistent).selected, null);
+  assert.ok(read(inconsistent).legacy);
+  assert.notEqual(read(inconsistent).legacy, read(changed).legacy);
+  assert.doesNotMatch(JSON.stringify([before, after, inconsistent, changed, read(before), read(changed)]),
+    /private-(?:pac|proxy)\.test|5432[12]/);
+});
+
+const pacSettings = (name) => `ProxyAutoConfigEnable : 1\nProxyAutoConfigURLString : https://private-pac.test/${name}`;
+const socksSettings = (port) => `SOCKSEnable : 1\nSOCKSPort : ${port}\nSOCKSProxy : private-socks.test`;
+const privateSystemProxy = (password) => [
+  httpsSystemProxy(54321), "HTTPSUser : private-operator", `HTTPSPassword : ${password}`,
+].join("\n");
+const partialSystemProxy = (port) => [
+  httpsSystemProxy(port), "ExceptionsList : <array> {", "0 : passport.bilibili.com", "}",
+].join("\n");
+const routeCases = [
+  { name: "YouTube OAuth 直连", platform: "youtube",
+    env: { HTTPS_PROXY: localProxy, NO_PROXY: "oauth2.googleapis.com" }, changedEnv: { HTTPS_PROXY: newLocalProxy } },
+  { name: "YouTube 两个目标都走代理", platform: "youtube",
+    env: { HTTPS_PROXY: localProxy }, changedEnv: { HTTPS_PROXY: newLocalProxy } },
+  { name: "YouTube 上传会话的 NO_PROXY", platform: "youtube",
+    env: { HTTPS_PROXY: localProxy }, changedEnv: { NO_PROXY: "uploads.example.test" } },
+  { name: "YouTube 损坏的接口地址", platform: "youtube",
+    env: { YOUTUBE_API_BASE: "https://[invalid-before" }, changedEnv: { YOUTUBE_API_BASE: "https://[invalid-after" } },
+  { name: "TikTok API 大写优先", platform: "tiktok-api",
+    env: { HTTPS_PROXY: localProxy, https_proxy: "http://ignored.test:8080" }, changedEnv: { HTTPS_PROXY: newLocalProxy },
+    unchangedEnv: { https_proxy: "http://ignored.test:8081" } },
+  { name: "TikTok API 认证代理只改端口", platform: "tiktok-api",
+    env: { HTTPS_PROXY: credentialProxy }, changedEnv: { HTTPS_PROXY: credentialProxy.replace("54321", "54322") } },
+  { name: "TikTok API 认证代理只改密码", platform: "tiktok-api",
+    env: { HTTPS_PROXY: credentialProxy }, changedEnv: { HTTPS_PROXY: credentialProxy.replace("private-first", "private-second") } },
+  { name: "TikTok API 只配 ALL_PROXY", platform: "tiktok-api",
+    env: { ALL_PROXY: localProxy }, changedEnv: { ALL_PROXY: newLocalProxy } },
+  { name: "TikTok API 代理地址写坏", platform: "tiktok-api",
+    env: { HTTPS_PROXY: "http://[broken-first" }, changedEnv: { HTTPS_PROXY: "http://[broken-second" } },
+  { name: "TikTok 网页 PAC", platform: "tiktok", system: pacSettings("first"), changedSystem: pacSettings("second") },
+  { name: "TikTok 网页 SOCKS", platform: "tiktok", system: socksSettings(54321), changedSystem: socksSettings(54322) },
+  { name: "TikTok 网页自动检测", platform: "tiktok",
+    system: "ProxyAutoDiscoveryEnable : 0", changedSystem: "ProxyAutoDiscoveryEnable : 1" },
+  { name: "TikTok 网页系统代理带认证", platform: "tiktok",
+    system: privateSystemProxy("private-first"), changedSystem: privateSystemProxy("private-second") },
+  { name: "biliup 例外只命中登录主机", platform: "bilibili",
+    system: partialSystemProxy(54321), changedSystem: partialSystemProxy(54322) },
+  { name: "biliup 冲突只改环境变量", platform: "bilibili", system: httpsSystemProxy(54323),
+    env: { HTTPS_PROXY: localProxy }, changedEnv: { HTTPS_PROXY: newLocalProxy } },
+  { name: "biliup 冲突只改系统设置", platform: "bilibili", system: httpsSystemProxy(54323),
+    env: { HTTPS_PROXY: localProxy }, changedSystem: httpsSystemProxy(54322) },
+];
+
+for (const { name, platform, env, system, changedEnv, changedSystem, unchangedEnv } of routeCases) {
+  for (const phase of ["probeNow", "claim", "beforeSubmit"]) {
+    for (const changed of [false, true]) {
+      test(`ACC-egress-pass-01/02 ${name} ${phase} ${changed ? "变更" : "走法相同"}`, async (t) => {
+        const proxy = fakeProxySettings(t);
+        const accountId = add(platform);
+        const line = egress.lineOf(platform);
+        const initialCountry = line === "intl" ? "US" : "CN";
+        const logs = [];
+        const recheck = (country) => egress.probeNow({
+          readSystem: proxy.readSystem, lines: egress.LINES.filter(({ key }) => key === line),
+          getText: async () => line === "intl" ? "8.8.8.8" : '{"code":0,"data":{"addr":"8.8.8.8"}}',
+          geo: { city: { lookup: () => country ? { country: { iso_code: country } } : null } },
+          log: (message) => logs.push(message),
+        });
+        Object.assign(process.env, env);
+        proxy.setSystem(system);
+        await recheck(initialCountry);
+        await recheck("JP");
+        const before = (await recheck(null)).result.lines[0];
+        assert.equal(before.ip, "8.8.8.8");
+        egress.changePublishPass({
+          groupId: group, line, action: "grant", confirmationCode: notice(line).publishPass.code, readSystem: proxy.readSystem,
+        });
+        const passId = egress.publishPassIds().get(accountId);
+        assert.ok(passId);
+        const row = queued(accountId);
+        const applySettings = () => {
+          Object.assign(process.env, changed ? changedEnv : unchangedEnv);
+          proxy.setSystem(changed ? changedSystem ?? system : system);
+        };
+        let submissions = 0;
+        const targets = apiTargets[platform];
+        const liveProxyChoices = () => targets?.map((target) => adapterProxyFor[platform](target));
+        const initialProxyChoices = liveProxyChoices();
+        const handlers = buildHandlers([{
+          platform, publish: targets ? "api" : "web", collect: "none", adapter: {
+            publish({ beforeSubmit }) {
+              if (phase === "beforeSubmit") applySettings();
+              beforeSubmit();
+              assert.deepEqual(liveProxyChoices(), initialProxyChoices);
+              submissions++;
+              return { id: "fake-submission", state: "published", visibility: "public", url: "https://example.test/one" };
+            },
+          },
+        }]);
+        const runner = createRunner({ handlers, readPassSystem: proxy.readSystem, now: () => now });
+        if (phase !== "beforeSubmit") applySettings();
+        if (phase === "probeNow") {
+          const after = (await recheck(null)).result.lines[0];
+          assert.equal(after.ip, before.ip);
+          assert.equal(egress.publishPassIds().get(accountId), changed ? undefined : passId);
+        }
+        assert.equal(await runner.tick(), changed && phase !== "beforeSubmit" ? 0 : 1);
+        assert.equal(submissions, changed ? 0 : 1);
+        assert.equal(store.getPublish(row.id).state, changed ? "queued" : "published");
+        assert.ok(egress.pausedAccountIds().includes(accountId));
+        assert.equal(egress.publishPassIds().get(accountId), changed ? undefined : passId);
+        const expired = events("egress.pass_expired");
+        assert.equal(expired.length, changed ? 1 : 0);
+        if (changed) {
+          assert.equal(expired[0].reason, "route_changed");
+          assert.ok(expired[0].accountIds.includes(accountId));
+          assert.deepEqual({ ...db.prepare("SELECT state, attempts FROM run WHERE id=?").get(row.runId) }, { state: "queued", attempts: 0 });
+          assert.equal(await runner.tick(), 0);
+        }
+        assert.doesNotMatch(JSON.stringify([view(), expired, logs]),
+          /127\.0\.0\.1|5432[123]|ignored\.test|private-(?:operator|first|second|pac|socks)|broken-first|broken-second/);
+      });
+    }
+  }
+}

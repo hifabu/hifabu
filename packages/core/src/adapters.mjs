@@ -142,7 +142,7 @@ export async function checkAccount(adapters, accountId, { now = Date.now, queued
       if (Number.isInteger(health.expiresAt)) patch.expires_at = health.expiresAt;
       if (health.state === "expired") {
         if (!hasLoginEvidence) return { accountId, state: account.state, detail: health.detail ?? null, skipped: true };
-        expireAccountLogin(accountId, { source: "check", at, checked: true, expected: account });
+        expireAccountLogin(accountId, { source: "check", at: now(), checked: true, expected: account });
       } else {
         recordAccountHealth(accountId, patch, now());
       }
@@ -164,7 +164,7 @@ export async function checkAccount(adapters, accountId, { now = Date.now, queued
       const paused = recordCheckPause(account, err, at);
       const error = paused ? new AdapterError("platform_reject", err.message, { cause: err }) : toAdapterError(err);
       if (error.code === "auth") {
-        expireAccountLogin(accountId, { source: "check", at, checked: true, expected: account, error });
+        expireAccountLogin(accountId, { source: "check", at: now(), checked: true, expected: account, error });
         if (tracked && hasLoginEvidence) recordLoginCheck(account, "expired", { at, trigger: why.trigger, publishId: why.publishId, wasOk });
       } else {
         markChecked();

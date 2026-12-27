@@ -129,6 +129,8 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
 .md:hover{background:var(--hover)}
 .md.today{font-weight:700;box-shadow:inset 0 0 0 1px var(--ctl)}
 .md[aria-pressed=true]{background:var(--ink);color:#fffffe;box-shadow:none}
+/* 今天又被选中：框缩进墨底里画，贴着边画会和白底混在一起。拖到它上面时仍用落点样式。 */
+.md.today[aria-pressed=true]:not(.drop){box-shadow:inset 0 0 0 2px var(--ink),inset 0 0 0 3px var(--ctl)}
 .md.drop{background:var(--hover);color:var(--ink);box-shadow:inset 0 0 0 2px var(--ink)}
 .dots{display:flex;gap:3px;height:7px}
 .dots i{box-sizing:border-box;width:7px;height:7px;border-radius:50%;background:var(--ink3)}

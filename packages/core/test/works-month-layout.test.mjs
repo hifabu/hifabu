@@ -1,8 +1,12 @@
 // 月视图（#688、#1216，ACC-layout-06）：宽屏七列月历，640px 及以下小月历加当天的作品（ACC-layout-17）；卡片先写作品名，再写时间和平台标志。
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import vm from "node:vm";
+import { browserReady, closeAllAccounts, openAccount } from "../../driver-browser/src/index.mjs";
 
 const WEB = new URL("../../web/public/", import.meta.url);
 const readWeb = (file) => readFileSync(new URL(file, WEB), "utf8");
@@ -224,4 +228,80 @@ test("ACC-layout-17 周视图不带小月历", async () => {
   const html = (await renderMonth([row("a", 12, 3, 10)], { hash: "#view=week" })).list();
   assert.doesNotMatch(html, /class="(?:mini|md|dayl)\b/);
   assert.match(html, /<div class="wk">[\s\S]*<div class="agenda">/);
+});
+
+// 默认选中的就是今天，两种样式得同时看得见：墨底，里面一圈今天的框。
+test("ACC-layout-17 样式：今天被选中时墨底里仍有今天的框，拖到上面时让位给落点样式", () => {
+  assert.match(readWeb("works.html"), /\n\.md\.today\[aria-pressed=true\]:not\(\.drop\)\{box-shadow:inset 0 0 0 2px var\(--ink\),inset 0 0 0 3px var\(--ctl\)\}/);
+});
+
+const skipBrowser = browserReady() ?? (process.env.CI === "true" ? "CI 不跑真浏览器用例（实例竞态）" : false);
+
+test("ACC-layout-17 今天被选中时墨底和今天的框同时生效，其他状态不变（真浏览器）", { skip: skipBrowser, timeout: 90e3 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), "vk-works-month-"));
+  const prevHome = process.env.HIFABU_HOME;
+  process.env.HIFABU_HOME = home;
+  const group = { id: "g1", name: "测试组" };
+  const server = createServer((req, res) => {
+    const path = req.url.split("?")[0];
+    if (path.startsWith("/api/")) {
+      const body = path === "/api/bootstrap" ? { current: group, groups: [group], accounts: [] }
+        : path === "/api/works" ? { group, works: [] }
+        : path === "/api/publishes" ? { rows: [], quota: [] } : {};
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(JSON.stringify(body));
+    }
+    const file = path === "/works" ? "works.html" : path.slice(1);
+    try {
+      const data = readFileSync(new URL(file, WEB));
+      const type = { html: "text/html; charset=utf-8", js: "text/javascript", css: "text/css" }[file.split(".").pop()];
+      res.writeHead(200, type ? { "content-type": type } : {});
+      res.end(data);
+    } catch {
+      res.writeHead(404).end();
+    }
+  });
+  let tab = null;
+  try {
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    tab = await openAccount({ accountId: `works-month-${process.pid}`, url: `http://127.0.0.1:${server.address().port}/works#view=month`, headless: true });
+    await tab.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 900, deviceScaleFactor: 1, mobile: false });
+    await tab.waitFor(`innerWidth === 390 && document.querySelector(".md.today[aria-pressed=true]")`, [], { timeout: 25e3, what: "小月历" });
+    // 期望值从 token 现算，不抄色值。
+    const look = `const look = (el) => { const s = getComputedStyle(el); return { bg: s.backgroundColor, shadow: s.boxShadow, weight: s.fontWeight }; };`;
+    const m = await tab.eval(`(() => {
+      ${look}
+      const probe = document.body.appendChild(document.createElement("i"));
+      const token = (name) => { probe.style.color = "var(" + name + ")"; return getComputedStyle(probe).color; };
+      const tokens = { ink: token("--ink"), ctl: token("--ctl") };
+      const today = document.querySelector(".md.today");
+      const both = look(today);
+      today.classList.add("drop");
+      const drop = look(today);
+      today.classList.remove("drop");
+      document.querySelector(".md:not(.today)").click();
+      return { tokens, both, drop };
+    })()`);
+    await tab.waitFor(`!!document.querySelector('.md.today[aria-pressed=false]')`, [], { timeout: 10e3, what: "选中另一天" });
+    Object.assign(m, await tab.eval(`(() => {
+      ${look}
+      return { today: look(document.querySelector(".md.today")), other: look(document.querySelector(".md[aria-pressed=true]")) };
+    })()`));
+    const { ink, ctl } = m.tokens;
+    assert.deepEqual(m.both, { bg: ink, shadow: `${ink} 0px 0px 0px 2px inset, ${ctl} 0px 0px 0px 3px inset`, weight: "700" });
+    assert.equal(m.drop.shadow, `${ink} 0px 0px 0px 2px inset`);
+    assert.notEqual(m.drop.bg, ink);
+    assert.equal(m.today.shadow, `${ctl} 0px 0px 0px 1px inset`, "今天没选中时照旧");
+    assert.notEqual(m.today.bg, ink);
+    assert.equal(m.other.bg, ink);
+    assert.equal(m.other.shadow, "none", "选中其他天照旧，没有框");
+  } finally {
+    await tab?.close?.().catch(() => {});
+    await closeAllAccounts({ shutdown: true });
+    server.closeAllConnections();
+    server.close();
+    if (prevHome === undefined) delete process.env.HIFABU_HOME;
+    else process.env.HIFABU_HOME = prevHome;
+    rmSync(home, { recursive: true, force: true });
+  }
 });

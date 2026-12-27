@@ -236,7 +236,7 @@ function findPublishedVideo(response, plan, clickedAt) {
   return matches.length === 1 ? matches[0] : null;
 }
 
-export async function publishFilledForm(tab, plan, { step, signal, recordClick, listTimeoutMs = 60e3 }) {
+export async function publishFilledForm(tab, plan, { step, signal, recordClick, beforeSubmit, listTimeoutMs = 60e3 }) {
   const point = await at(tab, `(R) => {
     const buttons = [...(R?.querySelectorAll('button') ?? [])].filter((e) => e.offsetParent && e.innerText.trim() === '发表');
     if (buttons.length !== 1) return null;
@@ -258,9 +258,15 @@ export async function publishFilledForm(tab, plan, { step, signal, recordClick, 
   try {
     signal?.throwIfAborted();
     step("点「发表」");
-    const clickedAt = recordClick();
+    let clickedAt = beforeSubmit ? null : recordClick();
     const read = async () => {
-      await tab.click(point, { beforePress: () => signal?.throwIfAborted() });
+      await tab.click(point, { beforePress: () => {
+        signal?.throwIfAborted();
+        if (beforeSubmit) {
+          beforeSubmit();
+          clickedAt = recordClick();
+        }
+      } });
       signal?.throwIfAborted();
       step("到「内容管理 → 视频」核对");
       const deadline = Date.now() + listTimeoutMs;

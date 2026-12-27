@@ -5418,6 +5418,15 @@ export const getEgressWaits = () => readMeta("egress.waits") ?? {};
 export const setEgressWaits = (map) => putMeta("egress.waits", map);
 const EGRESS_HOLDS = "egress.holds";
 const EGRESS_MEMBERSHIP = "egress.membership";
+const EGRESS_LOGINS = "egress.logins";
+export function markEgressLogin(accountId) {
+  withEgressWrite(() => {
+    if (!getAccount(accountId)) return;
+    const logins = readMeta(EGRESS_LOGINS) ?? {};
+    logins[accountId] = (logins[accountId] ?? 0) + 1;
+    putMeta(EGRESS_LOGINS, logins);
+  });
+}
 export const getEgressHolds = () => readMeta(EGRESS_HOLDS);
 export function setEgressHolds(map) {
   const previous = getEgressHolds() ?? {};
@@ -5443,17 +5452,19 @@ export const withEgressWrite = (fn) => inTransaction(fn, { immediate: true });
 export function egressRevision() {
   const state = getEgress();
   const membership = Object.values(readMeta(EGRESS_MEMBERSHIP) ?? {}).reduce((sum, n) => sum + n, 0);
-  return `${state?.sequence ?? ""}:${state?.at ?? ""}:${membership}`;
+  const logins = Object.values(readMeta(EGRESS_LOGINS) ?? {}).reduce((sum, n) => sum + n, 0);
+  return `${state?.sequence ?? ""}:${state?.at ?? ""}:${membership}:${logins}`;
 }
 
 export function getEgressSnapshot() {
-  const rows = open().prepare("SELECT key, value FROM meta WHERE key IN (?, ?, 'egress.state', 'egress.baselines', 'egress.waits')").all(EGRESS_HOLDS, EGRESS_MEMBERSHIP);
+  const rows = open().prepare("SELECT key, value FROM meta WHERE key IN (?, ?, ?, 'egress.state', 'egress.baselines', 'egress.waits')").all(EGRESS_HOLDS, EGRESS_MEMBERSHIP, EGRESS_LOGINS);
   const values = Object.fromEntries(rows.map(({ key, value }) => [key, JSON.parse(value)]));
   return {
     state: values["egress.state"],
     baselines: values["egress.baselines"] ?? {},
     waits: values["egress.waits"] ?? {},
     membership: values[EGRESS_MEMBERSHIP] ?? {},
+    logins: values[EGRESS_LOGINS] ?? {},
     holds: values[EGRESS_HOLDS],
   };
 }

@@ -9,6 +9,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID, createHash } from "node:crypto";
 import { eventForTransition, isKnownEvent } from "./events.mjs";
+import { publishClickLedger, publishSubmissionLedger, usesSubmissionLedger } from "./publish-flow.mjs";
 import { backfillTimeSource } from "./time-source.mjs";
 import { frozenDeliveryOverrides, migrateAccountPosts, migrateDouyinPauses, migratePublishedEditBases, migrateRemovedAccountDrafts, migrateShipinhaoDrafts, recordPublishedPost } from "./store.mjs";
 
@@ -399,6 +400,7 @@ export const WAITING_FOR_QUOTA_RESET = "waiting_for_quota_reset";
 export const SHIPINHAO_PUBLIC_RECONFIRM = "shipinhao_public_reconfirm";
 export const RESTORED_BY_OPERATOR = "restored_by_operator";
 export const TIKTOK_APP_RECONFIRM = "tiktok_app_credentials_changed";
+export const EGRESS_PASS_ENDED = "egress_pass_ended";
 
 export const PUBLISH_TRANSITIONS = {
   queued: ["auto_running", "draft_running", "notify_pending", "failed", "canceled", "blocked", "pending_confirm"],
@@ -419,7 +421,21 @@ export const PUBLISH_TRANSITIONS = {
   skipped: ["pending_confirm", "queued", "notify_pending", "canceled"],
 };
 
-export function transitionPublish(publishId, to, { reason = null, patch = {}, input, screenshot, checkedAttempt } = {}) {
+export function verifyEgressDeferral(row, lease) {
+  const conn = open();
+  const deny = () => Object.assign(new Error("当前任务的租约或投稿状态已变化，不能退回队列。"), { code: "egress_deferral_unsafe" });
+  if (!conn.isTransaction || !lease?.id || !["queued", "auto_running", "draft_running"].includes(row.state) ||
+      row.external_id != null || row.external_url != null || row.published_at != null || row.error_code === "result_unconfirmed") throw deny();
+  const owned = conn.prepare(`SELECT 1 FROM run WHERE id=? AND target_id=? AND kind='publish'
+     AND state='running' AND attempts=? AND heartbeat_at IS ? AND lease_until IS ?`)
+    .get(lease.id, row.id, lease.attempts, lease.heartbeat_at, lease.lease_until);
+  if (!owned) throw deny();
+  const platform = conn.prepare("SELECT platform FROM account WHERE id=?").get(row.account_id)?.platform;
+  if (!platform || (usesSubmissionLedger(platform) && publishSubmissionLedger(platform).hasPublishClick(row.id)) ||
+      (["douyin", "shipinhao"].includes(platform) && publishClickLedger(platform, platform).hasPublishClick(row.id))) throw deny();
+}
+
+export function transitionPublish(publishId, to, { reason = null, patch = {}, input, screenshot, egressLease, checkedAttempt } = {}) {
   const conn = open();
   const row = conn.prepare("SELECT * FROM publish WHERE id = ?").get(publishId);
   if (!row) throw new Error(`没有这条发布：${publishId}`);
@@ -436,6 +452,13 @@ export function transitionPublish(publishId, to, { reason = null, patch = {}, in
   }
   if (row.state === "auto_running" && (reason !== WAITING_FOR_QUOTA_RESET || row.error_code !== "quota" || row.external_id != null || row.published_at != null)) {
     allowed = transitions.filter((state) => state !== "queued");
+  }
+  if (to === "queued" && reason === EGRESS_PASS_ENDED) {
+    if (!["auto_running", "draft_running"].includes(row.state)) {
+      throw new Error(`非法状态迁移：${row.state} → ${to}（${reason}）`);
+    }
+    verifyEgressDeferral(row, egressLease);
+    allowed = [...allowed, "queued"];
   }
   if (row.state === "canceled" && reason !== RESTORED_BY_OPERATOR) allowed = [];
   if (!allowed.includes(to)) {

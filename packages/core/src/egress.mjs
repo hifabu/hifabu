@@ -15,13 +15,16 @@ import { readStateFile, retryFile } from "./atomic-file.mjs";
 
 import { closeSync, createReadStream, createWriteStream, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { BlockList, isIP } from "node:net";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
 import { emit, open, paths } from "./index.mjs";
 import * as store from "./store.mjs";
 import { readConfig } from "./config.mjs";
+import { publishRouteFingerprints } from "./network-route.mjs";
+import { loadRouteSalt } from "./route-salt.mjs";
+import * as systemProxy from "./system-proxy.mjs";
 
 // ---------------------------------------------------------------- 线路
 
@@ -479,6 +482,8 @@ export function geoDbNote(geo, { paused = false } = {}) {
 
 const activeAccounts = (groupId = null) => store.listAccounts({ groupId }).filter((a) => !a.removed_at);
 const HOLD_UNKNOWN_NOTE = "这次没查到位置，先继续暂停。查到当前位置后才能确认用新位置。";
+const PASS_NOTE = "位置仍查不到，发布已临时放行";
+const PASS_EFFECT = "现在查不到位置。继续后，已确认且到时间的稿件可能立即发出。发布机会继续检查，发现位置不同时再次暂停。";
 const knownCountry = (line) => Boolean(line?.countryCode && !line.error);
 
 /**
@@ -538,19 +543,25 @@ export function judge({ accounts, state, baselines, waits = {}, holds = {} }) {
 
 function egressHolds() {
   return store.initializeEgressHolds(() => {
-    const rows = judge({ accounts: activeAccounts(), state: store.getEgress(), baselines: store.getEgressBaselines() });
-    return Object.fromEntries(rows.filter((r) => r.paused).map((r) => [r.accountId, probeHold(r)]));
+    const state = store.getEgress();
+    const rows = judge({ accounts: activeAccounts(), state, baselines: store.getEgressBaselines() });
+    return Object.fromEntries(rows.filter((r) => r.paused).map((r) => [r.accountId, probeHold(r, null, lineResult(state, r.line))]));
   });
 }
 
-function probeHold(row, previous) {
+function probeHold(row, previous, line) {
   const current = row.now?.country ?? null;
   const baseline = row.baseline?.country ?? null;
-  const unchanged = previous && current !== null &&
+  const ip = line?.ip ?? previous?.ip ?? null;
+  const route = line?.routeFingerprint ?? previous?.route ?? null;
+  const unchanged = previous &&
     current === (previous.current === undefined ? previous.lastKnown?.country : previous.current) &&
-    (previous.baseline === undefined || baseline === previous.baseline);
+    (previous.baseline === undefined || baseline === previous.baseline) &&
+    // IP changes with a known country do not invalidate the existing new-place confirmation.
+    (current !== null || (ip === (previous.ip ?? null) && route === (previous.route ?? null))) &&
+    (current !== null || blockedPassLine(line) === Boolean(previous.blocked));
   return {
-    lastKnown: row.lastKnown, current, baseline,
+    lastKnown: row.lastKnown, current, baseline, ip, route, blocked: blockedPassLine(line),
     revision: unchanged ? (previous.revision ?? "legacy") : randomUUID(),
   };
 }
@@ -558,8 +569,144 @@ function probeHold(row, previous) {
 /** 队列和取样只看尚未解除的暂停。 */
 export const pausedAccountIds = () => Object.keys(egressHolds());
 
+// The records in SQLite describe the hold. Only this service can grant an exception.
+let serviceId = randomUUID();
+let serviceRevision = randomUUID();
+const publishPasses = new Map();
+const passVersions = new Map();
+const passProbeFences = new Map();
+let passRouteSalt;
+let passRevision = 0;
+const blockedPassLine = (line) => ["route_unknown", "route_conflict", "proxy_unavailable"].includes(line?.code);
+const lineResult = (state, line) => state?.lines?.find((item) => item.key === line);
+const scopeVersion = (groupId, line) => JSON.stringify([groupId, line]);
+const unknownRoutes = { legacy: null, selected: null };
+export const egressStatusRevision = () => `${store.egressRevision()}:${serviceRevision}:${passRevision}`;
+
+function updatePasses(accounts, line, granted) {
+  passRevision++;
+  for (const row of accounts) {
+    passVersions.set(scopeVersion(row.groupId, line), passRevision);
+    passVersions.set(scopeVersion(null, line), passRevision);
+    if (granted) publishPasses.set(row.accountId, row);
+    else publishPasses.delete(row.accountId);
+  }
+}
+
+function passEvent(accounts, line, type, payload) {
+  emit({ type: `egress.pass_${type}`, payload: {
+    line, accountIds: accounts.map(({ accountId }) => accountId), accountCount: accounts.length, ...payload,
+  } });
+}
+
+export function resetEgressPasses() {
+  const byLine = Map.groupBy(publishPasses.values(), (pass) => pass.line);
+  try {
+    for (const [line, passes] of byLine) passEvent(passes, line, "expired", { reason: "service_stopped" });
+  } finally {
+    publishPasses.clear();
+    passVersions.clear();
+    passProbeFences.clear();
+    passRouteSalt = undefined;
+    serviceId = randomUUID();
+    serviceRevision = randomUUID();
+    passRevision++;
+  }
+}
+
+function passBinding(snapshot, accountId) {
+  const hold = snapshot.holds?.[accountId];
+  return [hold?.revision, hold?.route, hold?.ip, snapshot.baselines[accountId]?.country, snapshot.logins[accountId] ?? 0];
+}
+
+function invalidPassReason(snapshot, pass) {
+  const { accountId, line, binding } = pass;
+  const latest = lineResult(snapshot.state, line);
+  const current = passBinding(snapshot, accountId);
+  if (knownCountry(latest)) return "location_known";
+  if (!snapshot.holds[accountId]) return "hold_removed";
+  if (pass.routeChanged) return "route_changed";
+  if (pass.observedBlocked !== blockedPassLine(latest) || binding[1] !== current[1] || binding[2] !== current[2]) return "route_changed";
+  if (binding[4] !== current[4]) return "login";
+  return JSON.stringify(binding) === JSON.stringify(current) ? null : "hold_changed";
+}
+
+function readPassRoutes(readSystem = systemProxy.readSystemProxySync) {
+  try {
+    if (!passRouteSalt && !open().isTransaction) passRouteSalt = loadRouteSalt();
+    if (!passRouteSalt) return null;
+    const env = { ...process.env };
+    return publishRouteFingerprints({ env, system: readSystem?.({ env }), salt: passRouteSalt, config: readConfig() });
+  } catch {
+    return null;
+  }
+}
+
+const routesFor = (routes, platform) => routes?.account(platform) ?? unknownRoutes;
+const routeChanged = (pass, before, after) =>
+  before.legacy !== after.legacy || (pass.selectedRouteChecked && before.selected !== after.selected);
+
+// Eligibility changes immediately. If the adapter guard is inside the submission write
+// transaction, the runner records the expiration after that transaction unwinds.
+export function refreshPublishPassRoutes({ accountIds, readSystem } = {}) {
+  const all = [...publishPasses.values()];
+  const scopes = accountIds && new Set([...accountIds].map((id) => publishPasses.get(id)).filter(Boolean)
+    .map(({ groupId, line }) => scopeVersion(groupId, line)));
+  const passes = scopes ? all.filter(({ groupId, line }) => scopes.has(scopeVersion(groupId, line))) : all;
+  if (!passes.length) return null;
+  const routes = readPassRoutes(readSystem);
+  for (const pass of passes) {
+    if (routeChanged(pass, pass.routes, routesFor(routes, pass.platform))) pass.routeChanged = true;
+  }
+  publishPassIds();
+  return routes;
+}
+
+/** Compare the route the adapter actually selected with the authorization snapshot. */
+export function checkSelectedPassRoute(accountId, passId, fingerprint) {
+  const pass = publishPasses.get(accountId);
+  if (!pass || pass.id !== passId) return false;
+  pass.selectedRouteChecked = true;
+  if (fingerprint !== pass.routes.selected) pass.routeChanged = true;
+  return publishPassIds().get(accountId) === passId;
+}
+
+function prunePasses(snapshot, { record = true } = {}) {
+  const checks = [...publishPasses.values()].map((pass) => ({
+    pass, reason: invalidPassReason(snapshot, pass), scope: scopeVersion(pass.groupId, pass.line),
+  }));
+  const changedRoutes = new Set(checks.filter(({ reason }) => reason === "route_changed").map(({ scope }) => scope));
+  const expired = new Map();
+  const valid = [];
+  for (const { pass, reason, scope } of checks) {
+    const changed = changedRoutes.has(scope);
+    if (!changed && !reason) {
+      valid.push(pass);
+    } else if (record) {
+      const batchKey = changed ? scope : JSON.stringify([pass.id, reason]);
+      if (!expired.has(batchKey)) expired.set(batchKey, { passes: [], line: pass.line, reason: changed ? "route_changed" : reason });
+      expired.get(batchKey).passes.push(pass);
+    }
+  }
+  for (const { passes, line, reason } of expired.values()) {
+    const message = reason === "route_changed" ? `发布线路已改变或查不到，${passes.length} 个账号的临时放行已失效。` : undefined;
+    passEvent(passes, line, "expired", { reason, ...(message && { message }) });
+    updatePasses(passes, line, false);
+  }
+  return valid;
+}
+
+/** The runner uses the grant ID again at the actual submission boundary. */
+export function publishPassIds() {
+  if (!publishPasses.size) return new Map();
+  egressHolds();
+  const snapshot = store.getEgressSnapshot();
+  return new Map(prunePasses(snapshot, { record: !open().isTransaction })
+    .map((pass) => [pass.accountId, pass.id]));
+}
+
 /** 在同一个写事务中记探测、基线、暂停和事件。 */
-function applyProbe(result, { holds, sequence, logins = new Map() }) {
+function applyProbe(result, { holds, sequence, logins = new Map(), changedLines = [] }) {
   const previous = store.getEgress();
   const stale = sequence != null && previous?.sequence != null
     ? sequence <= previous.sequence
@@ -567,6 +714,17 @@ function applyProbe(result, { holds, sequence, logins = new Map() }) {
   const before = new Set(Object.keys(holds));
   if (stale) {
     return { paused: [...before], resumed: [], adopted: [], loginBaselines: new Map(), stale: true };
+  }
+  const diagnostics = probeDiagnostics.get(result) ?? [];
+  const staleLines = new Set(changedLines);
+  if (sequence != null) for (const [line, fence] of passProbeFences) if (sequence <= fence) staleLines.add(line);
+  if (staleLines.size) {
+    // Neither a previous route nor a probe started before the grant can change the hold.
+    const keys = new Set([...result.lines.map((line) => line.key), ...staleLines]);
+    result = {
+      ...result,
+      lines: [...keys].map((line) => lineResult(staleLines.has(line) ? previous : result, line)).filter(Boolean),
+    };
   }
   const accounts = activeAccounts();
   const baselines = store.getEgressBaselines();
@@ -591,7 +749,7 @@ function applyProbe(result, { holds, sequence, logins = new Map() }) {
   const restored = rows.filter((r) => before.has(r.accountId) && !r.locationUnknown && r.now.country === r.baseline?.country);
   for (const r of restored) delete waits[r.accountId];
   if (loginBaselines.size || restored.length) store.setEgressWaits(waits);
-  store.setEgressHolds(Object.fromEntries(paused.map((r) => [r.accountId, probeHold(r, holds[r.accountId])])));
+  store.setEgressHolds(Object.fromEntries(paused.map((r) => [r.accountId, probeHold(r, holds[r.accountId], lineResult(result, r.line))])));
 
   const probeKey = sequence ?? result.at;
   for (const r of paused.filter((p) => !before.has(p.accountId))) {
@@ -610,7 +768,6 @@ function applyProbe(result, { holds, sequence, logins = new Map() }) {
       dedupeKey: `egress.restored:${r.accountId}:${result.at}:${probeKey}`,
     });
   }
-  const diagnostics = probeDiagnostics.get(result) ?? [];
   for (const line of result.lines.filter((l) => l.error)) {
     emit({
       type: "egress.probe_failed",
@@ -633,9 +790,12 @@ function applyProbe(result, { holds, sequence, logins = new Map() }) {
 
 const probeListeners = new Set();
 
-function commitProbe(result, { sequence, logins } = {}) {
-  const outcome = store.withEgressWrite(() => applyProbe(result, { holds: egressHolds(), sequence, logins }));
-  if (!outcome.stale) for (const listener of probeListeners) listener(result.at);
+function commitProbe(result, { sequence, logins, changedLines } = {}) {
+  const outcome = store.withEgressWrite(() => applyProbe(result, { holds: egressHolds(), sequence, logins, changedLines }));
+  if (!outcome.stale) {
+    if (publishPasses.size) prunePasses(store.getEgressSnapshot());
+    for (const listener of probeListeners) listener(result.at);
+  }
   return outcome;
 }
 
@@ -673,6 +833,11 @@ function recordLoginBaseline(account, result, at, holds, baselines, waits) {
 export async function recordLogin(accountId, { at = Date.now(), ...options } = {}) {
   const account = store.getAccount(accountId);
   if (!account || account.removed_at) return { baseline: null };
+  store.markEgressLogin(accountId);
+  if (publishPasses.size) {
+    egressHolds();
+    prunePasses(store.getEgressSnapshot());
+  }
   const { loginBaselines } = await runProbe(options, [accountId, at]);
   return { baseline: loginBaselines.get(accountId) ?? null };
 }
@@ -680,8 +845,8 @@ export async function recordLogin(accountId, { at = Date.now(), ...options } = {
 let deviceProbe = null;
 
 // Timer, login and manual commands share an in-progress device probe.
-function runProbe(options, login = null) {
-  const shared = Object.keys(options).length === 0;
+function runProbe({ readSystem, ...options }, login = null) {
+  const shared = !readSystem && Object.keys(options).length === 0;
   if (shared && deviceProbe) {
     if (login) deviceProbe.logins.set(...login);
     return deviceProbe.promise;
@@ -690,8 +855,25 @@ function runProbe(options, login = null) {
   const sequence = store.nextEgressProbeSequence();
   const logins = new Map(login ? [login] : []);
   const startedAt = Date.now();
+  const routes = refreshPublishPassRoutes({ readSystem });
+  const watched = [...publishPasses.values()];
   const promise = probeEgress({ now: startedAt, ...options })
-    .then((result) => ({ result, ...commitProbe(result, { sequence, logins }) }))
+    .then((result) => {
+      const changedLines = new Set();
+      if (watched.length) {
+        const current = readPassRoutes(readSystem);
+        for (const pass of watched) {
+          if (!routeChanged(pass, routesFor(routes, pass.platform), routesFor(current, pass.platform))) continue;
+          changedLines.add(pass.line);
+          if (publishPasses.get(pass.accountId)?.id === pass.id) pass.routeChanged = true;
+        }
+      }
+      const outcome = commitProbe(result, { sequence, logins, changedLines });
+      const lines = routes ? result.lines.map((item) => ({
+        ...item, routeFingerprint: routes.probe(item.echo ?? LINES.find((line) => line.key === item.key)?.echo),
+      })) : result.lines;
+      return { result: { ...result, lines }, ...outcome };
+    })
     .finally(() => { if (shared) deviceProbe = null; });
   if (shared) deviceProbe = { logins, promise, startedAt };
   return promise;
@@ -703,21 +885,89 @@ export async function probeNow(options = {}) {
   return { result, paused, resumed, adopted };
 }
 
+function scopedMembership(snapshot, groupId, line) {
+  return Object.entries(snapshot.membership).filter(([key]) => {
+    const [group, platform] = JSON.parse(key);
+    return group === groupId && (!line || lineOf(platform) === line);
+  }).sort(([a], [b]) => a.localeCompare(b));
+}
+
 function confirmationFor(snapshot, rows, { groupId, accountId = null, line = null }) {
   if (!rows.length || rows.some((r) => r.locationUnknown)) return null;
   const targets = rows.map((r) => [
     r.accountId, r.baseline.country, r.now.country, snapshot.holds[r.accountId]?.revision ?? "legacy",
   ]).sort(([a], [b]) => a.localeCompare(b));
-  const membership = accountId ? [] : Object.entries(snapshot.membership).filter(([key]) => {
-    const [group, platform] = JSON.parse(key);
-    return group === groupId && (!line || lineOf(platform) === line);
-  }).sort(([a], [b]) => a.localeCompare(b));
+  const membership = accountId ? [] : scopedMembership(snapshot, groupId, line);
   const digest = createHash("sha256").update(JSON.stringify([groupId, accountId, line, targets, membership])).digest("base64url");
   return `eg1_${digest}`;
 }
 
 function pausedRows(rows, { accountId = null, line = null }) {
   return rows.filter((r) => (!accountId || r.accountId === accountId) && (!line || r.line === line));
+}
+
+function passConfirmation(snapshot, paused, { groupId, line, action }) {
+  const unknown = pausedRows(paused, { line }).filter((row) => row.locationUnknown && snapshot.holds[row.accountId]);
+  const accounts = unknown.filter((row) => publishPasses.has(row.accountId) === (action === "revoke"));
+  const targets = unknown.map(({ accountId }) => [
+    accountId, passBinding(snapshot, accountId), publishPasses.get(accountId)?.id,
+  ]).sort(([a], [b]) => a.localeCompare(b));
+  const version = passVersions.get(scopeVersion(groupId, line)) ?? 0;
+  const digest = accounts.length && createHmac("sha256", serviceId).update(JSON.stringify([
+    groupId, line, action, version, targets, scopedMembership(snapshot, groupId, line),
+  ])).digest("base64url");
+  return {
+    code: digest ? `egp1_${digest}` : null,
+    accounts,
+    effect: action === "revoke" ? "撤销后，位置仍查不到的账号会暂停发布。" : PASS_EFFECT,
+  };
+}
+
+function withPassStatus(row) {
+  if (!publishPasses.has(row.accountId)) return row;
+  return { ...row, publishPass: true, note: PASS_NOTE };
+}
+
+export function changePublishPass({ groupId = null, line, action, confirmationCode, preview = false, readSystem } = {}) {
+  const result = store.withEgressWrite(() => {
+    egressHolds();
+    const snapshot = store.getEgressSnapshot();
+    prunePasses(snapshot);
+    const rows = judge({ accounts: activeAccounts(groupId), ...snapshot }).filter((row) => row.paused);
+    const confirmation = passConfirmation(snapshot, rows, { groupId, line, action });
+    if (!["grant", "revoke"].includes(action) || !LINES.some((item) => item.key === line) ||
+        (!preview && (!confirmation.code || confirmation.code !== confirmationCode))) {
+      const code = "egress_pass_stale";
+      const message = "待处理的位置或账号已变化，请刷新后再试。";
+      emit({ type: "egress.probe_failed", severity: "warn", payload: { action, code, message } });
+      return { code, message };
+    }
+    if (preview) return { confirmation: { ...confirmation, accounts: confirmation.accounts.map(withPassStatus) } };
+    const affected = confirmation.accounts.map(({ accountId, platform }) => ({
+      accountId, platform, groupId: store.getAccount(accountId).group_id,
+    }));
+    const grant = action === "grant";
+    // Allocate the identifiers here. Install the grants only after the write commits.
+    const id = grant ? randomUUID() : null;
+    const records = affected.map((row) => ({
+      ...row, line, id, binding: passBinding(snapshot, row.accountId),
+      observedBlocked: blockedPassLine(lineResult(snapshot.state, line)),
+    }));
+    const type = grant ? "granted" : "revoked";
+    const fence = grant ? store.nextEgressProbeSequence() : null;
+    passEvent(records, line, type);
+    return { records, type, fence };
+  });
+  if (result.code) throw Object.assign(new Error(result.message), { code: result.code });
+  if (preview) return result;
+  const { records, type, fence } = result;
+  if (fence !== null) {
+    const routes = readPassRoutes(readSystem);
+    for (const record of records) record.routes = routesFor(routes, record.platform);
+    passProbeFences.set(line, fence);
+  }
+  updatePasses(records, line, type === "granted");
+  return { [type]: records.map((row) => row.accountId) };
 }
 
 function locationNotices(snapshot, paused, groupId) {
@@ -727,6 +977,9 @@ function locationNotices(snapshot, paused, groupId) {
     if (!rows.length) return [];
     const domestic = line === "cn";
     const unknown = rows.some((r) => r.locationUnknown);
+    const passing = rows.filter((r) => r.publishPass).length;
+    const action = passing === rows.length ? "revoke" : "grant";
+    const pass = unknown ? passConfirmation(snapshot, rows, { groupId, line, action }) : null;
     const last = rows.find((r) => r.lastKnown)?.lastKnown;
     const current = unknown
       ? `现在查不到${last ? `，上次在${place(last)}` : ""}`
@@ -737,13 +990,18 @@ function locationNotices(snapshot, paused, groupId) {
     })) : [];
     return [{
       line,
-      title: `${domestic ? "国内" : "海外"}平台先停发：${current}${usual.size === 1 ? `，平时在${[...usual][0]}` : ""}`,
+      title: `${domestic ? "国内" : "海外"}平台${passing ? `：${PASS_NOTE}（${passing} 个账号）` : `先停发：${current}`}${usual.size === 1 ? `，平时在${[...usual][0]}` : ""}`,
       detail: (domestic ? "如果开着 VPN 或代理，关掉就行。" : "如果换了代理线路，切回原来的线路就行。") +
         "发布机会每分钟检查一次，确认位置恢复后自动接着发，已确认的稿不会丢。",
-      reason: unknown ? HOLD_UNKNOWN_NOTE : null,
+      reason: unknown && !passing ? HOLD_UNKNOWN_NOTE : null,
       accountPlaces,
       confirmationCode: confirmationFor(snapshot, rows, { groupId, line }),
       consequence: unknown ? null : `以后把${place(rows[0].now)}当作这 ${rows.length} 个账号平时的位置，并恢复发布。如果其实开着代理，平台会看到账号突然换了国家，有被处罚的风险。`,
+      ...(pass?.code && { publishPass: {
+        action, code: pass.code,
+        detail: `${passing && last ? `上次在${place(last)}。` : ""}涉及 ${pass.accounts.length} 个账号。${pass.effect}`,
+        label: action === "revoke" ? "撤销放行" : "仍然接着发",
+      } }),
     }];
   });
 }
@@ -752,9 +1010,10 @@ function locationNotices(snapshot, paused, groupId) {
 export function view({ groupId = null, accountId = null, line = null } = {}) {
   egressHolds();
   const snapshot = store.getEgressSnapshot();
+  prunePasses(snapshot);
   const { state } = snapshot;
   const geo = geoDbStatus();
-  const accounts = judge({ accounts: activeAccounts(groupId), ...snapshot });
+  const accounts = judge({ accounts: activeAccounts(groupId), ...snapshot }).map(withPassStatus);
   const paused = accounts.filter((a) => a.paused);
   const confirmationTargets = pausedRows(paused, { accountId, line });
   const lines = (state?.lines ?? []).map((l) => ({
@@ -762,7 +1021,7 @@ export function view({ groupId = null, accountId = null, line = null } = {}) {
     ...(l.error ? { error: probeErrorText(l.code) } : {}),
     place: placeText(l),
   }));
-  const notes = paused.some((a) => a.locationUnknown) ? [HOLD_UNKNOWN_NOTE] : [];
+  const notes = [...new Set(paused.filter((a) => a.locationUnknown).map((a) => a.note))];
   const geoNote = geoDbNote(geo, { paused: paused.length > 0 });
   if (geoNote) notes.push(geoNote);
   for (const l of lines) if (l.error) notes.push(`${l.label}：${l.error}`);
@@ -797,6 +1056,7 @@ export function acceptNewPlace({ groupId = null, accountId = null, line = null, 
   const result = store.withEgressWrite(() => {
     const holds = egressHolds();
     const snapshot = store.getEgressSnapshot();
+    prunePasses(snapshot);
     const rows = pausedRows(judge({ accounts: activeAccounts(groupId), ...snapshot }).filter((r) => r.paused), { accountId, line });
     const expected = confirmationFor(snapshot, rows, { groupId, accountId, line });
     const failure = !confirmationCode
@@ -804,7 +1064,8 @@ export function acceptNewPlace({ groupId = null, accountId = null, line = null, 
       : confirm !== true
         ? ["egress_accept_confirmation_required", "继续用新位置要再确认一次。"]
         : rows.some((r) => r.locationUnknown)
-          ? ["egress_accept_location_unknown", HOLD_UNKNOWN_NOTE]
+          ? ["egress_accept_location_unknown", rows.some((r) => publishPasses.has(r.accountId))
+            ? `${PASS_NOTE}。查到当前位置后才能确认用新位置。` : HOLD_UNKNOWN_NOTE]
           : expected !== confirmationCode
             ? ["egress_accept_stale", "待确认的位置或账号已变化，请重新确认。"]
             : null;

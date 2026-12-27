@@ -717,7 +717,7 @@ window.VKPanel = function createPanel(state) {
     const g = VK.current?.();
     VK.request(`/api/egress${g ? `?group=${encodeURIComponent(g.id)}` : ""}`)
       .then((d) => {
-        const next = new Set((d.paused ?? []).map((a) => a.platform));
+        const next = new Set((d.paused ?? []).filter((a) => !a.publishPass).map((a) => a.platform));
         if ([...next].sort().join() !== [...pausedPf].sort().join()) { pausedPf = next; ctx?.render(); }
       })
       .catch(() => {});

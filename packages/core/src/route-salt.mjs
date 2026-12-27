@@ -36,7 +36,7 @@ function readSalt(file) {
   }
 }
 
-/** Read or initialize the publishing machine's salt. Only the auto route selector calls this. */
+/** Read or initialize the salt shared by fixed submission routes and temporary publish passes. */
 export function loadRouteSalt() {
   try {
     return submissionTransaction(() => {

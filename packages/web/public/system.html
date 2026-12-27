@@ -1041,8 +1041,11 @@
       const places = item.accountPlaces.map((a) => `<p class="sub">${esc(labelOf(a.platform))} ${esc(a.handle)}平时在${esc(a.place)}</p>`).join("");
       const words = `<b>${esc(item.title)}</b>${places}<p class="sub">${esc(item.detail)}</p>` +
         (item.reason ? `<p class="sub">${esc(item.reason)}</p>` : "") +
+        (item.publishPass ? `<p class="sub">${esc(item.publishPass.detail)}</p>` : "") +
         (confirming ? `<p class="sub">${esc(item.consequence)}</p>` : "");
-      return notice("wait", words, confirming
+      return notice("wait", words, item.publishPass
+        ? button(item.publishPass.action === "grant" ? "pass" : "revoke", item.publishPass.label)
+        : confirming
         ? button("back", "取消", false, "link") + button("stay-ok", "继续用新位置")
         : button("stay", "是我换了地方", !item.confirmationCode));
     }).join("");
@@ -1086,6 +1089,11 @@
       if (action === "stay-ok") {
         ui.egress = await post("/api/egress/accept", { group: VK.current()?.id, confirm: true, line, confirmationCode });
         toast("已把新位置设为平时的位置");
+      } else if (action === "pass" || action === "revoke") {
+        const pass = item?.publishPass;
+        if (!pass || action !== (pass.action === "grant" ? "pass" : "revoke")) return;
+        ui.egress = await post(`/api/egress/${action}`, { group: VK.current()?.id, line, confirmationCode: pass.code });
+        toast(action === "pass" ? "位置仍查不到，发布已临时放行" : "已撤销临时放行");
       } else if (action === "geodb") {
         const result = await post("/api/egress/geodb", { group: VK.current()?.id });
         toast(result.started ? "开始重新下载了" : "已经在下载了，不用重复点");
@@ -1097,6 +1105,7 @@
       ui.ipBusy = false;
       draw();
       await refresh();
+      await window.VKShell.refreshHealth?.();
     }
   }
 
@@ -1114,7 +1123,9 @@
         if (group !== VK.current()?.id || previous !== ui.egress || ui.ipBusy) return;
         revision = egressRevision;
         ui.egress = data;
-        if (JSON.stringify(previous?.notices) !== JSON.stringify(data.notices) || ui.tab === "devices") draw();
+        const noticeChanged = JSON.stringify(previous?.notices) !== JSON.stringify(data.notices);
+        if (noticeChanged || ui.tab === "devices") draw();
+        if (noticeChanged) await window.VKShell.refreshHealth?.();
       } catch {
         // 下一帧重新读取位置。
       } finally {

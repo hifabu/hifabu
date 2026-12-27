@@ -14,7 +14,7 @@ import { getBinding, getFeishuSettings, getFeishuDelivery, currentGroup, listAcc
 import { copyLabel, copyPlatformOf } from "./plan-rules.mjs";
 import { withBaselines } from "./baseline.mjs";
 import { LOGIN_TRACKED } from "./scheduler.mjs";
-import { pausedAccountIds, view as egressView } from "./egress.mjs";
+import { view as egressView } from "./egress.mjs";
 import { relayArrivalMessage } from "./events.mjs";
 
 /** 1 小时内采集算「新鲜」；超过 24 小时仍未采集算「坏掉」。与总览页的 5/8 口径一致。 */
@@ -620,8 +620,8 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
     `SELECT DISTINCT p.value AS id FROM event e, json_each(e.payload_json, '$.published') p
       WHERE e.publish_id IS NULL AND e.type = 'work.settled'`,
   ).all().map((row) => row.id));
-  // 出口位置变了的账号（#310）：它们的平台稿照常保留，只是不会被领取；页面据 paused 写「暂停中」。
-  const pausedSet = new Set(pausedAccountIds());
+  const where = egressView({ groupId });
+  const pausedSet = new Set(where.paused.filter((a) => !a.publishPass).map((a) => a.accountId));
   const item = (r) => ({
     ...baseItem(r),
     ...shownTime({ ...r, scheduled_at: r.scheduledAt, account_id: r.accountId }, now),
@@ -731,7 +731,6 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
       text: `${loginPlatformLabel(a.platform)}要重新扫码`,
     }));
 
-  const where = egressView({ groupId });
   return {
     group: scope ? { id: scope.id, name: scope.name } : null,
     awaiting,
@@ -746,7 +745,8 @@ export function buildToday({ groupId = null, now = Date.now() } = {}) {
       pausedCount: where.pausedCount,
       waitingCount: where.waitingCount,
       place: where.lines.find((l) => l.countryCode && !l.error)?.place ?? null,
-      note: where.paused.find((a) => a.locationUnknown)?.note ?? null,
+      note: where.paused.find((a) => a.publishPass)?.note ?? where.paused.find((a) => a.locationUnknown)?.note ?? null,
+      notices: where.notices,
     },
     scheduled,
     waitingForLogin,

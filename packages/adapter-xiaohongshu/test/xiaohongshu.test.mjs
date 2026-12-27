@@ -1122,6 +1122,33 @@ for (const scenario of ["auto", "retry", "existing", "unreadable", "uncertain-re
 }
 
 for (const submitted of [false, true]) {
+  for (const image of [false, true]) {
+    test(`ACC-egress-pass-02 小红书${image ? "图文" : "视频"}每次点击前核对放行（此前已点击：${submitted}）`, async (t) => {
+      const filename = image ? "cover.jpg" : "clip.mp4";
+      const asset = join(imageDir(`pass-${image}-${submitted}`, [filename]), filename);
+      const publishId = fixture(asset);
+      const fake = verificationPage({ scenario: image ? "image" : "retry", before: false });
+      let guards = 0;
+      let offset = 0;
+      const now = Date.now;
+      t.mock.method(Date, "now", () => now() + offset);
+      const error = Object.assign(new AdapterError("timeout", "临时放行已失效"), { egressPassEnded: true });
+      await assert.rejects(adapter.publish({
+        publishId, asset, tab: fake.tab, openTab: fake.openTab,
+        beforeSubmit() {
+          guards++;
+          if (!submitted || guards > 1) throw error;
+        },
+        onVerificationWait(remaining) {
+          if (remaining == null) offset += 30e3;
+          else queueMicrotask(() => fake.scan());
+        },
+      }), submitted ? { code: "result_unconfirmed" } : { egressPassEnded: true });
+      assert.equal(guards, submitted ? 2 : 1);
+      assert.equal(fake.clicks(), submitted ? 1 : 0);
+    });
+  }
+
   test(`ACC-xhs-verify-01 等扫码暂停发布时限并恢复计时（已提交：${submitted}）`, async () => {
     const publishId = fixture(join(imageDir(`verification-deadline-${submitted}`, ["clip.mp4"]), "clip.mp4"));
     const waiting = Promise.withResolvers();

@@ -9,7 +9,7 @@
 
 import { createHmac } from "node:crypto";
 import net from "node:net";
-import { systemProxyConfig } from "./system-proxy.mjs";
+import { systemProxyConfig, systemProxyFingerprintInputs } from "./system-proxy.mjs";
 
 /** 不可用的原因 → 给人看的话。都不含地址。 */
 export const ROUTE_REASONS = {
@@ -71,15 +71,16 @@ function validateSalt(salt, caller) {
  *   hosts    平台的已知主机：`host`、`host:port`、`[v6]:port`，不写端口就是 443
  *   salt     本机随机盐，由调用方保管
  *   autoDetectUnused  调用方已经查明当前执行方式没有用到自动发现的代理时才传 true
+ *   useSystem  只在观察明确只读代理变量的旧版传输时传 false
  */
-export function resolveRoute({ env, system, hosts, salt, autoDetectUnused = false }) {
+export function resolveRoute({ env, system, hosts, salt, autoDetectUnused = false, useSystem = true }) {
   if (!env || typeof env !== "object") throw new TypeError("resolveRoute 要传 env");
   validateSalt(salt, "resolveRoute");
   if (!Array.isArray(hosts) || hosts.length === 0) throw new TypeError("resolveRoute 要传平台的已知主机");
   const targets = hosts.map(parseTarget);
 
   const found = {};
-  for (const [source, read] of [["env", () => fromEnv(env)], ["system", () => fromSystem(system, autoDetectUnused)]]) {
+  for (const [source, read] of [["env", () => fromEnv(env)], ["system", () => useSystem ? fromSystem(system, autoDetectUnused) : null]]) {
     try {
       found[source] = read();
     } catch (err) {
@@ -104,6 +105,103 @@ export function resolveRoute({ env, system, hosts, salt, autoDetectUnused = fals
     : usable({ kind: "proxy", source, reason: "static_proxy", proxy: first.proxy, rules, salt });
 }
 
+const platformHosts = {
+  bilibili: ["member.bilibili.com", "passport.bilibili.com"],
+  douyin: ["creator.douyin.com"],
+  shipinhao: ["channels.weixin.qq.com"],
+  xiaohongshu: ["creator.xiaohongshu.com"],
+  tiktok: ["www.tiktok.com"],
+  "tiktok-api": ["open.tiktokapis.com"],
+  youtube: ["www.googleapis.com", "oauth2.googleapis.com"],
+};
+const domesticBrowsers = new Set(["douyin", "shipinhao", "xiaohongshu"]);
+const legacyEnv = new Set(["tiktok-api", "youtube"]);
+const proxyVariables = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"];
+const pickLegacyEnv = (env, name) => env[name] || env[name.toLowerCase()] || "";
+const legacyProxy = (env, protocol) =>
+  pickLegacyEnv(env, protocol === "https:" ? "HTTPS_PROXY" : "HTTP_PROXY") || pickLegacyEnv(env, "ALL_PROXY");
+
+/** 只供放行指纹计算，匹配 YouTube 和 TikTok API 的 proxyFor。返回值可能含凭证。 */
+export function legacyApiProxyFor(url, env) {
+  const target = new URL(url);
+  const host = target.hostname.toLowerCase();
+  const port = target.port || (target.protocol === "https:" ? "443" : "80");
+  for (const rule of splitList(pickLegacyEnv(env, "NO_PROXY").toLowerCase())) {
+    if (rule === "*") return null;
+    const match = !rule.startsWith("[") && /^(.*):(\d+)$/.exec(rule);
+    if (match && match[2] !== port) continue;
+    const domain = (match ? match[1] : rule).replace(/^\*?\./, "");
+    if (host === domain || host.endsWith(`.${domain}`)) return null;
+  }
+  const raw = legacyProxy(env, target.protocol);
+  if (!raw) return null;
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`;
+}
+
+function legacyApiRouteInputs(bases, env) {
+  const protocols = new Set(["https:"]); // 上传地址由平台在发布途中返回，也会使用这些变量。
+  const targets = bases.map((base) => {
+    try {
+      const url = new URL(base);
+      protocols.add(url.protocol);
+      return [url.href, legacyApiProxyFor(url, env)];
+    } catch {
+      return [base, null]; // 不能解析的地址也绑定原值，便于检测后来改动。
+    }
+  });
+  return [targets, [...protocols].map((protocol) => legacyProxy(env, protocol)), listKey(pickLegacyEnv(env, "NO_PROXY"))];
+}
+
+const hashRoute = (salt, value) => createHmac("sha256", salt).update(value).digest("hex");
+
+/** Describe the routes for a pass without changing the way an adapter publishes. */
+export function publishRouteFingerprints({ env, system, salt, config = {} }) {
+  const from = (hosts, variables = env) => resolveRoute({ env: variables, system, hosts, salt }).fingerprint;
+  const fingerprint = (kind, inputs) => hashRoute(salt, JSON.stringify([kind, inputs]));
+  const fromSystemSettings = (hosts, fixed = true) => {
+    const inputs = systemProxyFingerprintInputs(system);
+    if (!inputs) return null;
+    return (fixed ? from(hosts, {}) : null) ?? fingerprint("system", inputs);
+  };
+  const endpoint = (value, fallback) => String(value || `https://${fallback}`).replace(/\/+$/, "");
+  const domestic = () => resolveDomesticRoute({ env, salt }).fingerprint;
+  return {
+    probe: (url) => url ? from([new URL(url).host], {}) : null,
+    account(platform) {
+      if (!Object.hasOwn(platformHosts, platform)) return { legacy: null, selected: null };
+      const hosts = platformHosts[platform];
+      if (legacyEnv.has(platform)) {
+        const bases = platform === "tiktok-api"
+          ? [endpoint(env.TIKTOK_API_BASE || config.tiktok?.api_base, hosts[0])]
+          : [
+            endpoint(env.YOUTUBE_API_BASE || config.youtube?.api_base, hosts[0]),
+            endpoint(env.GOOGLE_TOKEN_BASE || config.youtube?.token_base, hosts[1]),
+          ];
+        const legacy = fingerprint("api", legacyApiRouteInputs(bases, env));
+        let selected = null;
+        try { selected = from(bases.map((base) => new URL(base).host)); } catch { /* 固定选路无法使用该地址 */ }
+        return { legacy, selected };
+      }
+      try {
+        if (platform === "bilibili") {
+          // biliup 可同时读取系统和环境。保留两者，即使碰巧指向同一代理。
+          const variables = proxyVariables.flatMap((name) => [env[name] || "", env[name.toLowerCase()] || ""]);
+          const hasEnv = variables.some(Boolean);
+          const systemRoute = fromSystemSettings(hosts, !hasEnv || from(hosts) !== null);
+          const legacy = hasEnv ? fingerprint("biliup", [systemRoute, variables]) : systemRoute;
+          return { legacy, selected: domestic() };
+        }
+        const browserDomestic = domesticBrowsers.has(platform);
+        const legacy = browserDomestic && env.HIFABU_DOMESTIC_PROXY !== "system" ? domestic() : fromSystemSettings(hosts);
+        const selected = browserDomestic ? domestic() : from(hosts);
+        return { legacy, selected };
+      } catch {
+        return { legacy: null, selected: null };
+      }
+    },
+  };
+}
+
 /** 这个地址能不能用已固定的线路。平台中途返回的新主机要先过这一关。 */
 export function routeAllows(route, url) {
   const secret = secrets.get(route);
@@ -121,7 +219,7 @@ function unavailable(source, reason) {
 
 function usable({ kind, source, reason, proxy, rules, salt }) {
   // 指纹只看实际走法：同一个代理不论来自哪里、怎么写，指纹都一样。
-  const fingerprint = createHmac("sha256", salt).update(proxy ? `proxy ${proxyKey(proxy)}` : "direct").digest("hex");
+  const fingerprint = hashRoute(salt, proxy ? `proxy ${proxyKey(proxy)}` : "direct");
   const route = Object.freeze({ kind, source, protocol: proxy?.protocol ?? null, reason, code: null, fingerprint });
   secrets.set(route, { proxy, rules });
   return route;

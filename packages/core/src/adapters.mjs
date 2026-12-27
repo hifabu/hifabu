@@ -304,6 +304,15 @@ export function buildHandlers(adapters, {
       throw new AdapterError("route_unknown", "无法确认投稿线路及其指纹");
     }
   });
+  if (autoRoute) {
+    handlers.publishPassRouteFingerprint = async (account) => {
+      try {
+        return (await autoRoute({ platform: account.platform, account_id: account.id })).fingerprint;
+      } catch {
+        return null;
+      }
+    };
+  }
 
   // The platform lives on the publish row, not on the run: the runner stays platform-agnostic.
   const platformOf = (publishId) =>
@@ -464,7 +473,8 @@ export function buildHandlers(adapters, {
       // 租约重领时，先保留上次提交的未确认结果，无论账号或文案后来发生了什么变化。
       const tracked = INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform);
       const usesLedger = usesSubmissionLedger(row.platform);
-      const stillCurrent = () => !usesLedger || !run.id || (
+      const passGuard = execution?.beforeSubmit;
+      const stillCurrent = () => (!usesLedger && !passGuard) || !run.id || (
         execution ? execution.stillCurrent() : (!tracked && run.lease_until == null) || Boolean(open().prepare(
           "SELECT 1 FROM run WHERE id=? AND state='running' AND attempts=? AND heartbeat_at IS ? AND lease_until IS ?",
         ).get(run.id, run.attempts ?? 0, run.heartbeat_at ?? null, run.lease_until ?? null))
@@ -539,6 +549,7 @@ export function buildHandlers(adapters, {
 
       const running = row.mode === "draft" ? "draft_running" : "auto_running";
       if (!stillCurrent()) return { skipped: true };
+      passGuard?.();
       if (row.state === "queued") {
         if (usesLedger && run.id) {
           const started = submissionTransaction(() => {
@@ -604,16 +615,28 @@ export function buildHandlers(adapters, {
       reportProgress();
       let input;
       const runAdapter = Promise.resolve().then(async () => {
-        const route = usesLedger && autoRoute ? await autoRoute(row) : undefined;
+        let route;
+        if (usesLedger && autoRoute) {
+          try {
+            route = await autoRoute(row);
+          } catch (err) {
+            passGuard?.(null);
+            throw err;
+          }
+        }
         controller.signal.throwIfAborted();
         if (!stillCurrent()) throw new AdapterError("timeout", "发布任务已被收回");
+        if (route) passGuard?.(route);
+        const beforeSubmit = () => {
+          if (!stillCurrent()) throw new AdapterError("timeout", "发布任务已被收回");
+          passGuard?.(route);
+        };
+        if (passGuard) beforeSubmit.refreshPassRoute = beforeSubmit;
         // 素材路径由 core 按平台稿的语言版本解析后传入（ACC-v2-confirm-07）。
         input = publishInputFor(publishId, {
           signal: controller.signal,
           ...(route && { route }),
-          ...(usesLedger ? { beforeSubmit: () => {
-            if (!stillCurrent()) throw new AdapterError("timeout", "发布任务已被收回");
-          } } : {}),
+          ...(usesLedger || passGuard ? { beforeSubmit } : {}),
           ...(row.platform === "bilibili" && { queued: true }),
           onStep: (label) => {
             if (!label || finished) return;
@@ -677,6 +700,14 @@ export function buildHandlers(adapters, {
         return applied;
       } catch (err) {
         if (!stillCurrent()) return { skipped: true };
+        if (err.egressPassEnded) {
+          if (publishSubmitted || recordedPublishError(adapter, publishId) ||
+              (usesLedger && publishSubmissionLedger(row.platform).hasPublishClick(publishId))) {
+            err = new AdapterError("result_unconfirmed", "平台可能已收到发布请求，请核对发布结果。");
+          } else {
+            throw err;
+          }
+        }
         const paused = recordPublishPause(publishId, row, err);
         if (paused && !["platform_reject", "result_unconfirmed"].includes(err.code)) {
           err = new AdapterError("platform_reject", err.message, { cause: err, evidence: err.evidence });

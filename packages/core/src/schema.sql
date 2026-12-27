@@ -216,6 +216,58 @@ CREATE TABLE IF NOT EXISTS channel_binding (
   UNIQUE (channel, external_user_id)
 );
 
+-- 删除待发稿和作品（ACC-delete-07）：另记删除记录，publish / run / event 的行都不删。
+CREATE TABLE IF NOT EXISTS publish_deletion (
+  publish_id   TEXT PRIMARY KEY REFERENCES publish(id),
+  work_id      TEXT NOT NULL REFERENCES work(id),
+  list_version TEXT NOT NULL,      -- 人看过的那份清单的版本
+  deleted_at   INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_publish_deletion_work ON publish_deletion(work_id);
+-- 只有整个作品去掉时才有。还留着已发布记录的作品不进这张表，照常更新和采集。
+CREATE TABLE IF NOT EXISTS work_deletion (
+  work_id      TEXT PRIMARY KEY REFERENCES work(id),
+  list_version TEXT NOT NULL,
+  deleted_at   INTEGER NOT NULL
+) STRICT;
+
+-- 退回旧版也不能恢复、发出或更新已删除的内容：旧程序不认识删除记录，由数据库拦，整条语句失败。
+-- 作品那几个触发器的提示会被旧版原样记进投递的失败原因，升级后靠这一句认回来（store.mjs WORK_DELETED_IN_DATABASE）。
+-- run 只拦新建，不拦更新：拦更新会让领任务的整个循环一直报错。
+-- 除 publish 自己的触发器外都不能引用 publish 表，否则旧库重建 publish 时改名会失败。
+-- 唯一的例外是 trg_deleted_publish_rebuild，就是要让旧版重建失败；它在登记删除记录时才建（store.mjs）。
+CREATE TRIGGER IF NOT EXISTS trg_deleted_publish_state BEFORE UPDATE OF state ON publish
+WHEN NEW.state != 'canceled' AND EXISTS (SELECT 1 FROM publish_deletion WHERE publish_id = NEW.id)
+BEGIN SELECT RAISE(ABORT, '这条平台稿已经删除，不能恢复或发布'); END;
+CREATE TRIGGER IF NOT EXISTS trg_deleted_publish_run BEFORE INSERT ON run
+WHEN NEW.kind = 'publish' AND NEW.target_type = 'publish' AND EXISTS (SELECT 1 FROM publish_deletion WHERE publish_id = NEW.target_id)
+BEGIN SELECT RAISE(ABORT, '这条平台稿已经删除，不能恢复或发布'); END;
+CREATE TRIGGER IF NOT EXISTS trg_deleted_work_publish BEFORE INSERT ON publish
+WHEN EXISTS (SELECT 1 FROM work_deletion WHERE work_id = NEW.work_id)
+BEGIN SELECT RAISE(ABORT, '这个作品已经从发布机删除，没有更新。请先把发布机上的 Hifabu 更新到最新版本'); END;
+CREATE TRIGGER IF NOT EXISTS trg_deleted_work_update BEFORE UPDATE ON work
+WHEN EXISTS (SELECT 1 FROM work_deletion WHERE work_id = NEW.id)
+BEGIN SELECT RAISE(ABORT, '这个作品已经从发布机删除，没有更新。请先把发布机上的 Hifabu 更新到最新版本'); END;
+-- Windows 旧版从另一盘启动时，会把盘符不全的旧清单来源认成一个新作品。
+CREATE TRIGGER IF NOT EXISTS trg_deleted_legacy_work_insert BEFORE INSERT ON work
+WHEN NEW.source GLOB '[A-Za-z]:\*' AND EXISTS (
+  SELECT 1 FROM work_deletion d JOIN meta m ON m.key = 'relay.legacy-root.' || d.work_id
+   WHERE m.value = json_quote(substr(NEW.source, 3))
+)
+BEGIN SELECT RAISE(ABORT, '这个作品已经从发布机删除，没有更新。请先把发布机上的 Hifabu 更新到最新版本'); END;
+CREATE TRIGGER IF NOT EXISTS trg_deleted_work_cut_insert BEFORE INSERT ON cut
+WHEN EXISTS (SELECT 1 FROM work_deletion WHERE work_id = NEW.work_id)
+BEGIN SELECT RAISE(ABORT, '这个作品已经从发布机删除，没有更新。请先把发布机上的 Hifabu 更新到最新版本'); END;
+CREATE TRIGGER IF NOT EXISTS trg_deleted_work_cut_update BEFORE UPDATE ON cut
+WHEN EXISTS (SELECT 1 FROM work_deletion WHERE work_id = NEW.work_id)
+BEGIN SELECT RAISE(ABORT, '这个作品已经从发布机删除，没有更新。请先把发布机上的 Hifabu 更新到最新版本'); END;
+CREATE TRIGGER IF NOT EXISTS trg_deleted_work_version_insert BEFORE INSERT ON cut_version
+WHEN EXISTS (SELECT 1 FROM work_deletion WHERE work_id = (SELECT work_id FROM cut WHERE id = NEW.cut_id))
+BEGIN SELECT RAISE(ABORT, '这个作品已经从发布机删除，没有更新。请先把发布机上的 Hifabu 更新到最新版本'); END;
+CREATE TRIGGER IF NOT EXISTS trg_deleted_work_version_update BEFORE UPDATE ON cut_version
+WHEN EXISTS (SELECT 1 FROM work_deletion WHERE work_id = (SELECT work_id FROM cut WHERE id = NEW.cut_id))
+BEGIN SELECT RAISE(ABORT, '这个作品已经从发布机删除，没有更新。请先把发布机上的 Hifabu 更新到最新版本'); END;
+
 -- account posts migration v1
 CREATE TABLE IF NOT EXISTS post (
   id              TEXT PRIMARY KEY,

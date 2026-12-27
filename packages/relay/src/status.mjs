@@ -30,6 +30,12 @@ export const waitsForPublisherSetup = (code) =>
 
 export const publisherSetupMessage = (reason) => `发布机上还差一步：${reason}，在发布机处理好后会自动收下`;
 
+/** 这一期的作品在发布机上整个删过：投递留在发布机，定时拉取和手动重试都不会把它收下。 */
+export const WORK_DELETED_DELIVERY = "delivery_work_deleted";
+export const waitsOnPublisher = (code) => code === WORK_DELETED_DELIVERY || waitsForPublisherSetup(code);
+export const publisherWaitingMessage = (code, reason) => code === WORK_DELETED_DELIVERY
+  ? "这一期在发布机上删过，等发布机确认要不要重新收下" : publisherSetupMessage(reason);
+
 export const publisherDeclined = {
   errorCode: "publisher_declined",
   reason: "发布机选了不收这一期",
@@ -51,9 +57,9 @@ export function deliveryStatusView(row, { lastPullAt = null, downloadBytesPerSec
       return { ...meta, state: "failed", label: "没交成", ...publisherDeclined, message: publisherDeclined.reason };
     }
     const reason = row.reason ?? "发布机没说原因";
-    if (waitsForPublisherSetup(row.error_code)) {
+    if (waitsOnPublisher(row.error_code)) {
       return { ...meta, state: "waiting_for_publisher_setup", label: "等发布机处理", reason,
-        errorCode: row.error_code, message: publisherSetupMessage(reason) };
+        errorCode: row.error_code, message: publisherWaitingMessage(row.error_code, reason) };
     }
     const nextStep = row.next_step ?? "请在制作机上重新交一次。";
     return { ...meta, state: "failed", label: "没交成", reason,

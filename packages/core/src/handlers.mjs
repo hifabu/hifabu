@@ -18,7 +18,7 @@ import { offlineError } from "./daemon.mjs";
 import { inactiveInboxStatus } from "./publisher-inbox.mjs";
 import { ping, pullOnce } from "../../relay/src/index.mjs";
 import { listDeliveries, relayConnectionKey } from "../../relay/src/client.mjs";
-import { publisherDeclined } from "../../relay/src/status.mjs";
+import { publisherDeclined, WORK_DELETED_DELIVERY } from "../../relay/src/status.mjs";
 import { ACCEPTED_DELIVERY_SCHEMAS, DELIVERY_FEATURES, assertCutPlatforms, deliveryFileKey, isVersionedDelivery, looksLikeLocalPath, usesCutCovers, usesCutTargets, usesPublishTimes } from "../../relay/src/delivery-v1.mjs";
 import { queueCollect, queueListNow, MAX_ATTEMPTS } from "./runner.mjs";
 import { assetSetOf, ASSET_KIND_LABEL, MAX_IMAGE_NOTE } from "./asset-kind.mjs";
@@ -444,6 +444,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
   async function checkBeforeRetry(row) {
     const publishId = row.id;
+    const evidence = store.submissionEvidence(row); // 在核对之前取，核对期间新出现的提交不算核对过
     const adapter = byPlatform.get(row.platform)?.adapter;
     let check = offline ? "offline" : "unsupported";
     if (!offline && adapter?.capabilities?.verifyPublish === true) {
@@ -474,7 +475,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           message: "核对到了，已经发出去，没有重发" };
       }
     }
-    retryReady.set(publishId, row.updated_at);
+    // 平台上查到已发出的上面已经记好。没查到又读不出本机记录，就不能让人确认重发。
+    if (!evidence.readable) throw store.evidenceUnreadable(row);
+    retryReady.set(publishId, evidence);
     const platform = platformLabel(row.platform);
     const destination = row.platform === "shipinhao" ? store.publishReviewDestination(row.platform, platform) : platform;
     const prompt = check === "not_found" ? `在${platform}上没找到这一条` : `请先到${destination}核对`;
@@ -486,6 +489,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
   function retryPublish({ publishId, again = false }, adapters = byPlatform) {
     let row = store.getPublish(publishId);
     if (!row) fail(`没有这条发布：${publishId}`);
+    store.assertPublishNotDeleted(row);
     if (row.state === "published" || row.state === "published_limited") fail("这条已经发布成功，不需要重试");
     if (row.state === "queued") return { publishId, already: true, state: "queued" };
     if (!RETRYABLE_STATES.has(row.state)) fail(`${store.publishStateMessage(row)}，不能重试`);
@@ -505,7 +509,8 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     const ledger = guarded ? publishSubmissionLedger(row.platform) : null;
     const unconfirmed = store.resultUnconfirmed(row) || Boolean(ledger &&
       (row.error_code === "result_unconfirmed" || ledger.hasPublishClick(publishId)));
-    if (unconfirmed && (!again || retryReady.get(publishId) !== row.updated_at)) {
+    const checked = unconfirmed && again ? retryReady.get(publishId) : null;
+    if (unconfirmed && (!checked || checked.mark !== store.submissionEvidence(row).mark)) {
       if (!checking.has(publishId)) {
         retryReady.delete(publishId);
         const result = checkBeforeRetry(row).finally(() => checking.delete(publishId));
@@ -529,10 +534,13 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       ...(unconfirmed ? { error_code: null, error_message: null } : {}),
     };
     // 旧草稿的状态迁移仍由 transitionPublish 拦截，不能清理本机点击记录。
-    if (!guarded && row.state !== "draft_pending") adapters.get(row.platform)?.adapter?.clearPublishClick?.(publishId);
-    const changed = store.requeuePublish(row, patch, guarded && unconfirmed ? () => ledger.clearPublishClick(publishId) : undefined);
+    const adapter = adapters.get(row.platform)?.adapter;
+    const clearSubmission = guarded
+      ? (unconfirmed ? () => ledger.clearPublishClick(publishId) : undefined)
+      : (records) => adapter?.clearPublishClick?.(publishId, records?.[0]);
+    retryReady.delete(publishId); // 一次核对只用一次，被拒绝了就要重新核对
+    const changed = store.requeuePublish(row, patch, { clearSubmission, checked });
     if (!changed) return { publishId, already: true, state: "queued" };
-    retryReady.delete(publishId);
     return { publishId, state: "queued" };
   }
 
@@ -953,12 +961,13 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     const deliveryV1 = isVersionedDelivery(m);
     const plan = deliveryV1 ? deliveryWorkPlan(m, (file) => filePaths[deliveryFileKey(file)], DEFAULT_LANGUAGE)
       : legacyDeliveryPlan(delivery, m, filePaths, inboxDir);
+    // 整个删过的作品先认出来：缺账号组、缺方案这些问题都不该盖过它，补齐设置也不会让它自动入库。
+    const { t: title, sourceKey } = checkWorkPlan(plan, { deliveryV1, allowCopyOverlimit: true });
+    store.assertDeliveryWorkKept({ deliveryKey: deliveryV1 ? m.work.key : undefined, relayScope: accountId, sourceKey, title });
     if (usesCutCovers(m)) checkCoverRatios(plan.cuts);
     const group = deliveryV1 ? store.listGroups().find(({ name }) => name === delivery.group) : store.findGroup(delivery.group);
     const accounts = group ? store.listAccounts({ groupId: group.id }) : [];
     if (!accounts.length) {
-      // The store also validates before writing. Validate here because settings can block that call.
-      checkWorkPlan(plan, { deliveryV1, allowCopyOverlimit: true });
       if (!group) waitForDeliverySetup("delivery_group_missing", `这台发布机上没有账号组「${delivery.group}」`, { group: delivery.group });
       waitForDeliverySetup("delivery_group_empty", `账号组「${group.name}」里还没有账号`, { groupId: group.id });
     }
@@ -1292,8 +1301,11 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
   }
 
   function resolveRelayWaiting(cfg, id, state) {
-    if (relayDecline(cfg, id) || getDeliveryRecord(cfg, id)?.state !== "waiting") return;
+    const known = getDeliveryRecord(cfg, id);
+    const refused = known?.state === "failed" && store.refusedRelayDeliveries(sourceScope(cfg)).includes(id);
+    if (relayDecline(cfg, id) || (known?.state !== "waiting" && !refused)) return;
     store.inTransaction(() => {
+      if (refused) store.setRelayDelivery(sourceDeliveryKey(cfg, id), { ...known, errorCode: WORK_DELETED_DELIVERY });
       clearWaitingRetry(cfg, id);
       emit({
         type: "relay.waiting_resolved",
@@ -1356,6 +1368,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       record: (id, rec, delivery) => recordRelay(id, rec, cfg, delivery),
       localRetries: localRelayRetries(cfg, retryId),
       localDeclines: localRelayDeclines(cfg, retryId),
+      localRefused: store.refusedRelayDeliveries(sourceScope(cfg)),
       isDeclined: (id) => Boolean(relayDecline(cfg, id)),
       retryOnly: retryId != null,
       onReported: (id, state) => markRetryReported(id, state, cfg),
@@ -1664,6 +1677,11 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     },
 
     "work.settle": store.settleWork,
+    "work.delete": (args) => {
+      const result = store.deleteWork(args);
+      for (const id of result.deleted ?? []) retryReady.delete(id);
+      return result;
+    },
     "work.aiGenerated": ({ workId, ai_generated }) => store.setWorkAiGenerated(workId, ai_generated),
 
     "today": ({ group = null } = {}) => {
@@ -2022,6 +2040,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const conn = open();
       const cut = conn.prepare("SELECT * FROM cut WHERE id = ?").get(cutId);
       if (!cut) fail(`没有这支成片：${cutId}（到作品页看有哪些成片）`);
+      store.assertWorkNotDeleted(cut.work_id);
       const version = planVersion(cut.id);
       if (!version) fail(`成片「${cut.title}」没有语言版本，没有素材可发：先把素材补进作品`);
       const scope = group ? requireGroup(group) : store.currentGroup();
@@ -2081,7 +2100,11 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         const requestedAt = publishTimes?.[store.copyPlatformOf(account.platform)];
         const existing = existingByAccount.get(account.id);
         if (existing) {
-          skipped.push({ ...who(account), publishId: existing.id, state: existing.state, reason: "已经有这支成片的平台稿" });
+          const deleted = store.isPublishDeleted(existing.id);
+          const reason = deleted ? "这条平台稿已经删除，不会重新生成"
+            : fromRelay && existing.state === "canceled" ? "这条平台稿已经取消，需要在发布机恢复后再确认"
+            : "已经有这支成片的平台稿";
+          skipped.push({ ...who(account), publishId: existing.id, state: existing.state, ...(deleted ? { deleted } : {}), reason });
           continue;
         }
         // 文案超限、账号没登录或登录过期不再挡住生成：平台稿照常建成待确认，问题在读取时现算（ACC-confirm-fb-01/02）。
@@ -2096,7 +2119,6 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         }
         const suggestedAt = placed.suggestedAt;
         const overrides = Object.keys(ownCopy).length ? { copy: ownCopy } : null;
-        const made = store.createPublish({ workId: cut.work_id, accountId: account.id, cutId: cut.id, versionId: version.id, scheduledAt: suggestedAt, requestedAt: requestedMs, overrides, fromRelay });
         const scheduleReason = {
           too_soon: "离收到投递不足一分钟，或时间已过",
           daily_cap: "达到账号每日上限",
@@ -2105,6 +2127,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         if (requestedAt != null) outcomes.set(account.id, {
           suggestedAt, result: suggestedAt === requestedMs ? "on_time" : "shifted", reason: scheduleReason[placed.scheduleReason] ?? "按指定时间排",
         });
+        const made = store.createPublish({ workId: cut.work_id, accountId: account.id, cutId: cut.id, versionId: version.id, scheduledAt: suggestedAt, requestedAt: requestedMs, overrides, fromRelay });
         const shown = store.effectiveCopy({ overrides: overrides ? JSON.stringify(overrides) : null, versionMeta: version.meta_json, cutTitle: cut.title });
         created.push({
           ...who(account),
@@ -2130,7 +2153,11 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           const existing = existingByAccount.get(account.id);
           if (existing) {
             const suggestedAt = timeUnset(existing) ? null : store.suggestedSchedule({ ...existing, platform: account.platform }, now).at;
-            const reason = "已经有平台稿，这次指定的时间未采用" + (suggestedAt != null ? "" : existing.scheduled_at == null ? "；原稿没有排期时间" : "；原稿还没定时间");
+            const reason = ["已经有平台稿，这次指定的时间未采用",
+              ...(suggestedAt != null ? [] : [existing.scheduled_at == null ? "原稿没有排期时间" : "原稿还没定时间"]),
+              ...(fromRelay && existing.state === "canceled" ? [store.isPublishDeleted(existing.id)
+                ? "这条平台稿已经删除，不会重新生成" : "这条平台稿已经取消，需要在发布机恢复后再确认"] : []),
+            ].join("；");
             return { ...entry, suggestedAt, timeSource: timeSourceOf(existing), result: "kept", reason };
           }
           return { ...entry, ...(outcomes.get(account.id) ?? { ...notCreated, reason: "发布方案没有选中这个平台的账号" }) };
@@ -2250,6 +2277,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     "approval.link": ({ publishId }) => {
       const row = store.getPublish(publishId);
       if (!row) fail(`没有这条发布：${publishId}`);
+      store.assertPublishNotDeleted(row);
       return { publishId, url: approvalLink(publishId), path: approvalPath(publishId), state: row.state };
     },
 
@@ -2260,6 +2288,12 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     "publish.drop": (args) => {
       const result = store.dropPublish(args);
       retryReady.delete(args.publishId);
+      return result;
+    },
+
+    "publish.delete": (args) => {
+      const result = store.deletePublish(args);
+      if (!result.preview) retryReady.delete(args.publishId);
       return result;
     },
 
@@ -2333,6 +2367,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const conn = open();
       const publish = publishId && store.getPublish(publishId);
       if (publishId && !publish) fail(`没有这条发布：${publishId}`);
+      if (publish) store.assertPublishNotDeleted(publish);
       const accounts = publish ? [store.getAccount(publish.account_id)].filter(Boolean)
         : store.listAccounts().filter((account) => !platform || account.platform === platform);
       const canList = store.postStorageReady(conn);

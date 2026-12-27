@@ -11,7 +11,7 @@
 import { enqueue, emit, open, newId, transitionPublish, verifyEgressDeferral, EGRESS_PASS_ENDED, WAITING_FOR_QUOTA_RESET } from "./index.mjs";
 import { AdapterError, ERROR_CODES } from "./errors.mjs";
 import { checkSelectedPassRoute, pausedAccountIds, publishPassIds, refreshPublishPassRoutes } from "./egress.mjs";
-import { collectBudgetDay, collectUsage, getCollectBudget, matchesInternationalExecution, recordInternationalExecution, nextCollectBudgetWindow, pauseForPlatformError, postStorageReady, expireAccountLogin, getAccount, hasAccountLoginEvidence, recordCollectSession, reserveCollectDetail, reserveCollectPage, reserveListSession, refundCollectSession, releaseListPage } from "./store.mjs";
+import { collectBudgetDay, isPublishDeleted, collectUsage, getCollectBudget, matchesInternationalExecution, recordInternationalExecution, nextCollectBudgetWindow, pauseForPlatformError, postStorageReady, expireAccountLogin, getAccount, hasAccountLoginEvidence, recordCollectSession, reserveCollectDetail, reserveCollectPage, reserveListSession, refundCollectSession, releaseListPage } from "./store.mjs";
 import { collectQuotaBlock, collectWindow, dailyCollectDetails, dailyCollectPages, dailyListSessions, isListKind, isListRejection, isScheduledList, LIST_HEAD_INTERVAL_MS, LIST_MANUAL } from "./collect-plan.mjs";
 import { listCheckedToday } from "./scheduler.mjs";
 import { applyPublishError, getPublishRow, INTERNATIONAL_SUBMISSION_PLATFORMS, publishSubmissionLedger, submissionTransaction, usesSubmissionLedger } from "./publish-flow.mjs";
@@ -137,7 +137,7 @@ export function createRunner({
     try {
       conn.prepare("UPDATE account SET paused_until=NULL, pause_reason=NULL WHERE paused_until <= ?").run(at);
       const next = conn.prepare(
-        `SELECT r.id, r.kind, r.target_type, r.run_after, a.id AS account_id, a.platform,
+        `SELECT r.id, r.kind, r.target_type, r.target_id, r.run_after, a.id AS account_id, a.platform,
                 a.last_checked_at, a.last_collected_at, a.removed_at, a.is_manual
          FROM run r
          LEFT JOIN publish p ON p.id=r.target_id AND r.target_type='publish'
@@ -180,7 +180,8 @@ export function createRunner({
       for (let candidate = next.get(...args); candidate; candidate = next.get(...args)) {
         const { id, kind, account_id: accountId, platform, target_type: targetType, run_after: runAfter } = candidate;
         let skip;
-        if (managedList(candidate) && (!accountId || candidate.removed_at != null || candidate.is_manual)) skip = "账号已移除或停止自动操作";
+        if (kind === "publish" && isPublishDeleted(candidate.target_id)) skip = "这条平台稿已经删除";
+        else if (managedList(candidate) && (!accountId || candidate.removed_at != null || candidate.is_manual)) skip = "账号已移除或停止自动操作";
         else if (isScheduledList(targetType) && !hasAccountLoginEvidence(getAccount(accountId))) skip = "账号还没有登录";
         else if (isListKind(kind) && accountId && listSpent(platform, accountId, at)) {
           skip = collectQuotaBlock(platform, kind, collectUsage(accountId, collectBudgetDay(platform, at)));

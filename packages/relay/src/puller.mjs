@@ -9,7 +9,7 @@ import { constants } from "node:fs";
 import { copyFile, link, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { downloadBlob, getDeliveryStatus, hashFile, listDeliveries, reportState, RelayError } from "./client.mjs";
 import { ACCEPTED_DELIVERY_SCHEMAS, DELIVERY_FEATURES, deliveryFileKey, deliveryFiles, deliveryTitle, isVersionedDelivery, validateDeliveryEnvelope } from "./delivery-v1.mjs";
-import { publisherDeclined, publisherSetupMessage, waitsForPublisherSetup } from "./status.mjs";
+import { publisherDeclined, publisherWaitingMessage, waitsOnPublisher } from "./status.mjs";
 
 const safeName = (n) => String(n).replace(/[\\/]/g, "_").replace(/^\.+/, "_") || "file";
 const PROGRESS_REPORT_MS = 5000;
@@ -92,6 +92,7 @@ async function reuseFile(dest, sha, size, candidates) {
  *   record(id, rec, delivery?) 记下结果；带 delivery 时留在本机等补齐设置或补报终态
  *   localRetries            已经下载的投递及其回报是否送达
  *   localDeclines           本来源待补报拒收的投递号
+ *   localRefused            旧版程序因为作品已删除而记成失败的投递号，重新取回来留住
  *   isDeclined(id)          本机是否已拒收，入库和记录前实时读取
  *   onResolved(id, state)   上游已收下或明确没有这条投递
  *   onDeclineReported(id)   已核实上游的拒收回报结果
@@ -101,7 +102,7 @@ async function reuseFile(dest, sha, size, candidates) {
  */
 export async function pullOnce({
   url, token, inboxDir, groupSnapshot, getRecord, record, ingest, sourceBlobPath,
-  isCurrent = () => true, localFiles = () => [], localRetries = [], localDeclines = [],
+  isCurrent = () => true, localFiles = () => [], localRetries = [], localDeclines = [], localRefused = [],
   isDeclined = () => false, retryOnly = false, onReported = () => {}, onResolved = () => {},
   onDeclineReported = () => {}, onProgress = () => {}, onEvent = () => {}, log = () => {},
   retries = 3, backoffMs = 1000,
@@ -142,23 +143,39 @@ export async function pullOnce({
     }
   }
 
+  // 旧版不认识「作品已删除」，会把这一期记成失败。升级后从上游取回清单，按正常流程重新判断并留住。
+  const reopened = new Map();
+  for (const id of retryOnly ? [] : localRefused) {
+    if (!isCurrent()) return out;
+    if (isDeclined(id)) continue;
+    const upstream = await inspectDelivery({ url, token, id }, log);
+    if (!isCurrent()) return out;
+    if (upstream?.state === "ingested" || upstream?.state === "missing") onResolved(id, upstream.state);
+    else if (upstream) reopened.set(id, upstream);
+  }
+  const recordOf = (id) => {
+    const known = getRecord(id);
+    return reopened.has(id) && known?.state === "failed" ? null : known;
+  };
+
   let listError;
   const { deliveries: remote = [], waitingForPublisherUpdateCount, waitingForPublisherUpdateBatch } = retryOnly ? {} : await listDeliveries(
     { url, token, accepts: ACCEPTED_DELIVERY_SCHEMAS, features: DELIVERY_FEATURES, groupSnapshot },
     { includeMetadata: true },
   ).catch((err) => {
-    if (!localRetries.length) throw err;
+    if (!localRetries.length && !reopened.size) throw err;
     listError = err;
     return {};
   });
   const retained = new Map(localRetries.map((entry) => [entry.delivery.id, entry]));
   const combined = new Map(remote.map((d) => [d?.id, d]));
+  for (const [id, delivery] of reopened) combined.set(id, delivery);
   for (const [id, { delivery }] of retained) combined.set(id, delivery);
   const deliveries = [...combined.values()].filter((d) => !excluded.has(d?.id) && !isDeclined(d?.id));
   out.seen = deliveries.length;
 
   const wellFormed = (d) => deliveryId.test(d?.id ?? "") && Array.isArray(d.blobs) && !d.blobs.some((b) => !/^[0-9a-f]{64}$/.test(b?.sha256 ?? "") || !Number.isInteger(b?.size));
-  const todo = deliveries.filter((d) => wellFormed(d) && !["ingested", "failed"].includes(getRecord(d.id)?.state));
+  const todo = deliveries.filter((d) => wellFormed(d) && !["ingested", "failed"].includes(recordOf(d.id)?.state));
   const waiting = Number.isSafeInteger(waitingForPublisherUpdateCount) && waitingForPublisherUpdateCount > 0;
   const batch = waiting && typeof waitingForPublisherUpdateBatch === "string" && /^[0-9a-f]{64}$/.test(waitingForPublisherUpdateBatch)
     ? waitingForPublisherUpdateBatch : null;
@@ -175,7 +192,7 @@ export async function pullOnce({
       log("[relay] 跳过一条格式不对的投递");
       continue;
     }
-    const known = getRecord(d.id);
+    const known = recordOf(d.id);
     const local = retained.get(d.id);
     const report = (fields) => reportState({ url, token, id: d.id, ...fields });
     const reportResult = async (fields, retryState) => {
@@ -354,8 +371,8 @@ export async function pullOnce({
       continue;
     }
     const { errorCode, reason, action } = failure;
-    if (waitsForPublisherSetup(errorCode)) {
-      const nextStep = publisherSetupMessage(reason);
+    if (waitsOnPublisher(errorCode)) {
+      const nextStep = publisherWaitingMessage(errorCode, reason);
       const unchanged = local && known?.state === "waiting" && known.errorCode === errorCode && known.reason === reason
         && JSON.stringify(known.action) === JSON.stringify(action);
       if (!unchanged) record(d.id, { state: "waiting", at: Date.now(), title, reason, errorCode, action, nextStep }, d);

@@ -36,7 +36,7 @@ import { approvalPath, baseUrl } from "./approval.mjs";
 import { readConfig } from "./config.mjs";
 import { readEnv } from "./env.mjs";
 import { BILIBILI_MANUAL_FOLLOWUP_KINDS, getAccount, getFeishuSettings, getFeishuDelivery, patchFeishuDelivery, postStorageReady } from "./store.mjs";
-import { confirmChoice, isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopyOfRow, publishBlockers, confirmationBlockers, blockedSentences, missingPlatformSettings, suggestedSchedule, youtubeVisibilityOf } from "./store.mjs";
+import { confirmChoice, deletedDrafts, isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopyOfRow, publishBlockers, confirmationBlockers, blockedSentences, missingPlatformSettings, suggestedSchedule, youtubeVisibilityOf } from "./store.mjs";
 import { activePublishVerification } from "./overview.mjs";
 import { aiGeneratedOfWork } from "./plan-rules.mjs";
 import { timeUnset } from "./time-source.mjs";
@@ -394,7 +394,7 @@ function loadCut(cutId) {
   const rows = open()
     .prepare(
       `SELECT p.id AS publish_id, p.state, p.mode, p.visibility, p.skipped_individually, p.scheduled_at, p.requested_at, p.time_source, p.overrides_json, p.account_id, p.version_id, p.work_id, p.error_code, p.error_message,
-              a.platform, a.display_name, a.removed_at, a.group_id, a.state AS account_state,
+              a.platform, a.handle, a.display_name, a.removed_at, a.group_id, a.state AS account_state,
               c.id AS cut_id, c.title AS cut_title, w.title AS work_title, w.meta_json AS work_meta_json, v.meta_json AS version_meta
          FROM publish p
          JOIN account a ON a.id = p.account_id
@@ -647,11 +647,15 @@ function refreshExpiredCard({ parsed: { cmd, args = {} }, channel, evt, handlers
   return event ? refreshEventCard(event, now) : null;
 }
 
+const deletionLines = (deleted = []) => deleted.map(({ reason }) => reason);
+const cardDeletedDrafts = (rows) => deletedDrafts(rows.map(({ publish_id: id, state, platform, handle }) => ({ id, state, platform, handle })));
+
 function resultFor(cmd, res, args, cutTitle, now, cutRows, key) {
   const r = res.result ?? {};
+  const deleted = deletionLines(r.deleted);
   if (cmd === "publish.skip") {
     const publishIds = r.skipped?.map((item) => item.publishId) ?? (args.publishId ? [args.publishId] : []);
-    return { title: `${cutTitle} · 先不发`, lines: [args.publishId ? "这条先不发。" : "这支先不发。"], undo: undoAction(publishIds, key), now };
+    return { title: `${cutTitle} · 先不发`, lines: args.publishId ? ["这条先不发。"] : ["这支先不发。", ...deleted], undo: undoAction(publishIds, key), now };
   }
   if (cmd === "publish.approve" && args.cutId) {
     const immediate = args.when === "now";
@@ -667,7 +671,7 @@ function resultFor(cmd, res, args, cutTitle, now, cutRows, key) {
     for (const x of r.held ?? []) lines.push(`等确认：${cardGuidance(x.reason, WORK_PAGE_GUIDE)}`);
     if (r.incomplete?.length) lines.push(TIKTOK_PRIVACY_GUIDE);
     else if (r.perItem?.length) lines.push(TIKTOK_REVIEW_GUIDE);
-    return { title: `${cutTitle} · 已确认`, lines };
+    return { title: `${cutTitle} · 已确认`, lines: [...lines, ...deleted] };
   }
   const item = r.approved?.[0] ?? r;
   const who = platformLabel(item.platform ?? "xiaohongshu");
@@ -869,13 +873,16 @@ function undoAction(publishIds, key) {
 
 function undoRows({ publishId, publishIds }) {
   const cutId = typeof publishId === "string" ? cutOfPublish(publishId)?.cut_id : null;
-  if (!cutId || !publishIds.includes(publishId)) return { rows: [], first: null, cutId };
+  if (!cutId || !publishIds.includes(publishId)) return { rows: [], requested: [], first: null, cutId };
   const { rows, first } = loadCut(cutId);
-  return { rows: rows.filter((r) => r.state === "skipped" && publishIds.includes(r.publish_id)), first, cutId };
+  const requested = rows.filter((r) => publishIds.includes(r.publish_id));
+  return { rows: requested.filter((r) => r.state === "skipped"), requested, first, cutId };
 }
 
 async function undoSkip({ parsed, evt, channel, binding, handlers, log, now }) {
-  const { cutId, rows, first } = undoRows(parsed.args);
+  const { cutId, rows, requested, first } = undoRows(parsed.args);
+  const deleted = cardDeletedDrafts(requested);
+  const notes = deletionLines(deleted);
   const failures = [];
   for (const row of rows) {
     const publishId = row.publish_id;
@@ -885,13 +892,17 @@ async function undoSkip({ parsed, evt, channel, binding, handlers, log, now }) {
   }
   if (failures.length) {
     const remaining = undoRows(parsed.args).rows;
-    await updateCard(channel, evt, buildCardResult({ title: "有平台稿没能撤销", lines: failures, ok: false,
+    const lines = [...failures, ...notes];
+    await updateCard(channel, evt, buildCardResult({ title: "有平台稿没能撤销", lines, ok: false,
       groupName: groupNameOf(first?.group_id), undo: undoAction(remaining.map((r) => r.publish_id), `${parsed.key}:${now}`), now }), log);
-    return { ok: false, message: failures.join("；") };
+    return { ok: false, message: lines.join("；"), ...(deleted.length ? { deleted } : {}) };
   }
-  const message = rows.length ? "已撤销，回到待确认。" : "已经处理过。";
-  const card = cutId && renderConfirm(cutId, { handlers, now, note: { text: message } });
-  await updateCard(channel, evt, card || buildCardResult({ title: "没有等确认的平台稿", lines: [message] }), log);
+  const lines = rows.length ? ["已撤销，回到待确认。", ...notes] : notes.length ? notes : ["已经处理过。"];
+  const onlyDeleted = !rows.length && deleted.length > 0;
+  const message = lines.join("\n");
+  const card = cutId && renderConfirm(cutId, { handlers, now, note: { text: message, ...(onlyDeleted ? { error: true } : {}) } });
+  await updateCard(channel, evt, card || buildCardResult({ title: "没有等确认的平台稿", lines, ok: !onlyDeleted }), log);
+  if (deleted.length) return { ok: !onlyDeleted, message, deleted };
   return { ok: true, message, ...(rows.length ? {} : { duplicate: true }) };
 }
 
@@ -953,18 +964,37 @@ async function handleNav({ cmd, parsed, args, evt, channel, binding, log, now, h
   async function submitForm() {
     const cutId = args.cutId;
     // 表单提交（publish.edit 带 cutId）：每条改动交给 publish.edit（平台规则、留痕都在命令里）。这里只校验格式。
-    const { rows, batch } = loadCut(cutId);
-    if (!batch.length) return gone(cutId);
-    const form = evt.form_value ?? {};
+    const { rows, batch, first } = loadCut(cutId);
     const when = whenOf(args);
-    const rendered = Array.isArray(args.publishIds)
+    const hasPublishIds = Array.isArray(args.publishIds);
+    if (!hasPublishIds) {
+      // 旧表单没保留稿件编号，删除后不能再用当前行序解释旧字段。
+      const deleted = cardDeletedDrafts(rows);
+      if (deleted.length) {
+        const reasons = deletionLines(deleted).join("；");
+        const message = batch.length ? `${reasons}；这张卡片是旧的，没有保存，请在下面重新修改。` : `${reasons}，没有保存。`;
+        const card = renderEdit(cutId, { now, when, note: { error: true, text: message } });
+        await updateCard(channel, evt, card || buildCardResult({ title: first?.cut_title ?? "这支成片", lines: [message], groupName: groupNameOf(first?.group_id), ok: false }), log);
+        return { ok: false, message, deleted };
+      }
+    }
+    const form = evt.form_value ?? {};
+    const rendered = hasPublishIds
       ? args.publishIds.map((id) => rows.find((r) => r.publish_id === id)).filter(Boolean)
       : batch;
-    if (Array.isArray(args.publishIds) && rendered.length !== args.publishIds.length) {
+    if (batch.length && hasPublishIds && rendered.length !== args.publishIds.length) {
       const message = "平台稿已经变了，请在刷新后的表单里重新修改。";
       await updateCard(channel, evt, renderEdit(cutId, { now, when, note: { error: true, text: message } }), log);
       return { ok: false, message };
     }
+    const deleted = hasPublishIds ? cardDeletedDrafts(rendered) : [];
+    const notes = deletionLines(deleted);
+    if (deleted.length && !rendered.some((r) => batch.includes(r))) {
+      const message = `${notes.join("；")}，没有保存。`;
+      await updateCard(channel, evt, buildCardResult({ title: first?.cut_title ?? "这支成片", lines: [message], groupName: groupNameOf(first?.group_id), ok: false }), log);
+      return { ok: false, message, deleted };
+    }
+    if (!batch.length) return gone(cutId);
     const names = new Map(editFieldNames(rendered.map((r) => ({ publishId: r.publish_id, platform: r.platform }))).map((field) => [field.publishId, field]));
     const edits = [];
     const problems = [];
@@ -1017,9 +1047,12 @@ async function handleNav({ cmd, parsed, args, evt, channel, binding, log, now, h
       return { ok: false, message: failures.join("；") };
     }
     recordNav({ cmd: "publish.edit", parsed, args, operator: evt.operator_id, now, text: `edited ${edits.length}` });
-    const card = renderConfirm(cutId, { handlers, now, when, note: { text: edits.length ? `已改好 ${edits.length} 处，下面是现在的样子。` : "没有改动。" } });
-    if (!card) return gone(cutId);
-    await updateCard(channel, evt, card, log);
+    const lines = [edits.length ? `已改好 ${edits.length} 处，下面是现在的样子。` : "没有改动。", ...notes];
+    const message = lines.join("\n");
+    const card = renderConfirm(cutId, { handlers, now, when, note: { text: message } });
+    if (!card && !deleted.length) return gone(cutId);
+    await updateCard(channel, evt, card || buildCardResult({ title: first?.cut_title ?? "这支成片", lines, groupName: groupNameOf(first?.group_id) }), log);
+    if (deleted.length) return { ...done, message, deleted };
     return done;
   }
 }

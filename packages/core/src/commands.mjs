@@ -266,6 +266,19 @@ export const COMMANDS = [
     audit: "always",
   },
   {
+    // 不带 version 只给清单，不改任何东西；真正删除必须带上清单里的 version（ACC-delete-01/02）。
+    name: "work.delete",
+    summary: "删除整个作品里还没发的稿：不带版本先看清单，带上清单版本才删；已发布的留下，成片文件和平台内容不动",
+    remote: false,
+    localOnly: true,
+    permission: "local",
+    args: { workId: "string", version: "string?" },
+    http: { method: "POST", path: "/api/works/:workId/delete" },
+    cli: { usage: "hifabu work delete <workId> [--confirm <清单版本>]" },
+    card: null,
+    audit: "always",
+  },
+  {
     name: "work.aiGenerated",
     summary: "修改作品的 AI 生成标记，用于还没发出的平台稿",
     remote: false,
@@ -834,6 +847,19 @@ export const COMMANDS = [
     http: { method: "POST", path: "/api/publishes/:publishId/drop" },
     cli: { usage: "hifabu publish drop <publishId>" },
     card: { label: "不发了", style: "default", confirm: false },
+    audit: "always",
+  },
+  {
+    // 不带 version 只给清单，不改任何东西；真正删除必须带上清单里的 version（ACC-delete-01/02）。
+    name: "publish.delete",
+    summary: "删除一条没提交过的平台稿：不带版本先看清单，带上清单版本才删；删掉的不能恢复",
+    remote: false,
+    localOnly: true,
+    permission: "local",
+    args: { publishId: "string", version: "string?" },
+    http: { method: "POST", path: "/api/publishes/:publishId/delete" },
+    cli: { usage: "hifabu publish delete <publishId> [--confirm <清单版本>]" },
+    card: null,
     audit: "always",
   },
   {

@@ -9,7 +9,7 @@ import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "no
 import { types } from "node:util";
 import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit, MISSED_WHILE_LOGGED_OUT, SHIPINHAO_PUBLIC_RECONFIRM, RESTORED_BY_OPERATOR, TIKTOK_APP_RECONFIRM, PUBLISH_TRANSITIONS } from "./index.mjs";
 import { queueCollect, queuePublish } from "./runner.mjs";
-import { INTERNATIONAL_SUBMISSION_PLATFORMS, publishSubmissionLedger } from "./publish-flow.mjs";
+import { INTERNATIONAL_SUBMISSION_PLATFORMS, publishClickLedger, publishSubmissionLedger } from "./publish-flow.mjs";
 import {
   RANGE_DAYS, RANGE_MATURE_DAYS, RANK_WINDOW_DAYS, dailyCumulative, play24hWindow, postRatios, postValues, rankPosts, usualRange, withBaselines,
 } from "./baseline.mjs";
@@ -19,6 +19,7 @@ import { TIME_SOURCES, timeSourceOf, timeUnset } from "./time-source.mjs";
 import { copyBlockers } from "./blockers.mjs";
 import { aiGeneratedOfWork, asObject, changedPublishedFields, checkWorkPlan, COPY_LIMITS, PUBLISHED_EDIT_FIELDS, copyFieldLabel, copyPlatformOf, copyViolations, effectiveCopy, nonEmpty, requireString, samePublishedField, textList } from "./plan-rules.mjs";
 import { isVersionedDelivery } from "../../relay/src/delivery-v1.mjs";
+import { WORK_DELETED_DELIVERY } from "../../relay/src/status.mjs";
 import { deliveryWorkPlan } from "./maker-handlers.mjs";
 import { readCoverDimensions } from "./cover-dimensions.mjs";
 import { selectCovers } from "./cover-selection.mjs";
@@ -766,6 +767,7 @@ export function getWork(workId) {
 }
 
 export function setWorkAiGenerated(workId, ai_generated) {
+  assertWorkNotDeleted(workId);
   const result = open().prepare("UPDATE work SET meta_json = json_set(COALESCE(meta_json, '{}'), '$.ai_generated', json(?)) WHERE id = ?")
     .run(JSON.stringify(ai_generated), workId);
   if (!result.changes) fail(`没有这个作品：${workId}（到作品页看有哪些）`, "vk work list");
@@ -884,11 +886,13 @@ export function upsertWork({ title, source = null, cuts, meta = null, ai_generat
     let work = deliveryV1
       ? conn.prepare("SELECT work_id AS id FROM relay_work_key WHERE scope = ? AND work_key = ?").get(relayScope, deliveryKey)
       : conn.prepare("SELECT id FROM work WHERE source = ? AND title = ?").get(sourceKey, t);
+    if (relay) assertDeliveryWorkKept({ deliveryKey, relayScope, sourceKey, title: t });
     if (relay && !deliveryV1 && !work) {
       const matches = conn.prepare("SELECT id FROM work WHERE source = ? LIMIT 2").all(sourceKey);
       if (matches.length > 1) fail(`同一来源有多个作品，无法确定要更新哪一个：请用已有作品的标题重新交付「${t}」`);
       work = matches[0];
     }
+    if (work) assertWorkNotDeleted(work.id);
     const existed = Boolean(work);
     const primary = plan[0].versions[0];
     if (!work) {
@@ -1118,7 +1122,7 @@ function workPublishRows(workId) {
             COALESCE(c.title, w.title) AS cutTitle
        FROM publish p JOIN account a ON a.id = p.account_id JOIN work w ON w.id = p.work_id
        LEFT JOIN cut c ON c.id = p.cut_id
-      WHERE p.work_id = ? ORDER BY c.position, p.created_at, p.id`,
+      WHERE p.work_id = ? AND ${NOT_DELETED} ORDER BY c.position, p.created_at, p.id`,
   ).all(workId);
 }
 
@@ -1593,7 +1597,7 @@ function workView(work, coverAdapters, preflightDraft) {
            FROM publish p
            JOIN account a ON a.id = p.account_id
            LEFT JOIN cut_version v ON v.id = p.version_id
-          WHERE p.cut_id = ? OR (? = 1 AND p.cut_id IS NULL AND p.work_id = ?)
+          WHERE (p.cut_id = ? OR (? = 1 AND p.cut_id IS NULL AND p.work_id = ?)) AND ${NOT_DELETED}
           ORDER BY p.created_at, p.id`,
       )
       // 没挂成片的平台稿（早期数据、手工入库）算在作品的第一支成片上：和数据页、今天页数的是同一批发布，倍数才对得上（ACC-v3-fid-12）。
@@ -1675,7 +1679,7 @@ function workView(work, coverAdapters, preflightDraft) {
 
 export function listWorks({ limit = 100 } = {}) {
   return open()
-    .prepare("SELECT * FROM work ORDER BY created_at DESC, id LIMIT ?")
+    .prepare("SELECT * FROM work w WHERE NOT EXISTS (SELECT 1 FROM work_deletion d WHERE d.work_id = w.id) ORDER BY created_at DESC, id LIMIT ?")
     .all(boundedLimit(limit))
     .map((w) => {
       const v = workView(w);
@@ -1713,6 +1717,7 @@ export function listWorks({ limit = 100 } = {}) {
 export function showWork(workId, { coverAdapters = new Map(), preflightDraft } = {}) {
   const work = getWork(workId);
   if (!work) fail(`没有这个作品：${workId}（到作品页看有哪些）`, "vk work list");
+  assertWorkNotDeleted(workId);
   const view = workView(work, coverAdapters, preflightDraft);
   const conn = open({ readonly: true });
   const followups = conn.prepare(
@@ -1855,6 +1860,7 @@ export function createPublish({
   fromRelay = false,
 }) {
   if (!getWork(workId)) fail(`没有这条内容：${workId}`);
+  assertWorkNotDeleted(workId);
   const account = getAccount(accountId);
   if (!account) fail(`没有这个账号：${accountId}`);
   if (!PUBLISH_MODES.includes(mode)) fail(`发布模式只能是 ${PUBLISH_MODES.join(" / ")}`);
@@ -2916,6 +2922,7 @@ export function listPublishes({ state = null, platform = null, limit = 100 } = {
          JOIN work w ON w.id = p.work_id
         WHERE (? IS NULL OR p.state = ?)
           AND (? IS NULL OR a.platform = ?)
+          AND ${NOT_DELETED}
         ORDER BY p.created_at DESC LIMIT ?`,
     )
     .all(state, state, platform, platform, boundedLimit(limit));
@@ -3075,6 +3082,7 @@ const PUBLISH_STATE_COPY = {
 };
 
 export function publishStateMessage(row) {
+  if (row.state === "canceled" && isPublishDeleted(row.id)) return deletedMessage(row);
   return `${platformName(row.platform)}这条${PUBLISH_STATE_COPY[row.state] ?? "现在不能继续操作"}`;
 }
 
@@ -3277,12 +3285,14 @@ const confirmRows = (where, ...params) =>
 function requireCut(cutId) {
   const cut = open().prepare("SELECT id, work_id, title FROM cut WHERE id = ?").get(cutId);
   if (!cut) fail(`没有这支成片：${cutId}（到作品页看有哪些成片）`, "vk work show <作品 id>");
+  assertWorkNotDeleted(cut.work_id);
   return cut;
 }
 
 function requireConfirmRow(publishId) {
   const row = confirmRows("p.id = ?", publishId)[0];
   if (!row) fail(`没有这条平台稿：${publishId}`);
+  assertPublishNotDeleted(row);
   return row;
 }
 
@@ -3791,6 +3801,7 @@ export function dropPublish({ publishId }) {
   return inTransaction(() => {
     const row = getPublish(publishId);
     if (!row) fail(`没有这条发布：${publishId}`);
+    assertPublishNotDeleted(row);
     if (["auto_running", "draft_running"].includes(row.state)) throw coded("not_droppable", "正在发，停不下来了");
     if (!legacyDirectPublishDraft(row) && row.state !== "queued" && !resultUnconfirmed(row) && !DROPPABLE_PUBLISH_STATES.has(row.state)) {
       throw coded("not_droppable", `${publishStateMessage(row)}，不能选「不发了」`);
@@ -3805,6 +3816,7 @@ export function settleWork({ workId }) {
   const conn = open();
   return inTransaction(() => {
     if (!getWork(workId)) throw coded("work_not_found", `没有这个作品：${workId}`);
+    assertWorkNotDeleted(workId);
     const canceled = [];
     const editsCleared = [];
     const running = [];
@@ -3834,6 +3846,7 @@ export function restorePublish({ publishId }, preflightDraft) {
   return inTransaction(() => {
     const row = getPublish(publishId);
     if (!row) throw coded("publish_not_found", `没有这条平台稿：${publishId}`);
+    assertPublishNotDeleted(row);
     if (!getAccount(row.account_id)) throw coded("account_removed", "这个账号已经移除，重新接入后再发");
     if (row.state !== "canceled") throw coded("not_restorable", `${publishStateMessage(row)}，现在不能恢复为待确认`);
     if (hasPublishedRecord(conn, row)) {
@@ -3858,6 +3871,292 @@ export function restorePublish({ publishId }, preflightDraft) {
   }, { immediate: true });
 }
 
+// ------------------------------------------------------------------ 删除待发稿和作品（ACC-delete-01 至 05、07）
+//
+// 删除 = 状态转成 canceled，再另记一条删除记录。publish / run / event 的行、成片文件和平台内容都不动。
+// 只删能证明没提交过的：查到任何提交痕迹、或者证据读不出来，都不删。
+
+const NOT_DELETED = "NOT EXISTS (SELECT 1 FROM publish_deletion pd WHERE pd.publish_id = p.id)";
+const DELETE_REASON = "你删除了这条平台稿";
+/** schema.sql 里拦作品更新的触发器报的就是这一句；旧版程序会把它原样记进投递的失败原因。 */
+export const WORK_DELETED_IN_DATABASE = "这个作品已经从发布机删除，没有更新。请先把发布机上的 Hifabu 更新到最新版本";
+
+export const isPublishDeleted = (publishId) =>
+  Boolean(open().prepare("SELECT 1 FROM publish_deletion WHERE publish_id = ?").get(publishId));
+export const isWorkDeleted = (workId) =>
+  Boolean(open().prepare("SELECT 1 FROM work_deletion WHERE work_id = ?").get(workId));
+const deletedMessage = (row) => `${platformName(row.platform)}这条已经删除`;
+
+export function assertPublishNotDeleted(row) {
+  if (isPublishDeleted(row.id)) throw coded("publish_deleted", `${deletedMessage(row)}，不能再操作`);
+}
+
+export function assertWorkNotDeleted(workId, fromRelay = false) {
+  if (!isWorkDeleted(workId)) return;
+  const { title } = getWork(workId);
+  if (fromRelay) throw coded(WORK_DELETED_DELIVERY, `「${title}」这一期在这台发布机上删过，没有自动收下`, { action: { workId } });
+  throw coded("work_deleted", `作品「${title}」已经删除，不能再操作`);
+}
+
+/**
+ * 这一期对上的作品删过就抛错，投递由拉取流程留住。v1 按期标识认；旧清单按来源认，
+ * 改了标题又对上好几个作品时，只要其中有删过的也先留住，不当成失败丢掉。
+ */
+export function assertDeliveryWorkKept({ deliveryKey, relayScope = "", sourceKey, title }) {
+  const conn = open();
+  let ids;
+  if (deliveryKey != null) {
+    ids = conn.prepare("SELECT work_id AS id FROM relay_work_key WHERE scope = ? AND work_key = ?").all(relayScope, deliveryKey);
+  } else {
+    const exact = conn.prepare("SELECT id FROM work WHERE source = ? AND title = ?").all(sourceKey, title);
+    ids = exact.length ? exact : conn.prepare("SELECT id FROM work WHERE source = ?").all(sourceKey);
+  }
+  for (const { id } of ids) assertWorkNotDeleted(id, true);
+}
+
+/** 旧版程序被数据库拦下、记成失败的投递号。scope 是投递记录的来源前缀。 */
+export function refusedRelayDeliveries(scope) {
+  const prefix = relayKey(scope ? `${scope}.` : "");
+  return open().prepare(
+    `SELECT key FROM meta WHERE substr(key, 1, ?) = ? AND json_valid(value)
+        AND json_extract(value, '$.state') = 'failed' AND json_extract(value, '$.reason') = ?
+        AND json_extract(value, '$.errorCode') IS NOT ?`,
+  ).all(prefix.length, prefix, WORK_DELETED_IN_DATABASE, WORK_DELETED_DELIVERY)
+    .map(({ key }) => key.slice(prefix.length)).filter((id) => /^dl_[0-9a-f]+$/.test(id));
+}
+
+/** 只有人从「等你处理」点重发，才算核对过平台、确认没发出去。 */
+const excludesSubmission = ({ from, to, reason }) => to === "queued" && reason === "manual_retry" && from === "notify_pending";
+
+const RUNNING_STATES = ["auto_running", "draft_running"];
+const CLICK_LEDGERS = { douyin: "抖音", shipinhao: "视频号" };
+// 草稿生成到一半失败时，只有这些原因能说明还没碰到平台。
+const BEFORE_PLATFORM = new Set(["asset_invalid", "component_missing", "auth", "route_unknown", "route_conflict"]);
+
+/** 事件里还有没有没排除的提交可能。读不懂的记录直接抛错，由调用方按「证据读不出来」处理。 */
+function submissionHistory(conn, row, interruptions) {
+  let published = false;
+  let draftSent = false;
+  let started = null;
+  let doubt = row.error_code === "result_unconfirmed" ? "unconfirmed" : null;
+  let interrupted = false;
+  const events = conn.prepare("SELECT rowid, type, payload_json FROM event WHERE publish_id = ? ORDER BY rowid").all(row.id);
+  const history = [...events, ...interruptions].sort((a, b) => a.rowid - b.rowid);
+  for (const { type, payload_json: json } of history) {
+    const payload = json == null ? {} : JSON.parse(json);
+    if (!payload || typeof payload !== "object") throw new Error("事件内容无法识别");
+    const { from, to, reason } = payload;
+    if (type === "run.interrupted") {
+      if (started == null || (payload.kind && payload.kind !== "publish")) continue;
+      interrupted = true;
+      // 没有提交记录的平台，进程中断在哪一步就说不清了。
+      if (!CLICK_LEDGERS[row.platform] && !hasSubmissionLedger(row.platform)) doubt ??= "interrupted";
+      continue;
+    }
+    if (type === "publish.published" || PUBLISHED_STATES.has(to)) published = true;
+    if (type === "publish.attempt_failed" && payload.error_code === "result_unconfirmed") doubt = "unconfirmed";
+    if (to === "draft_pending") draftSent = true;
+    if (to === "notify_pending") doubt = reason === "result_unconfirmed" ? "unconfirmed" : doubt ?? "manual";
+    if (to === "queued" && row.mode === "manual") doubt ??= "manual";
+    if (from === "draft_running" && to === "failed" && !BEFORE_PLATFORM.has(reason)) doubt ??= "interrupted";
+    // 只有定时清扫会用这个原因收尾：当时适配器已经不在了。
+    if (RUNNING_STATES.includes(from) && reason === "network_unreachable" && !hasSubmissionLedger(row.platform)) doubt ??= "interrupted";
+    if (RUNNING_STATES.includes(to)) started = to;
+    if (excludesSubmission(payload)) {
+      doubt = null;
+      interrupted = false;
+      started = null;
+    } else if (reason === "manual_retry" && interrupted) doubt ??= "interrupted"; // 普通重试会清掉本机的点击记录
+  }
+  // 早期的国际平台没有执行记录，发过但查不到凭据的不能当成没发。
+  if (started && INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform)) {
+    const execution = conn.prepare("SELECT value FROM meta WHERE key = ?").get(intlExecutionKey(row.id));
+    if (!execution) doubt ??= "interrupted";
+    else JSON.parse(execution.value);
+  }
+  return { published, draftSent, doubt };
+}
+
+const hasSubmissionLedger = (platform) => ["bilibili", ...INTERNATIONAL_SUBMISSION_PLATFORMS].includes(platform);
+
+function hasSubmissionRecord(row) {
+  if (CLICK_LEDGERS[row.platform]) return publishClickLedger(row.platform, CLICK_LEDGERS[row.platform]).hasPublishClick(row.id);
+  // TikTok 的两个后端可以换着用，国际平台的记录一起查。
+  const platforms = INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform) ? INTERNATIONAL_SUBMISSION_PLATFORMS
+    : hasSubmissionLedger(row.platform) ? [row.platform] : [];
+  return platforms.some((platform) => publishSubmissionLedger(platform).hasPublishClick(row.id));
+}
+
+/** 这条能不能删：{ outcome: "delete" | "keep" | "blocked", code, reason, nextStep }。 */
+function deletionVerdict(conn, row, interruptions) {
+  const name = platformName(row.platform);
+  const blocked = (code, reason, nextStep) => ({ outcome: "blocked", code, reason, nextStep });
+  const steps = row.state === "notify_pending" ? "" : ["pending_confirm", "skipped"].includes(row.state) ? "选「我自己发」，再"
+    : row.state === "canceled" ? "先恢复这条，选「我自己发」，再" : "先选「不发了」，恢复后选「我自己发」，再";
+  const check = `先到${name}核对有没有发出去。发出去了就留着；确认没发出去的，${steps}点「重发」，之后就能删`;
+  const stays = "这条留在发布机上。平台上的作品要撤下，请到平台处理";
+  if (PUBLISHED_STATES.has(row.state)) return { outcome: "keep", code: "published", reason: `${name}这条已经发出去了` };
+  if (row.state === "auto_running") return blocked("publishing", `${name}这条正在发布`, "等它发完再看");
+  if (row.state === "draft_running") return blocked("drafting", `${name}这条正在生成平台草稿`, "等它结束再看");
+  if (conn.prepare("SELECT 1 FROM run WHERE kind = 'publish' AND target_type = 'publish' AND target_id = ? AND state = 'running'").get(row.id)) {
+    return blocked("claimed", `${name}这条的发布任务已经开始`, "等它结束再看");
+  }
+  if (!Object.hasOwn(PUBLISH_TRANSITIONS, row.state)) return blocked("evidence_unreadable", `${name}这条的状态无法识别`, "先把 Hifabu 更新到最新版本再试");
+  let history;
+  let submitted;
+  try {
+    history = submissionHistory(conn, row, interruptions);
+    submitted = hasSubmissionRecord(row);
+  } catch {
+    return blocked("evidence_unreadable", `${name}这条的发布记录读不出来，不能确认有没有发过`, "先在系统页检查发布机的记录文件，修好后再试");
+  }
+  if (history.published || row.published_at != null) return { outcome: "keep", code: "published", reason: `${name}这条有已发布的记录` };
+  if (row.state === "draft_pending" || history.draftSent) {
+    return blocked("in_draft_box", `${name}这条已经送到平台草稿箱`, `到${name}的草稿箱处理。发出去了就标成已发布；不发的可以收起，但不能删`);
+  }
+  if (row.external_id != null || row.external_url != null) return blocked("platform_receipt", `${name}这条有平台编号或链接`, stays);
+  if (conn.prepare("SELECT 1 FROM post WHERE publish_id = ?").get(row.id)) return blocked("linked_post", `${name}这条已经对应到平台上的作品`, stays);
+  if (conn.prepare("SELECT 1 FROM snapshot WHERE publish_id = ?").get(row.id)) return blocked("has_snapshot", `${name}这条已经采集过数据`, stays);
+  if (submitted) return blocked("submitted", `${name}这条在本机有提交记录，可能已经发出去了`, check);
+  if (history.doubt === "unconfirmed") return blocked("unconfirmed", `${name}这条发过但结果没确认到`, check);
+  if (row.state === "notify_pending" || history.doubt === "manual") return blocked("awaiting_manual", `${name}这条转给人处理过，可能已经手动发出去了`, check);
+  if (history.doubt) return blocked("attempt_interrupted", `${name}这条发到一半中断过，不能确认有没有发出去`, check);
+  return { outcome: "delete", code: null, reason: null };
+}
+
+/**
+ * 删除清单：要删的、要留下的、不能删的，以及这份清单的版本。预览和真正删除用同一份计算，
+ * 版本由每条稿的整行内容、任务、事件和判断结果算出，任何一项变了都对不上。
+ */
+function deletionList(conn, { workId, publishId = null }) {
+  const work = getWork(workId);
+  const rows = conn.prepare(
+    `SELECT p.*, a.platform, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account_name, c.title AS cut_title, c.rev AS cut_rev,
+            EXISTS (SELECT 1 FROM publish_deletion pd WHERE pd.publish_id = p.id) AS deleted
+       FROM publish p JOIN account a ON a.id = p.account_id LEFT JOIN cut c ON c.id = p.cut_id
+      WHERE p.work_id = ? AND (? IS NULL OR p.id = ?) ORDER BY c.position, p.created_at, p.id`,
+  ).all(workId, publishId, publishId);
+  const live = rows.filter((row) => !row.deleted);
+  const interruptions = Map.groupBy(live.length ? conn.prepare(
+    `SELECT rowid, type, payload_json, CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.target') END AS target
+       FROM event WHERE type = 'run.interrupted'`,
+  ).all() : [], ({ target }) => target);
+  // 读不懂的中断记录不知道是哪一条的，每条都按读不出来处理。
+  const unreadable = interruptions.get(null) ?? [];
+  const groups = { delete: [], keep: [], blocked: [] };
+  const facts = [];
+  const runs = conn.prepare("SELECT id, state, attempts, run_after, last_error FROM run WHERE target_type = 'publish' AND target_id = ? ORDER BY id");
+  const events = conn.prepare("SELECT COUNT(*) AS n, MAX(rowid) AS last FROM event WHERE publish_id = ?");
+  for (const row of live) {
+    let { outcome, ...why } = deletionVerdict(conn, row, [...interruptions.get(row.id) ?? [], ...unreadable]);
+    if (publishId && outcome === "keep") {
+      outcome = "blocked";
+      why.nextStep = "已经发出去的留在发布机上。要撤下，请到平台处理";
+    }
+    groups[outcome].push({
+      publishId: row.id, platform: row.platform, account: row.account_name, cutId: row.cut_id, cutTitle: row.cut_title, state: row.state,
+      ...(why.reason ? why : {}),
+    });
+    facts.push([row, runs.all(row.id), events.get(row.id), outcome, why.code]);
+  }
+  const cuts = conn.prepare("SELECT id, title, rev FROM cut WHERE work_id = ? ORDER BY id").all(workId);
+  const removesWork = !publishId && !groups.keep.length && !groups.blocked.length;
+  const version = createHash("sha256")
+    .update(JSON.stringify([publishId, workId, work.title, cuts, rows.filter((row) => row.deleted).map(({ id }) => id), facts])).digest("hex");
+  return {
+    ...(publishId ? { publishId } : {}), workId, title: work.title, version,
+    ...groups, removesWork,
+    canDelete: !groups.blocked.length && (groups.delete.length > 0 || removesWork),
+    note: "只从发布机删除，成片文件还在，平台上的内容不受影响",
+  };
+}
+
+const deletionResult = (conn, dedupeKey) => {
+  const event = conn.prepare("SELECT payload_json FROM event WHERE dedupe_key = ?").get(dedupeKey);
+  return event ? JSON.parse(event.payload_json) : null;
+};
+
+function deletePublishRow(conn, { publishId, workId, version, now }) {
+  const row = getPublish(publishId);
+  if (row.state !== "canceled") transitionPublish(publishId, "canceled", { reason: DELETE_REASON });
+  cancelQueuedPublishRuns(conn, publishId);
+  conn.prepare("INSERT INTO publish_deletion (publish_id, work_id, list_version, deleted_at) VALUES (?,?,?,?)").run(publishId, workId, version, now);
+  const result = { publishId, workId, version, state: "canceled", deleted: [publishId], message: `${platformName(row.platform)}这条已经从发布机删除` };
+  emit({ type: "publish.deleted", publishId, payload: result, dedupeKey: `publish:${publishId}:deleted` });
+  return result;
+}
+
+/** 预览只读；带版本的才真正删，核对和写入在同一个 BEGIN IMMEDIATE 里。被拒绝的留一条事件，不碰任何稿。 */
+function runDeletion(target, version, { repeated, apply }) {
+  const conn = open();
+  if (version == null) {
+    return inTransaction(() => {
+      const wanted = target();
+      return repeated(conn, wanted) ?? { preview: true, ...deletionList(conn, wanted) };
+    });
+  }
+  let where;
+  try {
+    return inTransaction(() => {
+      where = target();
+      const done = repeated(conn, where);
+      if (done) return done;
+      const list = deletionList(conn, where);
+      if (list.version !== version) throw coded("delete_list_changed", "清单和你看过的不一样了，这次什么都没删。请看过新的清单再删", { current: list });
+      if (list.blocked.length) {
+        throw coded("delete_blocked", `有 ${list.blocked.length} 条不能删，这次什么都没删：${list.blocked.map((row) => `${row.reason}（${row.nextStep}）`).join("；")}`,
+          { current: list, blocked: list.blocked });
+      }
+      if (!list.canDelete) throw coded("nothing_to_delete", "没有可以删的平台稿：剩下的都已经发出去了", { current: list });
+      return apply(conn, list, Date.now());
+    }, { immediate: true });
+  } catch (err) {
+    if (where) {
+      emit({ type: where.publishId ? "publish.delete_rejected" : "work.delete_rejected", severity: "warn",
+        payload: { ...where, version, error_code: err.code ?? "delete_failed", message: err.message } });
+    }
+    throw err;
+  }
+}
+
+/** publish.delete：删一条平台稿。不带 version 只看清单。 */
+export function deletePublish({ publishId, version = null }) {
+  return runDeletion(() => {
+    const row = open().prepare("SELECT work_id FROM publish WHERE id = ?").get(publishId);
+    if (!row) throw coded("publish_not_found", `没有这条平台稿：${publishId}`);
+    return { publishId, workId: row.work_id };
+  }, version, {
+    repeated: (conn) => deletionResult(conn, `publish:${publishId}:deleted`),
+    apply: (conn, { workId }, now) => deletePublishRow(conn, { publishId, workId, version, now }),
+  });
+}
+
+/** work.delete：删整个作品。已发布的留下；有任何一条不能删就整次不删。不带 version 只看清单。 */
+export function deleteWork({ workId, version = null }) {
+  return runDeletion(() => {
+    if (!getWork(workId)) throw coded("work_not_found", `没有这个作品：${workId}`);
+    return { workId };
+  }, version, {
+    repeated: (conn) => {
+      const removed = conn.prepare("SELECT list_version FROM work_deletion WHERE work_id = ?").get(workId)?.list_version;
+      return deletionResult(conn, `work:${workId}:deleted:${removed ?? version}`);
+    },
+    apply: (conn, list, now) => {
+      for (const { publishId } of list.delete) deletePublishRow(conn, { publishId, workId, version, now });
+      if (list.removesWork) conn.prepare("INSERT INTO work_deletion (work_id, list_version, deleted_at) VALUES (?,?,?)").run(workId, version, now);
+      const n = list.delete.length;
+      const result = {
+        workId, title: list.title, version, workRemoved: list.removesWork,
+        deleted: list.delete.map(({ publishId }) => publishId), kept: list.keep.map(({ publishId }) => publishId),
+        message: list.removesWork ? `作品「${list.title}」已经从发布机删除${n ? `，一起删了 ${n} 条平台稿` : ""}`
+          : `已删除 ${n} 条平台稿，留下 ${list.keep.length} 条已发布的`,
+      };
+      emit({ type: "work.deleted", payload: result, dedupeKey: `work:${workId}:deleted:${version}` });
+      return result;
+    },
+  });
+}
+
 /** 今天只展示人点过「不发了」的稿，账号换版等自动取消仍从作品查。 */
 export function listDroppedPublishes(groupId) {
   const conn = open();
@@ -3865,7 +4164,7 @@ export function listDroppedPublishes(groupId) {
     `SELECT p.id, p.work_id AS workId, p.cut_id AS cutId, p.external_id, p.external_url, p.published_at,
             a.platform, w.title AS workTitle, (${droppedAtSql}) AS droppedAt
        FROM publish p JOIN account a ON a.id = p.account_id JOIN work w ON w.id = p.work_id
-      WHERE p.state = 'canceled' AND a.removed_at IS NULL AND (? IS NULL OR a.group_id = ?)
+      WHERE p.state = 'canceled' AND a.removed_at IS NULL AND (? IS NULL OR a.group_id = ?) AND ${NOT_DELETED}
      ORDER BY droppedAt DESC, p.id`,
   ).all(groupId, groupId).filter((row) => row.droppedAt != null).map((row) => ({
     publishId: row.id, state: "canceled", platform: row.platform,
@@ -4308,6 +4607,8 @@ function approveBatchIn({ cutId, when, seen, at, missingClock, now, pendingMarks
   if (new Set(all.map((r) => r.work_id)).size > 1) fail("一次只能确认同一个作品的平台稿");
   const what = cut ? `成片「${cut.title}」` : "这几条";
   const { removed, incomplete, blocked, batch: ready, perItem } = confirmBatch(all, preflightDraft);
+  const deleted = all.filter((r) => r.state === "canceled" && isPublishDeleted(r.id))
+    .map((r) => ({ publishId: r.id, platform: r.platform, handle: r.handle, reason: deletedMessage(r) }));
   const named = new Set((seen ?? []).map(markedId));
   // 带了标记就只确认看过的；整支先不发的稿没在看的那份里，不顺带确认。
   const batch = seen ? ready.filter((r) => named.has(r.id) || r.state === "pending_confirm") : ready;
@@ -4317,7 +4618,7 @@ function approveBatchIn({ cutId, when, seen, at, missingClock, now, pendingMarks
     // 看的时候能排、现在被占的，整批都不确认（ACC-user-time-02）。
     const taken = batch.filter((r) => heldNow(r, now)).map((row) => [row, approvalSlot(row, now, false).block]);
     pendingMarks.push(...taken);
-    if (batch.length || !alreadyDone(all, seen, at)) shown = assertSeen(batch, seen, now, { all, whole: true, reasons: [...taken.map(([row, block]) => [row.id, block.reason]), ...blocked.map((b) => [b.publishId, blockedReason(b)]), ...[...removed, ...incomplete].map((x) => [x.publishId, x.reason])] });
+    if (batch.length || !alreadyDone(all, seen, at)) shown = assertSeen(batch, seen, now, { all, whole: true, reasons: [...taken.map(([row, block]) => [row.id, block.reason]), ...blocked.map((b) => [b.publishId, blockedReason(b)]), ...[...removed, ...incomplete, ...deleted].map((x) => [x.publishId, x.reason])] });
   }
   if (!batch.length) {
     if (blocked.length) {
@@ -4328,6 +4629,7 @@ function approveBatchIn({ cutId, when, seen, at, missingClock, now, pendingMarks
     if (all.some((r) => r.state === "queued" && r.removed_at == null && !PER_ITEM_PLATFORMS.includes(r.platform))) {
       return { ...(cut ? { cutId, title: cut.title } : {}), when, approved: [], perItem, already: true, message: cut ? "这支已经确认过了" : "这几条已经确认过了" };
     }
+    if (deleted.length) throw coded("publish_deleted", `${what}没有等确认的平台稿：${deleted.map((x) => x.reason).join("；")}`);
     fail(`${what}没有等确认的平台稿`);
   }
   const held = [];
@@ -4359,6 +4661,7 @@ function approveBatchIn({ cutId, when, seen, at, missingClock, now, pendingMarks
     ...(blocked.length ? { blocked, message: [`已确认 ${approved.length} 条`, ...blocked.map((b) => `${blockedReason(b)}，没带上`)].join("；") } : {}),
     ...(removed.length ? { removed } : {}),
     ...(incomplete.length ? { incomplete } : {}),
+    ...(deleted.length ? { deleted } : {}),
   };
 }
 
@@ -4690,6 +4993,7 @@ function editCutIn({ cutId, rev, language = null, generic = null, platforms = nu
   const conn = open();
   const cut = conn.prepare("SELECT id, work_id, title, rev FROM cut WHERE id = ?").get(cutId);
   if (!cut) fail(`没有这支成片：${cutId}`);
+  assertWorkNotDeleted(cut.work_id);
   if (!Number.isInteger(rev) || rev < 0) fail("rev 必须是整数：用打开编辑时读到的成片版本号");
   if (cut.rev !== rev) throw coded("E_REV_CONFLICT", "这支成片刚在别处改过，重新打开再改", { rev: cut.rev });
   const isObj = (v) => v && typeof v === "object" && !Array.isArray(v);

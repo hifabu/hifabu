@@ -18,7 +18,7 @@ import { offlineError } from "./daemon.mjs";
 import { inactiveInboxStatus } from "./publisher-inbox.mjs";
 import { ping, pullOnce } from "../../relay/src/index.mjs";
 import { listDeliveries, relayConnectionKey } from "../../relay/src/client.mjs";
-import { publisherDeclined } from "../../relay/src/status.mjs";
+import { publisherDeclined, WORK_DELETED_DELIVERY } from "../../relay/src/status.mjs";
 import { ACCEPTED_DELIVERY_SCHEMAS, DELIVERY_FEATURES, assertCutPlatforms, deliveryFileKey, isVersionedDelivery, looksLikeLocalPath, usesCutCovers, usesCutTargets, usesPublishTimes } from "../../relay/src/delivery-v1.mjs";
 import { queueCollect, queueListNow, MAX_ATTEMPTS } from "./runner.mjs";
 import { assetSetOf, ASSET_KIND_LABEL, MAX_IMAGE_NOTE } from "./asset-kind.mjs";
@@ -485,6 +485,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
   function retryPublish({ publishId, again = false }, adapters = byPlatform) {
     let row = store.getPublish(publishId);
     if (!row) fail(`没有这条发布：${publishId}`);
+    store.assertPublishNotDeleted(row);
     if (row.state === "published" || row.state === "published_limited") fail("这条已经发布成功，不需要重试");
     if (row.state === "queued") return { publishId, already: true, state: "queued" };
     if (!RETRYABLE_STATES.has(row.state)) fail(`${store.publishStateMessage(row)}，不能重试`);
@@ -952,12 +953,13 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     const deliveryV1 = isVersionedDelivery(m);
     const plan = deliveryV1 ? deliveryWorkPlan(m, (file) => filePaths[deliveryFileKey(file)], DEFAULT_LANGUAGE)
       : legacyDeliveryPlan(delivery, m, filePaths, inboxDir);
+    // 整个删过的作品先认出来：缺账号组、缺方案这些问题都不该盖过它，补齐设置也不会让它自动入库。
+    const { t: title, sourceKey } = checkWorkPlan(plan, { deliveryV1, allowCopyOverlimit: true });
+    store.assertDeliveryWorkKept({ deliveryKey: deliveryV1 ? m.work.key : undefined, relayScope: accountId, sourceKey, title });
     if (usesCutCovers(m)) checkCoverRatios(plan.cuts);
     const group = deliveryV1 ? store.listGroups().find(({ name }) => name === delivery.group) : store.findGroup(delivery.group);
     const accounts = group ? store.listAccounts({ groupId: group.id }) : [];
     if (!accounts.length) {
-      // The store also validates before writing. Validate here because settings can block that call.
-      checkWorkPlan(plan, { deliveryV1, allowCopyOverlimit: true });
       if (!group) waitForDeliverySetup("delivery_group_missing", `这台发布机上没有账号组「${delivery.group}」`, { group: delivery.group });
       waitForDeliverySetup("delivery_group_empty", `账号组「${group.name}」里还没有账号`, { groupId: group.id });
     }
@@ -1291,8 +1293,11 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
   }
 
   function resolveRelayWaiting(cfg, id, state) {
-    if (relayDecline(cfg, id) || getDeliveryRecord(cfg, id)?.state !== "waiting") return;
+    const known = getDeliveryRecord(cfg, id);
+    const refused = known?.state === "failed" && store.refusedRelayDeliveries(sourceScope(cfg)).includes(id);
+    if (relayDecline(cfg, id) || (known?.state !== "waiting" && !refused)) return;
     store.inTransaction(() => {
+      if (refused) store.setRelayDelivery(sourceDeliveryKey(cfg, id), { ...known, errorCode: WORK_DELETED_DELIVERY });
       clearWaitingRetry(cfg, id);
       emit({
         type: "relay.waiting_resolved",
@@ -1355,6 +1360,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       record: (id, rec, delivery) => recordRelay(id, rec, cfg, delivery),
       localRetries: localRelayRetries(cfg, retryId),
       localDeclines: localRelayDeclines(cfg, retryId),
+      localRefused: store.refusedRelayDeliveries(sourceScope(cfg)),
       isDeclined: (id) => Boolean(relayDecline(cfg, id)),
       retryOnly: retryId != null,
       onReported: (id, state) => markRetryReported(id, state, cfg),
@@ -1663,6 +1669,11 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     },
 
     "work.settle": store.settleWork,
+    "work.delete": (args) => {
+      const result = store.deleteWork(args);
+      for (const id of result.deleted ?? []) retryReady.delete(id);
+      return result;
+    },
     "work.aiGenerated": ({ workId, ai_generated }) => store.setWorkAiGenerated(workId, ai_generated),
 
     "today": ({ group = null } = {}) => {
@@ -2022,6 +2033,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const conn = open();
       const cut = conn.prepare("SELECT * FROM cut WHERE id = ?").get(cutId);
       if (!cut) fail(`没有这支成片：${cutId}（到作品页看有哪些成片）`);
+      store.assertWorkNotDeleted(cut.work_id);
       const version = planVersion(cut.id);
       if (!version) fail(`成片「${cut.title}」没有语言版本，没有素材可发：先把素材补进作品`);
       const scope = group ? requireGroup(group) : store.currentGroup();
@@ -2081,7 +2093,8 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         const requestedAt = publishTimes?.[store.copyPlatformOf(account.platform)];
         const existing = existingByAccount.get(account.id);
         if (existing) {
-          skipped.push({ ...who(account), publishId: existing.id, state: existing.state, reason: "已经有这支成片的平台稿" });
+          skipped.push({ ...who(account), publishId: existing.id, state: existing.state,
+            ...(store.isPublishDeleted(existing.id) ? { deleted: true, reason: "这条平台稿已经删除，不会重新生成" } : { reason: "已经有这支成片的平台稿" }) });
           continue;
         }
         // 文案超限、账号没登录或登录过期不再挡住生成：平台稿照常建成待确认，问题在读取时现算（ACC-confirm-fb-01/02）。
@@ -2248,6 +2261,12 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     "publish.drop": (args) => {
       const result = store.dropPublish(args);
       retryReady.delete(args.publishId);
+      return result;
+    },
+
+    "publish.delete": (args) => {
+      const result = store.deletePublish(args);
+      if (!result.preview) retryReady.delete(args.publishId);
       return result;
     },
 

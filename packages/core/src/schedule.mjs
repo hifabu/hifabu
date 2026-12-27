@@ -5,7 +5,7 @@
 // Web 和 CLI 都只读这里的结果——同一个数字只算一遍，才不会「页面 ≠ CLI --json ≠ /api」。
 
 import { open, transitionPublish, emit } from "./index.mjs";
-import { assertNotClaimed, markPublishTimeChosen, inTransaction, whenLabel } from "./store.mjs";
+import { assertNotClaimed, assertWorkNotDeleted, isPublishDeleted, markPublishTimeChosen, inTransaction, whenLabel } from "./store.mjs";
 
 /** 同一账号前后两条排期相隔不超过这个分钟数就算撞车：一个号不可能同时发两条。 */
 export const CONFLICT_WINDOW_MIN = 30;
@@ -194,9 +194,12 @@ export function listSchedule({ group = null, from = null, to = null, now = Date.
 
 // ------------------------------------------------------------------ 写：改期 / 取消
 
+const deletedNote = (r) => (isPublishDeleted(r.publish_id) ? { deleted: true, reason: "这条已经删除" } : {});
+
 function workPublishes(conn, workId) {
   const work = conn.prepare("SELECT id, title FROM work WHERE id = ?").get(workId);
   if (!work) throw coded("E_NOT_FOUND", `没有这个作品：${workId}`);
+  assertWorkNotDeleted(workId);
   const rows = conn
     .prepare(
       `SELECT p.id AS publish_id, p.work_id, p.state, p.scheduled_at AS at, p.account_id, a.platform, a.handle
@@ -252,7 +255,7 @@ function moveScheduleIn({ workId, at, force }) {
   assertNotClaimed(conn, movable.filter((r) => r.at !== at).map((r) => ({ id: r.publish_id, platform: r.platform })), { code: "E_SCHEDULE_RUNNING" });
   const skipped = rows
     .filter((r) => r.state !== "queued")
-    .map((r) => ({ publishId: r.publish_id, platform: r.platform, state: r.state }));
+    .map((r) => ({ publishId: r.publish_id, platform: r.platform, state: r.state, ...deletedNote(r) }));
 
   const conflicts = conflictsIfMoved(conn, work, movable, at);
   const previous = Math.min(...movable.map((r) => r.at ?? Infinity));
@@ -302,7 +305,7 @@ export function cancelSchedule({ workId }) {
   const targets = rows.filter((r) => CANCELLABLE.has(r.state));
   const skipped = rows
     .filter((r) => !CANCELLABLE.has(r.state))
-    .map((r) => ({ publishId: r.publish_id, platform: r.platform, state: r.state }));
+    .map((r) => ({ publishId: r.publish_id, platform: r.platform, state: r.state, ...deletedNote(r) }));
   if (!targets.length) {
     if (rows.length && rows.every((r) => r.state === "canceled")) {
       return { ok: true, already: true, workId, title: work.title, canceled: [], skipped };

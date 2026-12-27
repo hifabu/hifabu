@@ -106,7 +106,7 @@ export function migrate() {
   addMissingColumns(conn);
   conn.exec(schema); // 幂等：补齐第一遍因缺列而没建成的索引
   backfillCuts(conn);
-  dropLegacyPublishUnique(conn);
+  if (dropLegacyPublishUnique(conn)) conn.exec(schema); // 重建 publish 会一起丢掉它的触发器
   backfillApprovedNow(conn);
   backfillTimeSource(conn);
   unsnapshotGenericCopy(conn);
@@ -267,7 +267,7 @@ function unsnapshotGenericCopy(conn) {
  * 已经去掉约束的库直接返回，所以幂等。
  */
 function dropLegacyPublishUnique(conn) {
-  if (!hasLegacyPublishUnique(conn)) return;
+  if (!hasLegacyPublishUnique(conn)) return false;
   const create = readFileSync(SCHEMA, "utf8").match(/CREATE TABLE IF NOT EXISTS publish \([\s\S]*?\n\);/)?.[0];
   if (!create) throw new Error("schema.sql 里找不到 publish 表定义，无法迁移");
   const cols = conn.prepare("PRAGMA table_info(publish)").all().map((c) => c.name).join(", ");
@@ -295,6 +295,7 @@ function dropLegacyPublishUnique(conn) {
   } finally {
     conn.exec("PRAGMA foreign_keys = ON");
   }
+  return true;
 }
 
 /** Preserve the old calendar exclusions once, including publishes that have since changed state. */

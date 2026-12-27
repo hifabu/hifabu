@@ -443,7 +443,7 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
 
     // 「账号曾失败」：平台清单晚一拍还说已配置（真实机上 /api/platforms 出错被吞成空列表就是这一类），
     // 点了 Connect 后端才说缺凭证。页面要当场转成填写表单，不能退回「没登上 + 取消」的死路。
-    db.prepare("UPDATE account SET state='failed' WHERE id=?").run(ytId);
+    db.prepare("UPDATE account SET state='failed', last_ok_at=created_at WHERE id=?").run(ytId);
     youtube.configured = true; // 清单说已配置，掩盖了真实情况
     await tab.goto(`${base}/system?r=yt2#pollms=200`);
     await tab.waitFor(`document.querySelector(${JSON.stringify(row(ytId))})`, [], { timeout: 15e3, what: "账号曾在 failed 状态" });
@@ -481,10 +481,12 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     youtube.source = "builtin";
     youtube.authorize = true;
     youtube.unverified = true;
-    db.prepare("UPDATE account SET state='expired', last_ok_at=NULL, last_checked_at=NULL WHERE id=?").run(ytId);
+    db.prepare("UPDATE account SET state='ok', last_ok_at=NULL, last_checked_at=created_at - 2 * 86400000 WHERE id=?").run(ytId);
     await tab.goto(`${base}/system?r=ytbuiltin#pollms=200`);
     await watch();
     await waitText(/授权 YouTube/, "接入行展示授权 YouTube");
+    assert.match(await rowText(ytId), /还没登录/);
+    assert.equal(script.seen.some((entry) => entry.cmd === "check" && entry.accountId === ytId), false);
     assert.doesNotMatch(await rowText(ytId), /填应用凭证|client id|secret|Google Cloud/);
     await shot("system-youtube-builtin.png");
     await click(`${row(ytId)} [data-accmenu]`);

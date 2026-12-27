@@ -1177,6 +1177,12 @@
     return relayWaiting().map(({ id, title, reason, errorCode, action }) => {
       const heading = `<b>${title ? `「${esc(title)}」` : "一个新作品"}等发布机处理</b>`;
       const disabled = ui.receiving ? " disabled" : "";
+      if (errorCode === "delivery_work_deleted" && action?.workId && action?.version) {
+        const args = `data-delivery-id="${esc(id)}" data-work-id="${esc(action.workId)}" data-question-version="${esc(action.version)}"`;
+        return notice("wait", `${heading}<p class="sub">${esc(reason)}？</p>`,
+          B(`data-relay-decision="accept" ${args}`, "重新收下", "btn", disabled)
+          + B(`data-relay-decision="decline" ${args}`, "不要了", "btn", disabled));
+      }
       if (ui.relayDismissAsk === id) {
         const description = `relay-dismiss-${esc(id)}`;
         const describedBy = `aria-describedby="${description}"`;
@@ -1185,7 +1191,7 @@
           + B(`data-relaydismiss-yes="${esc(id)}" ${describedBy}`, "确认不收", "btn", disabled));
       }
       const fix = {
-        delivery_group_missing: `建「${esc(action.group)}」组`,
+        delivery_group_missing: `建「${esc(action?.group)}」组`,
         delivery_group_empty: "去接入账号",
         delivery_plan_row_missing: "到发布方案加上",
       }[errorCode];
@@ -2300,6 +2306,25 @@
     }
   }
 
+  async function answerDeletedDelivery({ relayDecision, deliveryId, workId, questionVersion }) {
+    if (ui.receiving) return;
+    ui.receiving = true;
+    draw();
+    try {
+      const result = await post(`/api/relay/deliveries/${encodeURIComponent(deliveryId)}/${relayDecision}`, { workId, version: questionVersion });
+      if (ui.relay) ui.relay.waiting = ui.relay.waiting?.filter((row) => row.id !== deliveryId);
+      toast(result.state === "ingested" ? "已重新收下，到「今天」确认新平台稿" : "这次没有收下这一期，制作机会看到发布机上已删除。");
+    } catch (err) {
+      toast(`没能处理这次投递：${err.message}`);
+    } finally {
+      try { ui.relay = await VK.request("/api/relay"); } catch { /* 下次刷新再核对收件状态 */ }
+      window.VKShell?.refreshHealth();
+      ui.receiving = false;
+      draw();
+      (main.querySelector("[data-relay-decision]") ?? main.querySelector("[data-tab]"))?.focus({ preventScroll: true });
+    }
+  }
+
   async function dismissReceiving(id) {
     if (ui.receiving || ui.relayDismissAsk !== id || !relayWaiting().some((row) => row.id === id)) return;
     ui.receiving = true;
@@ -2403,7 +2428,7 @@
   // 点列表时焦点不离开按钮。
   main.addEventListener("mousedown", (e) => { if (e.target.closest?.(".pfsel-list")) e.preventDefault(); });
   const CLICKABLE = "[data-tab],[data-accmenu],[data-addopen],[data-addcancel],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credreplace],[data-credcancel],[data-credsave],[data-builtinask],[data-builtinno],[data-builtinyes],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-planrules],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logoutyes],[data-switch],[data-switchyes],[data-switchno],[data-remove],[data-removeyes],[data-removeno],[data-ctsave],[data-ipx],[data-fs],[data-fson],[data-fsmenu],[data-fsdetails],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry],[data-details],[data-updcheck],[data-receive],[data-relayfix],[data-relayretry],[data-component-reload]," +
-    "[data-relaydismiss],[data-relaydismiss-no],[data-relaydismiss-yes]," +
+    "[data-relay-decision],[data-relaydismiss],[data-relaydismiss-no],[data-relaydismiss-yes]," +
     "[data-sample-capture],[data-sample-send],[data-sample-delete],[data-pftoggle],[data-pfopt],[data-window-retry]";
   main.addEventListener("click", async (e) => {
     const b = e.target.closest(CLICKABLE);
@@ -2429,6 +2454,7 @@
     else if ("receive" in d) await receiveNow();
     else if (d.relayfix) await fixReceiving(d.relayfix);
     else if (d.relayretry) await retryReceiving(d.relayretry);
+    else if (d.relayDecision) await answerDeletedDelivery(d);
     else if (d.relaydismiss) {
       if (ui.receiving) return;
       ui.relayDismissAsk = d.relaydismiss;

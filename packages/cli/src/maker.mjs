@@ -442,11 +442,18 @@ function makerDirectDelivery({ inbox, state, offline, onDeliveryRead }) {
     return { ...view, message: view.message + " " + receiptSaveMessage };
   };
   const updateReceipt = (receipt, row, activity) => {
-    if (!row) return unreachable(receipt);
-    const view = directDeliveryStatus({ ...activity, ...row }, receipt.publisherName);
-    if (JSON.stringify(view) !== JSON.stringify(receipt.view)) {
+    const latest = state.receipt(receipt.id) ?? receipt;
+    if (!row) return unreachable(latest);
+    const view = directDeliveryStatus({ ...activity, ...row }, latest.publisherName);
+    // An older publisher or a failed deletion lookup can return the original receipt.
+    // Keep irreversible deletions once this machine has seen them.
+    const cached = latest.view;
+    const deleted = new Set((view.summary?.deleted ?? []).filter((item) => item.deleted).map(({ publishId }) => publishId));
+    if ((cached.summary?.workDeleted && !view.summary?.workDeleted)
+      || cached.summary?.deleted?.some((item) => item.deleted && !deleted.has(item.publishId))) return cached;
+    if (JSON.stringify(view) !== JSON.stringify(cached)) {
       try {
-        state.putReceipt({ ...receipt, view });
+        state.putReceipt({ ...latest, view });
       } catch (err) {
         if (!err.code) throw err;
         return { ...view, message: view.message + " " + receiptSaveMessage };

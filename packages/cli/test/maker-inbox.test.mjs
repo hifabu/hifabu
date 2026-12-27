@@ -199,12 +199,19 @@ test("ACC-direct-04: same computer, disconnected account service, five minute cl
   const accountGroup = store.addGroup({ name: group });
   store.addAccount({ platform: "bilibili", handle: "@b", groupId: accountGroup.id });
   let inbox;
+  let deletionLookupFails = false;
   const handlers = createCoreHandlers({ offline: true, inbox: () => inbox, adapters: [{ platform: "bilibili", adapter: { ready: () => null } }] });
   inbox = createPublisherInbox({
     stateDir, identity: () => ({ accountId, deviceId, refreshAt: Infinity }), interfaces: () => ({}),
     now: () => Date.now() + 300_000, refresh: async () => true,
     snapshot: (id) => ({ ...handlers.inboxGroupSnapshot(id), device: { id, name } }),
-    pull: handlers.pullInbox, createRelay: (options) => createRelayServer({ ...options, freeBytes: () => 5 * 1024 ** 3 }),
+    pull: handlers.pullInbox,
+    createRelay: (options) => createRelayServer({ ...options, freeBytes: () => 5 * 1024 ** 3, inbox: {
+      ...options.inbox, makerReceipt: (value) => {
+        if (deletionLookupFails) throw new Error("fixture: cannot read deletion record");
+        return options.inbox.makerReceipt(value);
+      },
+    } }),
     preventSleep: () => () => {},
   });
   t.after(async () => {
@@ -241,10 +248,30 @@ test("ACC-direct-04: same computer, disconnected account service, five minute cl
   assert.equal(details.details.selected.kind, "local");
   assert.equal(details.details.attempts.length, 1);
   assert.doesNotMatch(JSON.stringify(details), /127\.0\.0\.1|inboxKey|"port"|"address"/);
+  const [original, other] = list.deliveries;
+  const publishId = original.summary.drafts[0].publishId;
+  const workId = original.summary.workId;
+  const publish = handlers["publish.delete"]({ publishId });
+  handlers["publish.delete"]({ publishId, version: publish.version });
+  const partial = await run(bundle, "delivery", "show", original.id);
+  assert.match(partial.message, /这条平台稿已在发布机删除，重新交付不会恢复/);
+  assert.deepEqual(partial.summary.drafts, []);
+  assert.equal(partial.summary.created.find((row) => row.publishId === publishId).state, "canceled");
+  assert.equal(partial.summary.workDeleted, undefined);
+  const work = handlers["work.delete"]({ workId });
+  handlers["work.delete"]({ workId, version: work.version });
+  const deleted = (await run(bundle, "delivery", "list")).deliveries;
+  assert.match(deleted.find(({ id }) => id === original.id).message, /发布机上已删除，需要的话重新交一次/);
+  assert.equal(deleted.find(({ id }) => id === other.id).summary.workDeleted, undefined);
+  deletionLookupFails = true;
+  const cached = await run(bundle, "delivery", "show", original.id);
+  assert.equal(cached.summary.workDeleted, true);
+  assert.equal(cached.summary.deleted[0].publishId, publishId);
   await inbox.close();
   const remembered = await run(bundle, "delivery", "show", list.deliveries[0].id);
   assert.equal(remembered.state, "awaiting_confirmation");
   assert.match(remembered.message, /发布机现在连不上，连上后再看/);
+  assert.equal(remembered.summary.workDeleted, true);
 });
 
 test("ACC-direct-04: staggered probes, group and recency priority, cached route, proof failure and renewed registration", async (t) => {

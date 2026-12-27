@@ -18,7 +18,7 @@ import { offlineError } from "./daemon.mjs";
 import { inactiveInboxStatus } from "./publisher-inbox.mjs";
 import { ping, pullOnce } from "../../relay/src/index.mjs";
 import { listDeliveries, relayConnectionKey } from "../../relay/src/client.mjs";
-import { deletedDeliveryDeclined, deletedDeliveryQuestion, publisherDeclined, supersededDelivery, WORK_DELETED_DELIVERY } from "../../relay/src/status.mjs";
+import { deletedDeliveryDeclined, deletedDeliveryQuestion, deletedDraftMessage, publisherDeclined, supersededDelivery, WORK_DELETED_DELIVERY } from "../../relay/src/status.mjs";
 import { deliveryInboxPaths, verifyDeliveryInbox } from "../../relay/src/puller.mjs";
 import { ACCEPTED_DELIVERY_SCHEMAS, DELIVERY_FEATURES, assertCutPlatforms, deliveryFileKey, isVersionedDelivery, looksLikeLocalPath, usesCutCovers, usesCutTargets, usesPublishTimes } from "../../relay/src/delivery-v1.mjs";
 import { queueCollect, queueListNow, MAX_ATTEMPTS } from "./runner.mjs";
@@ -1074,7 +1074,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       for (const x of r.created) created.push({ cutId: cut.id, publishId: x.publishId });
       for (const x of r.skipped) (refreshed.has(x.publishId) ? updated : kept).push({ cutId: cut.id, publishId: x.publishId });
       for (const row of store.deletedDeliveryDrafts(cut.id, group.id)) {
-        deleted.push({ ...row, cutId: cut.id, cut: cut.title, reason: "这条平台稿已经删除，不会重新生成" });
+        deleted.push({ ...row, cutId: cut.id, cut: cut.title, state: "canceled", deleted: true, reason: deletedDraftMessage });
       }
       for (const x of r.rejected) rejected.push({ ...x, account: accountNames.get(x.accountId) || x.handle, cutId: cut.id });
       const keptForCut = [];

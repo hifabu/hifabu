@@ -16,11 +16,18 @@
 .app .filter-seg button:hover{background:var(--hover);color:var(--ink)}
 .app .filter-seg button[aria-pressed=true]{background:#e3e3df;color:var(--ink);font-weight:600}
 .app .works-bar input[type=search]{margin-left:auto;width:200px;height:32px;border-color:var(--line);font-size:13px}
-.wrow{display:flex;align-items:center;gap:14px;padding:12px 16px;border-top:1px solid var(--line2);min-height:56px;text-decoration:none;color:inherit}
-.wrow:first-child{border-top:0;border-radius:var(--r-lg) var(--r-lg) 0 0}
-.wrow:last-child{border-radius:0 0 var(--r-lg) var(--r-lg)}
-.wrow:only-child{border-radius:var(--r-lg)}
-.wrow:hover{background:var(--hover)}
+.work-line{display:flex;align-items:center;border-top:1px solid var(--line2)}
+.work-line:first-child{border-top:0;border-radius:var(--r-lg) var(--r-lg) 0 0}
+.work-line:last-child{border-radius:0 0 var(--r-lg) var(--r-lg)}
+.work-line:only-child{border-radius:var(--r-lg)}
+.work-line:hover{background:var(--hover)}
+.wrow{flex:1;min-width:0;display:flex;align-items:center;gap:14px;padding:12px 16px;min-height:56px;text-decoration:none;color:inherit;border-radius:inherit}
+.work-more{flex:none;position:relative;margin-right:12px}
+.work-more summary{list-style:none;display:grid;place-content:center;min-width:34px;cursor:pointer}
+.work-more summary::-webkit-details-marker{display:none}
+.work-more .more-item{border:0;border-radius:6px;background:var(--paper);padding:7px 10px;min-height:34px;text-align:left}
+.work-more .more-item:hover{background:var(--hover)}
+.work-more>div{position:absolute;right:0;top:calc(100% + 4px);z-index:10;padding:4px;background:var(--paper);border:1px solid var(--ctl);border-radius:9px;white-space:nowrap}
 .wrow .cv{width:96px;height:54px;border-radius:8px;object-fit:cover;background:#e3e3df;flex:none}
 .wrow .grow{flex:1;min-width:0}
 .wrow .t{font-weight:600;font-size:14px;line-height:1.4;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -175,6 +182,17 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
 .rtoast :focus-visible{outline-color:#fffffe}
 @media (max-width:640px){.rtoast button{min-height:44px}}
 @media (prefers-reduced-motion:no-preference){.ghost.back{transition:transform .22s cubic-bezier(.16,1,.3,1)}}
+
+.delete-dialog{margin:auto;width:min(480px,calc(100% - 32px));max-height:calc(100% - 32px);overflow:auto;border:1px solid var(--ctl);border-radius:var(--r-lg);padding:20px;background:var(--paper);color:var(--ink);overflow-wrap:anywhere}
+.delete-dialog::backdrop{background:rgba(0,0,0,.32)}
+.delete-dialog h2{font-size:18px;margin:0 0 10px}
+.delete-dialog p{margin:8px 0}
+.delete-dialog ul{padding-inline-start:22px;margin:4px 0 12px}
+.delete-dialog .acts{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+.delete-dialog .btn{min-height:44px}
+.delete-dialog [data-delete-confirm],.more-item[data-delete-path]{color:var(--bad)}
+[data-delete-slot]:empty{display:none}
+.delete-menu-note{display:block;padding:6px 8px;max-width:min(260px,70vw);white-space:normal;overflow-wrap:anywhere;font-size:13px;color:var(--ink2)}
 </style>
 </head>
 <body data-page="works">
@@ -197,6 +215,16 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     </div>
     <div id="list"><div class="panel loading">正在读作品…</div></div>
   </main>
+  <dialog class="delete-dialog" id="delete-dialog" aria-labelledby="delete-title">
+    <h2 id="delete-title">确认删除</h2>
+    <p data-delete-message role="status"></p>
+    <div data-delete-list></div>
+    <div class="acts">
+      <form method="dialog"><button class="btn" type="submit" autofocus>取消</button></form>
+      <button class="btn" type="button" data-delete-confirm disabled>确认删除</button>
+    </div>
+  </dialog>
+
 </div>
 <script src="/api.js"></script>
 <script src="/shell.js"></script>
@@ -701,14 +729,140 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
           const [cls, txt] = stateText(w);
           const uploaded = w.createdAt != null ? `上传于 ${when(w.createdAt).text}` : "";
           const badges = chips(w);
-          return `<a class="wrow" href="/work?id=${encodeURIComponent(w.id)}">${cover(w.coverVersionId, 96, 54)}` +
+          return `<div class="work-line"><a class="wrow" href="/work?id=${encodeURIComponent(w.id)}">${cover(w.coverVersionId, 96, 54)}` +
             `<div class="grow"><div class="t">${esc(w.title)}</div>${uploaded ? `<div class="faint">${esc(uploaded)}</div>` : ""}</div>` +
-            `${badges ? `<div class="pfs">${badges}</div>` : ""}${sayHtml(cls, txt)}</a>`;
+            `${badges ? `<div class="pfs">${badges}</div>` : ""}${sayHtml(cls, txt)}</a>` +
+            `<details class="work-more"><summary data-delete-menu="/api/works/${encodeURIComponent(w.id)}/delete" data-delete-label="删除作品" data-delete-empty class="btn" aria-label="${esc(w.title)}的更多操作">⋯</summary><div><div data-delete-slot aria-live="polite"></div></div></details></div>`;
         }).join("")}</div>`
       : `<div class="panel empty">${
           !state.works.length ? "这个账号组里还没有作品。新作品送到后会出现在这里。"
             : state.q ? `没有标题里带"${esc(state.q)}"的作品。` : "这个状态下没有作品。"
         } ${state.works.length ? '<button class="link" type="button" data-f="all">看全部</button>' : ""}</div>`;
+  }
+
+  const deletionChecks = new WeakMap();
+
+  async function checkDeletionMenu(menu, anchor, retry = false) {
+    const slot = menu.querySelector("[data-delete-slot]");
+    if (!menu.open) {
+      deletionChecks.delete(menu);
+      slot.replaceChildren();
+      return;
+    }
+    if (!menu.isConnected || (deletionChecks.has(menu) && !retry)) return;
+    const check = {};
+    deletionChecks.set(menu, check);
+    if (retry) anchor.focus();
+    slot.innerHTML = '<span class="delete-menu-note">正在查能不能删…</span>';
+    const current = () => menu.isConnected && menu.open && deletionChecks.get(menu) === check;
+    const path = anchor.dataset.deleteMenu;
+    try {
+      const list = await VK.request(path, { method: "POST", body: {} });
+      if (!current()) return;
+      if (!(list.removesWork || list.delete?.length)) {
+        slot.innerHTML = anchor.hasAttribute("data-delete-empty")
+          ? '<span class="delete-menu-note">没有可删的内容</span>' : "";
+        return;
+      }
+      slot.innerHTML = `<button class="more-item" type="button" data-delete-path="${esc(path)}">${esc(anchor.dataset.deleteLabel)}</button>`;
+      if (retry && document.activeElement === anchor) slot.querySelector("button").focus();
+    } catch (err) {
+      if (!current()) return;
+      slot.innerHTML = `<span class="delete-menu-note">没查到删除清单：${esc(err.message)}</span>` +
+        '<button class="more-item" type="button">重试</button>';
+      const retryButton = slot.querySelector("button");
+      retryButton.addEventListener("click", () => void checkDeletionMenu(menu, anchor, true));
+      if (retry && document.activeElement === anchor) retryButton.focus();
+    }
+  }
+
+  document.addEventListener("toggle", ({ target }) => {
+    const anchor = target.matches?.("details") && target.querySelector(":scope > summary[data-delete-menu]");
+    if (anchor) void checkDeletionMenu(target, anchor);
+  }, true);
+  window.addEventListener("pagehide", () => {
+    for (const anchor of document.querySelectorAll("details[open] > summary[data-delete-menu]")) anchor.parentElement.open = false;
+  });
+
+  let showDelete;
+  function openDelete(button) {
+    showDelete ??= setupDeleteDialog();
+    return showDelete(button);
+  }
+
+  function setupDeleteDialog() {
+    const deleteDialog = document.getElementById("delete-dialog");
+    const deleteMessage = deleteDialog.querySelector("[data-delete-message]");
+    const deleteList = deleteDialog.querySelector("[data-delete-list]");
+    const deleteConfirm = deleteDialog.querySelector("[data-delete-confirm]");
+    const deleteCancel = deleteDialog.querySelector("form button");
+    let deleteRequest = null;
+
+    function showDeleteList(list) {
+      deleteRequest.list = list;
+      const section = (label, rows) => `<p><b>${label}${rows.length} 条</b></p>` +
+        (rows.length ? `<ul>${rows.map((row) => `<li>${esc([row.cutTitle, pfName(row.platform), row.account].filter(Boolean).join(" · "))}：${esc(row.reason)}${row.nextStep ? `。${esc(row.nextStep)}` : ""}</li>`).join("")}</ul>` : "");
+      deleteList.innerHTML = `<p>「${esc(list.title)}」${list.removesWork ? "将从作品列表移除。" : ""}</p>` +
+        section(list.canDelete ? "将删除 " : "可删 ", list.delete) + section("留下 ", list.keep) + section("不能删 ", list.blocked) +
+        `<p class="sub">${esc(list.note)}</p>`;
+      deleteConfirm.disabled = !list.canDelete;
+    }
+
+    async function open(button) {
+      if (deleteDialog.open) return;
+      const request = { path: button.dataset.deletePath, anchor: button.closest("details")?.querySelector("summary") };
+      deleteRequest = request;
+      deleteDialog.querySelector("h2").textContent = button.textContent;
+      deleteMessage.textContent = "正在核对删除清单…";
+      deleteList.replaceChildren();
+      deleteConfirm.disabled = true;
+      deleteDialog.showModal();
+      request.anchor?.closest("details")?.removeAttribute("open");
+      try {
+        const result = await VK.request(request.path, { method: "POST", body: {} });
+        if (deleteRequest !== request || !deleteDialog.open) return;
+        deleteMessage.textContent = result.preview ? "" : result.message;
+        if (result.preview) showDeleteList(result);
+      } catch (err) {
+        if (deleteRequest === request && deleteDialog.open) deleteMessage.textContent = err.message;
+      }
+    }
+
+    deleteDialog.addEventListener("cancel", (event) => {
+      if (deleteCancel.disabled) event.preventDefault();
+    });
+    deleteDialog.addEventListener("close", () => {
+      deleteRequest?.anchor?.focus();
+      deleteRequest = null;
+    });
+    deleteConfirm.addEventListener("click", async () => {
+      if (!deleteRequest?.list?.canDelete || deleteConfirm.disabled) return;
+      const { path, list } = deleteRequest;
+      deleteCancel.disabled = deleteConfirm.disabled = true;
+      deleteMessage.textContent = "正在删除…";
+      let result;
+      try {
+        result = await VK.request(path, { method: "POST", body: { version: list.version } });
+      } catch (err) {
+        deleteMessage.textContent = err.message;
+        if (err.current) showDeleteList(err.current);
+        else deleteConfirm.disabled = false;
+        deleteCancel.disabled = false;
+        (deleteConfirm.disabled ? deleteCancel : deleteConfirm).focus();
+        return;
+      }
+      deleteCancel.disabled = false;
+      deleteDialog.close();
+      shell.toast(result.message);
+      try {
+        await load();
+        await shell.refreshTodo?.(null, { notify: true });
+      } catch (err) {
+        shell.toast(`${result.message}。列表还没刷新：${err.message}`);
+      }
+      document.getElementById("q").focus({ preventScroll: true });
+    });
+    return open;
   }
 
   // ---------------------------------------------------------------- 改时间（ACC-cal-edit-04 至 09）
@@ -1093,6 +1247,8 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
   }
 
   document.addEventListener("click", (e) => {
+    const deleteButton = e.target.closest("[data-delete-path]");
+    if (deleteButton) return void openDelete(deleteButton);
     if (editClick(e)) return;
     let v = e.target.closest("[data-sel]");
     if (v) {
@@ -1142,6 +1298,11 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
   try {
     await VK.ready();
     await load();
+    const deletion = window.sessionStorage?.getItem("vk.deleteResult");
+    if (deletion) {
+      window.sessionStorage?.removeItem("vk.deleteResult");
+      shell.toast(deletion);
+    }
   } catch (err) {
     document.getElementById("list").innerHTML = `<div class="panel empty">读不到作品：${esc(err.message)}</div>`;
     document.getElementById("seg").innerHTML = "";

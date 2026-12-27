@@ -18,7 +18,8 @@ import { offlineError } from "./daemon.mjs";
 import { inactiveInboxStatus } from "./publisher-inbox.mjs";
 import { ping, pullOnce } from "../../relay/src/index.mjs";
 import { listDeliveries, relayConnectionKey } from "../../relay/src/client.mjs";
-import { publisherDeclined, WORK_DELETED_DELIVERY } from "../../relay/src/status.mjs";
+import { deletedDeliveryDeclined, deletedDeliveryQuestion, publisherDeclined, supersededDelivery, WORK_DELETED_DELIVERY } from "../../relay/src/status.mjs";
+import { deliveryInboxPaths, verifyDeliveryInbox } from "../../relay/src/puller.mjs";
 import { ACCEPTED_DELIVERY_SCHEMAS, DELIVERY_FEATURES, assertCutPlatforms, deliveryFileKey, isVersionedDelivery, looksLikeLocalPath, usesCutCovers, usesCutTargets, usesPublishTimes } from "../../relay/src/delivery-v1.mjs";
 import { queueCollect, queueListNow, MAX_ATTEMPTS } from "./runner.mjs";
 import { assetSetOf, ASSET_KIND_LABEL, MAX_IMAGE_NOTE } from "./asset-kind.mjs";
@@ -955,15 +956,33 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     return open().prepare("SELECT * FROM cut_version WHERE cut_id = ? ORDER BY language = 'zh' DESC, rowid LIMIT 1").get(cutId);
   }
 
+  function deliveryPlan(delivery, filePaths, inboxDir) {
+    const m = delivery.manifest ?? {};
+    return isVersionedDelivery(m) ? deliveryWorkPlan(m, (file) => filePaths[deliveryFileKey(file)], DEFAULT_LANGUAGE)
+      : legacyDeliveryPlan(delivery, m, filePaths, inboxDir);
+  }
+
+  function observeDelivery(delivery, inboxDir, accountId) {
+    const deliveryV1 = isVersionedDelivery(delivery.manifest);
+    let identity;
+    try {
+      const plan = deliveryPlan(delivery, deliveryInboxPaths(delivery, inboxDir), inboxDir);
+      const { t: title, sourceKey } = checkWorkPlan(plan, { deliveryV1, allowCopyOverlimit: true });
+      identity = { deliveryKey: deliveryV1 ? delivery.manifest.work.key : undefined, relayScope: accountId, sourceKey, title };
+    } catch {
+      // 格式不对的清单由正常拉取流程记录失败，不替代已有效的询问。
+      return;
+    }
+    store.observeDeletedDelivery(accountId, delivery.id, identity);
+  }
+
   /** 已下载的投递先校验；本机可修的设置问题留下这期，平台稿一律待确认。 */
-  function ingestDelivery(delivery, filePaths, inboxDir, accountId) {
+  function ingestDelivery(delivery, filePaths, inboxDir, accountId, reacceptWorkId) {
     const m = delivery.manifest ?? {};
     const deliveryV1 = isVersionedDelivery(m);
-    const plan = deliveryV1 ? deliveryWorkPlan(m, (file) => filePaths[deliveryFileKey(file)], DEFAULT_LANGUAGE)
-      : legacyDeliveryPlan(delivery, m, filePaths, inboxDir);
-    // 整个删过的作品先认出来：缺账号组、缺方案这些问题都不该盖过它，补齐设置也不会让它自动入库。
+    const plan = deliveryPlan(delivery, filePaths, inboxDir);
     const { t: title, sourceKey } = checkWorkPlan(plan, { deliveryV1, allowCopyOverlimit: true });
-    store.assertDeliveryWorkKept({ deliveryKey: deliveryV1 ? m.work.key : undefined, relayScope: accountId, sourceKey, title });
+    if (!reacceptWorkId) store.assertDeliveryWorkKept({ deliveryKey: deliveryV1 ? m.work.key : undefined, relayScope: accountId, sourceKey, title });
     if (usesCutCovers(m)) checkCoverRatios(plan.cuts);
     const group = deliveryV1 ? store.listGroups().find(({ name }) => name === delivery.group) : store.findGroup(delivery.group);
     const accounts = group ? store.listAccounts({ groupId: group.id }) : [];
@@ -985,7 +1004,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     let submitted;
     const up = store.upsertWork(plan, {
       // 0.1.0 按制作机路径匹配；更早没有来源的清单沿用投递号。
-      relay: true, deliveryKey: deliveryV1 ? m.work.key : undefined, relayScope: accountId, relayDelivery: { id: delivery.id }, relayTargetIds,
+      relay: true, deliveryKey: deliveryV1 ? m.work.key : undefined, relayScope: accountId, relayDelivery: { id: delivery.id }, relayTargetIds, reacceptWorkId,
       applyRelayDrafts: (workId, routes, changes) => {
         for (const { id, platforms } of routes) {
           if (deliveryV1 && platforms) continue;
@@ -1013,6 +1032,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     const kept = [];
     const pendingIds = [];
     const rejected = [];
+    const deleted = [];
     const cutReports = [];
     const schedule = [];
     const warnings = [];
@@ -1053,6 +1073,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       pendingIds.push(...pending.map((p) => p.publishId));
       for (const x of r.created) created.push({ cutId: cut.id, publishId: x.publishId });
       for (const x of r.skipped) (refreshed.has(x.publishId) ? updated : kept).push({ cutId: cut.id, publishId: x.publishId });
+      for (const row of store.deletedDeliveryDrafts(cut.id, group.id)) {
+        deleted.push({ ...row, cutId: cut.id, cut: cut.title, reason: "这条平台稿已经删除，不会重新生成" });
+      }
       for (const x of r.rejected) rejected.push({ ...x, account: accountNames.get(x.accountId) || x.handle, cutId: cut.id });
       const keptForCut = [];
       const skippedIds = new Set(r.skipped.map(({ publishId }) => publishId));
@@ -1072,7 +1095,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           ...(route.targeted ? { kept: keptForCut, removed: route.removed } : {}) });
       }
     }
-    const noDrafts = !created.length && !cuts.some((c) => c.publishes?.length);
+    const noDrafts = !created.length && !deleted.length && !cuts.some((c) => c.publishes?.length);
     if (noDrafts && !schedule.length) {
       const notes = [...new Set(rejected.map((x) => `${x.platform}：${x.reason}`))];
       fail(`作品「${work.title}」已送到，但一条平台稿都没生成：${notes.join("；") || "账号组里没有能发的账号"}`);
@@ -1092,9 +1115,12 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const cutId = [...created, ...updated, ...kept].find((x) => x.publishId === id)?.cutId;
       return { publishId: id, cutId, cut: cutTitle.get(cutId) ?? null, platform: row.platform, accountId: row.account_id, account: row.account_name, handle: row.handle, ...suggested(row), blockers: blockerMap[id] ?? [] };
     });
+    const deletedNote = deleted.length
+      ? `以下平台稿已经删除，不会重新生成：${deleted.map((p) => `${platformLabel(p.platform)} ${p.account}「${p.cut}」`).join("、")}` : null;
     const reason = [
       ...(published.length ? [`以下平台稿已发布，保留原发布：${published.join("、")}`] : []),
       ...(confirmed.length ? [`以下平台稿已确认，保留原内容和状态：${confirmed.join("、")}`] : []),
+      ...(deletedNote ? [deletedNote] : []),
     ].join("；");
     const summary = deliverySummary({ workId: work.id, drafts, created: created.map(entry), updated: updated.map(entry), kept: kept.map(entry), rejected });
     summary.problems.push(...coverProblems);
@@ -1102,6 +1128,10 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     if (noDrafts) summary.message = "已收到成片，这次没有生成平台稿。请查看排期回报。";
     if (submitted) summary.cuts = cutReports;
     if (warnings.length) summary.warnings = warnings;
+    if (deleted.length) {
+      summary.deleted = deleted;
+      summary.message += `\n${deletedNote}。`;
+    }
     if (changes?.publishedChanged?.length) {
       summary.publishedChanged = changes.publishedChanged.map(({ cutId, publishId, fields }) => {
         const row = store.getPublish(publishId);
@@ -1225,6 +1255,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
   const sourceScope = ({ accountId, sourceKey }) => sourceKey ?? accountId;
   const sourceDeliveryKey = (cfg, id) => deliveryKey(sourceScope(cfg), id);
+  const inboxDirectory = (cfg) => cfg.inboxDir ?? joinPath(paths().state, "relay-inbox", cfg.accountId ?? "");
   function relaySourceIdentity(cfg) {
     if (cfg.sourceKey) return cfg.sourceKey;
     if (!cfg.url || !cfg.pullToken || (!cfg.accountId && typeof cfg.pullToken !== "string")) return null;
@@ -1234,6 +1265,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     const declined = pullState(cfg.accountId).declined ?? {};
     return Object.hasOwn(declined, id) ? declined[id] : undefined;
   };
+  const declineResult = (cfg, id) => relayDecline(cfg, id)?.deletedWork ? deletedDeliveryDeclined : publisherDeclined;
 
   function localRelayDeclines(cfg, id) {
     const source = relaySourceIdentity(cfg);
@@ -1253,7 +1285,11 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
   function getDeliveryRecord(cfg, id) {
     const shared = store.getRelayDelivery(deliveryKey(cfg.accountId, id));
-    return !cfg.sourceKey || shared?.state === "ingested" ? shared : store.getRelayDelivery(sourceDeliveryKey(cfg, id));
+    if (shared?.state === "ingested") return shared;
+    const question = store.getDeletedDelivery(cfg.accountId, id);
+    if (question?.state === "superseded") return supersededDelivery;
+    if (question?.state === "resolved") return { state: "resolved" };
+    return cfg.sourceKey ? store.getRelayDelivery(sourceDeliveryKey(cfg, id)) : shared;
   }
 
   function recordRelay(id, rec, cfg, delivery) {
@@ -1301,10 +1337,12 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
   }
 
   function resolveRelayWaiting(cfg, id, state) {
-    const known = getDeliveryRecord(cfg, id);
-    const refused = known?.state === "failed" && store.refusedRelayDeliveries(sourceScope(cfg)).includes(id);
-    if (relayDecline(cfg, id) || (known?.state !== "waiting" && !refused)) return;
     store.inTransaction(() => {
+      const known = getDeliveryRecord(cfg, id);
+      const refused = known?.state === "failed" && store.refusedRelayDeliveries(sourceScope(cfg)).includes(id);
+      if (relayDecline(cfg, id) || (known?.state !== "waiting" && !refused)) return;
+      const question = store.getDeletedDelivery(cfg.accountId, id);
+      if (question?.state === "waiting") store.decideDeletedDelivery(cfg.accountId, { id, ...question }, "resolved");
       if (refused) store.setRelayDelivery(sourceDeliveryKey(cfg, id), { ...known, errorCode: WORK_DELETED_DELIVERY });
       clearWaitingRetry(cfg, id);
       emit({
@@ -1357,7 +1395,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
   function pullSource(cfg, retryId) {
     const { accountId, sourceKey } = cfg;
-    const inboxDir = cfg.inboxDir ?? joinPath(paths().state, "relay-inbox", accountId ?? "");
+    const inboxDir = inboxDirectory(cfg);
     return pullOnce({
       url: cfg.url,
       token: cfg.pullToken,
@@ -1365,11 +1403,13 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       groupSnapshot: sourceKey ? undefined : publisherGroupSnapshot(cfg.defaultGroup),
       log,
       getRecord: (id) => getDeliveryRecord(cfg, id),
+      observe: (delivery) => observeDelivery(delivery, inboxDir, accountId),
       record: (id, rec, delivery) => recordRelay(id, rec, cfg, delivery),
       localRetries: localRelayRetries(cfg, retryId),
       localDeclines: localRelayDeclines(cfg, retryId),
       localRefused: store.refusedRelayDeliveries(sourceScope(cfg)),
       isDeclined: (id) => Boolean(relayDecline(cfg, id)),
+      declineResult: (id) => declineResult(cfg, id),
       retryOnly: retryId != null,
       onReported: (id, state) => markRetryReported(id, state, cfg),
       onResolved: (id, state) => resolveRelayWaiting(cfg, id, state),
@@ -1377,9 +1417,21 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       sourceBlobPath: cfg.blobPath,
       isCurrent: cfg.isCurrent ?? (() => relaySourceIdentity(relayConfig()) === relaySourceIdentity(cfg)),
       ingest(d, filePaths) {
-        const result = ingestDelivery(d, filePaths, inboxDir, accountId);
-        const name = d.manifest?.from?.device;
-        return sourceKey ? { ...result, fromMaker: safeLabel(name) ? name : "制作机" } : result;
+        // 下载期间作品也可能被删除。在动作品前再核对一次。
+        observeDelivery(d, inboxDir, accountId);
+        const question = store.getDeletedDelivery(accountId, d.id);
+        if (question?.state === "waiting") {
+          const { workId, version } = question;
+          throw Object.assign(new Error(deletedDeliveryQuestion), { code: WORK_DELETED_DELIVERY, action: { workId, version } });
+        }
+        return store.inTransaction(() => {
+          const known = getDeliveryRecord(cfg, d.id);
+          if (known?.state === "ingested") return known;
+          if (relayDecline(cfg, d.id) || ["resolved", "superseded", "declined"].includes(store.getDeletedDelivery(accountId, d.id)?.state)) {
+            throw store.staleDeletedDelivery();
+          }
+          return saveRelayIngest(d, filePaths, cfg);
+        }, { immediate: true });
       },
       localFiles: ({ manifest }) => {
         if (sourceKey) return [];
@@ -1418,50 +1470,135 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     });
   }
 
+  function saveRelayIngest(delivery, filePaths, cfg, reacceptWorkId) {
+    const result = ingestDelivery(delivery, filePaths, inboxDirectory(cfg), cfg.accountId, reacceptWorkId);
+    const name = delivery.manifest?.from?.device;
+    if (cfg.sourceKey) result.fromMaker = safeLabel(name) ? name : "制作机";
+    recordRelay(delivery.id, { ...result, state: "ingested", at: Date.now(), title: delivery.manifest?.work?.title ?? delivery.manifest?.title }, cfg, delivery);
+    return result;
+  }
+
   async function retryRelayDelivery({ id }) {
     const direct = inbox()?.connection();
     const cfg = direct && localRelayRetries(direct, id).length ? direct : relayConfig();
     if (!localRelayRetries(cfg, id).length) fail("这台发布机没有这期待处理的成片。");
     if (cfg.sourceKey) await inbox().retry(id);
     else await pullRound(id);
-    if (relayDecline(cfg, id)) return { id, state: "failed", ...publisherDeclined };
+    if (relayDecline(cfg, id)) return { id, state: "failed", ...declineResult(cfg, id) };
     const { state, reason, errorCode } = getDeliveryRecord(cfg, id);
     return { id, state, ...(reason ? { reason } : {}), ...(errorCode ? { errorCode } : {}) };
   }
 
-  function dismissRelayDelivery({ id }) {
-    const relay = relayConfig();
-    const direct = inbox()?.connection();
-    const sources = [direct, relay].filter(Boolean);
-    const result = { id, state: "failed", ...publisherDeclined };
-    const candidates = sources.filter((source) => localRelayRetries(source, id).length
-      && getDeliveryRecord(source, id)?.state === "waiting");
-    const [cfg] = candidates;
-    if (!cfg) {
-      if (sources.some((source) => relayDecline(source, id))) return result;
-      const message = "这台发布机没有这期待处理的成片。";
-      const code = "delivery_not_waiting";
-      emitDeliveryFailure(id, { errorCode: code, reason: message }, `${deliveryKey(relay.accountId, id)}:dismiss_failed`);
-      throw Object.assign(new Error(message), { code });
+  const relaySources = () => [inbox()?.connection(), relayConfig()].filter((cfg) =>
+    cfg && relaySourceIdentity(cfg) && (cfg.isCurrent?.() ?? true));
+  const deliveryDecisionError = (code, message) => Object.assign(new Error(message), { code });
+
+  function decisionSources(args, decision) {
+    if (machineRelay()?.role === "maker") throw store.staleDeletedDelivery();
+    const sources = relaySources().filter((cfg) => {
+      const question = store.getDeletedDelivery(cfg.accountId, args.id);
+      return question?.workId === args.workId && question.version === args.version;
+    });
+    if (!sources.length) throw store.staleDeletedDelivery();
+    const { state } = store.getDeletedDelivery(sources[0].accountId, args.id);
+    if (state === decision) return { cfg: sources[0], repeated: true, waiting: [] };
+    if (state === "accepted" || state === "declined") {
+      throw deliveryDecisionError("delivery_question_answered", "这次投递已经处理，请刷新查看结果");
     }
-    const waiting = candidates.filter((source) => source.accountId === cfg.accountId);
-    store.inTransaction(() => {
-      for (const source of waiting) clearWaitingRetry(source, id);
-      const { declined } = pullState(cfg.accountId);
-      patchPullState(cfg.accountId, { declined: {
-        ...declined, [id]: { at: Date.now(), pending: waiting.map(relaySourceIdentity) },
-      } });
-      emitDeliveryFailure(id, result, `${deliveryKey(cfg.accountId, id)}:declined`);
-    }, { immediate: true });
-    if (relayRoundAccount === cfg.accountId) {
+    if (state !== "waiting") throw store.staleDeletedDelivery();
+    const waiting = sources.filter((cfg) => localRelayRetries(cfg, args.id).length
+      && getDeliveryRecord(cfg, args.id)?.errorCode === WORK_DELETED_DELIVERY);
+    if (!waiting.length) throw deliveryDecisionError("delivery_not_waiting", "这次投递的成片还没在本机备齐");
+    return { cfg: waiting[0], waiting };
+  }
+
+  function reportRelayDecision(cfg, id) {
+    if (offline && !isLocalRelay(cfg.url)) return;
+    const report = cfg.sourceKey ? inbox().retry(id) : pullRound(id);
+    void report.catch((err) => log(`[relay] 下轮补报 ${id}（${err.code ?? "relay_error"}）：${err.message}`));
+  }
+
+  async function acceptRelayDelivery(args) {
+    const { id } = args;
+    const resultOf = (cfg) => {
+      const { workId, summary, reason } = getDeliveryRecord(cfg, id);
+      return { id, state: "ingested", workId, summary, ...(reason ? { reason } : {}) };
+    };
+    try {
+      const initial = decisionSources(args, "accepted");
+      if (initial.repeated) return resultOf(initial.cfg);
+      const { cfg } = initial;
+      const [{ delivery }] = localRelayRetries(cfg, id);
+      const filePaths = await verifyDeliveryInbox(delivery, inboxDirectory(cfg));
+      const result = store.inTransaction(() => {
+        const current = decisionSources(args, "accepted");
+        if (current.repeated) return resultOf(current.cfg);
+        if (!current.waiting.some((source) => relaySourceIdentity(source) === relaySourceIdentity(cfg))) {
+          throw store.staleDeletedDelivery();
+        }
+        store.decideDeletedDelivery(cfg.accountId, args, "accepted");
+        const { workId } = saveRelayIngest(delivery, filePaths, cfg, args.workId);
+        emit({ type: "relay.waiting_resolved", payload: { id, state: "accepted", workId, deletedWorkId: args.workId, message: "重新收下了这一期" } });
+        return resultOf(cfg);
+      }, { immediate: true });
+      reportRelayDecision(cfg, id);
+      return result;
+    } catch (err) {
+      emitDeliveryFailure(id, { errorCode: err.code ?? "ingest_failed", reason: err.message }, `${sourceDeliveryKey(relayConfig(), id)}:accept:${err.code ?? "ingest_failed"}`);
+      throw err;
+    }
+  }
+
+  function dismissRelayDelivery(args, deletedWork = false) {
+    const { id } = args;
+    const result = { id, state: "failed", ...(deletedWork ? deletedDeliveryDeclined : publisherDeclined) };
+    let waiting = [];
+    let cfg;
+    try {
+      store.inTransaction(() => {
+        const sources = relaySources();
+        if (deletedWork) {
+          const decision = decisionSources(args, "declined");
+          ({ cfg, waiting } = decision);
+          if (decision.repeated) return;
+          store.decideDeletedDelivery(cfg.accountId, args, "declined");
+        } else {
+          if (sources.some((source) => {
+            const record = getDeliveryRecord(source, id);
+            return store.getDeletedDelivery(source.accountId, id)?.state === "waiting"
+              || (record?.errorCode === WORK_DELETED_DELIVERY && record.state === "waiting");
+          })) {
+            throw deliveryDecisionError("delivery_question_required", "这一期需要回答是否重新收下，请刷新后用 relay decline 回答询问");
+          }
+          const candidates = sources.filter((source) => localRelayRetries(source, id).length
+            && getDeliveryRecord(source, id)?.state === "waiting");
+          [cfg] = candidates;
+          if (!cfg) {
+            const declined = sources.find((source) => relayDecline(source, id));
+            if (declined) {
+              Object.assign(result, declineResult(declined, id));
+              return;
+            }
+            throw deliveryDecisionError("delivery_not_waiting", "这台发布机没有这期待处理的成片。");
+          }
+          waiting = candidates.filter((source) => source.accountId === cfg.accountId);
+        }
+        for (const source of waiting) clearWaitingRetry(source, id);
+        const { declined } = pullState(cfg.accountId);
+        patchPullState(cfg.accountId, { declined: {
+          ...declined, [id]: { at: Date.now(), pending: waiting.map(relaySourceIdentity), ...(deletedWork && { deletedWork }) },
+        } });
+        emitDeliveryFailure(id, result, `${deliveryKey(cfg.accountId, id)}:declined`);
+      }, { immediate: true });
+    } catch (err) {
+      emitDeliveryFailure(id, { errorCode: err.code ?? "dismiss_failed", reason: err.message }, `${deliveryKey(relayConfig().accountId, id)}:dismiss:${err.code ?? "dismiss_failed"}`);
+      throw err;
+    }
+    if (waiting.length && relayRoundAccount === cfg.accountId) {
       if (relayDownloading?.id === id) relayDownloading = null;
       if (relayRound) relayRound.items = relayRound.items.filter((item) => item.id !== id);
     }
-    for (const source of waiting) {
-      if (offline && !isLocalRelay(source.url)) continue;
-      const report = source.sourceKey ? inbox().retry(id) : pullRound(id);
-      void report.catch((err) => log(`[relay] 下轮补报 ${id} 拒收（${err.code ?? "relay_error"}）：${err.message}`));
-    }
+    for (const source of waiting) reportRelayDecision(source, id);
     return result;
   }
 
@@ -1562,7 +1699,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
     "relay.pull": () => pullRound(),
     "relay.retry": retryRelayDelivery,
-    "relay.dismiss": dismissRelayDelivery,
+    "relay.dismiss": (args) => dismissRelayDelivery(args),
+    "relay.accept": acceptRelayDelivery,
+    "relay.decline": (args) => dismissRelayDelivery(args, true),
 
     "update.status": () => {
       const status = updates.statusView();

@@ -1,4 +1,4 @@
-// 已删除的作品再收到同一期：不自动入库，投递留在本机（ACC-delete-13 的收件部分）。询问和重新收下在下一单。
+// 已删除的作品再收到同一期：发布机保留投递，等待带版本的本机决定。
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
@@ -6,6 +6,9 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 
 process.env.HIFABU_OFFLINE = "1";
 const ROOT = mkdtempSync(join(tmpdir(), "vk-dl-"));
@@ -13,9 +16,11 @@ process.env.HIFABU_HOME = join(ROOT, "start");
 const core = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
+const { startDaemon } = await import("../src/daemon.mjs");
+const { findCommand, MAKER_COMMANDS } = await import("../src/commands.mjs");
 const { createPublisherInbox } = await import("../src/publisher-inbox.mjs");
 const { updateConfig } = await import("../src/config.mjs");
-const { createRelayServer, getDeliveryStatus, pushDelivery } = await import("../../relay/src/index.mjs");
+const { createRelayServer, getDeliveryStatus, pushDelivery, reportState } = await import("../../relay/src/index.mjs");
 const { deliveryFiles } = await import("../../relay/src/delivery-v1.mjs");
 const { deliveryStatusView } = await import("../../relay/src/status.mjs");
 
@@ -26,6 +31,7 @@ const freeBytes = () => 50 * 1024 ** 3;
 const adapters = ["bilibili", "youtube"].map((platform) => ({ platform, adapter: { ready: () => null } }));
 const mk = () => createCoreHandlers({ adapters, log: () => {} });
 const remove = (handlers, name, args) => handlers[name]({ ...args, version: handlers[name](args).version });
+const answer = ({ id, action: { workId, version } }) => ({ id, workId, version });
 after(() => {
   core.close();
   rmSync(ROOT, { recursive: true, force: true });
@@ -57,16 +63,177 @@ async function fixture(t, name) {
   updateConfig({ relay: { url, pull_token: PULL } });
   const groupId = store.addGroup({ name: GROUP }).id;
   for (const { platform } of adapters) store.addAccount({ platform, handle: `@${platform}`, groupId });
-  const send = async (m = manifest(), target = { url, token: PUSH }) => (await pushDelivery({ ...target, group: GROUP, manifest: m,
-    files: deliveryFiles(m).map((file) => ({ ...file, path: join(ROOT, "src", file.name) })) })).id;
+  const send = async (m = manifest(), target = { url, token: PUSH }, files = deliveryFiles(m)) => {
+    return (await pushDelivery({ ...target, group: GROUP, manifest: m,
+      files: files.map((file) => ({ ...file, path: join(ROOT, "src", file.name) })) })).id;
+  };
   const handlers = mk();
   const id = await send();
   assert.deepEqual((await handlers["relay.pull"]()).ingested, [id]);
-  return { home, url, dataDir, groupId, send, handlers, workId: store.getRelayDelivery(id).workId, read: (id) => getDeliveryStatus({ url, token: PULL, id }) };
+  return { home, url, dataDir, groupId, send, handlers, initialId: id, workId: store.getRelayDelivery(id).workId,
+    read: (id) => getDeliveryStatus({ url, token: PULL, id }) };
 }
 const snapshot = () => ["work", "cut", "cut_version", "publish"].map((table) => core.open().prepare(`SELECT * FROM ${table} ORDER BY id`).all());
 
-test("ACC-delete-13 已删除的作品收到同一期：不入库、留住投递；定时拉取、手动重试、重启都一样；可以选不收了", async (t) => {
+test("ACC-delete-06/11、ACC-iface-02 首次收到的顺序决定询问，收下生成全新编号，后续正常更新", async (t) => {
+  const f = await fixture(t, "accept");
+  const beforeDelete = await f.send(manifest("删除前已交"));
+  const originals = await Promise.all([f.initialId, beforeDelete].map(f.read));
+  remove(f.handlers, "work.delete", { workId: f.workId });
+  const originalRows = snapshot();
+  const afterDelete = await f.send(manifest("删除后新交"));
+  const replay = await f.read(afterDelete);
+  const fetchNormally = globalThis.fetch;
+  let showOlder = false;
+  const list = t.mock.method(globalThis, "fetch", async (input, init) => {
+    const response = await fetchNormally(input, init);
+    if (new URL(input).origin !== f.url || !new URL(input).pathname.endsWith("/deliveries/pull")) return response;
+    const body = await response.json();
+    const deliveries = body.deliveries.filter(({ id }) => id !== beforeDelete);
+    return Response.json({ ...body, deliveries: [...deliveries, originals[0], ...(showOlder ? [originals[1], replay] : [])] });
+  });
+  await f.handlers["relay.pull"]();
+  const [first] = f.handlers["relay.status"]().waiting;
+  assert.equal(first.id, afterDelete);
+  showOlder = true;
+  await f.handlers["relay.pull"]();
+  const [current] = f.handlers["relay.status"]().waiting;
+  assert.equal(current.id, beforeDelete);
+  assert.equal((await f.read(afterDelete)).error_code, "delivery_superseded");
+  assert.equal(store.getRelayDelivery(f.initialId).workId, f.workId);
+  assert.deepEqual(snapshot(), originalRows);
+  await assert.rejects(f.handlers["relay.accept"](answer(first)), { code: "delivery_question_stale" });
+  assert.throws(() => f.handlers["relay.decline"]({ ...answer(current), workId: "work_other" }), { code: "delivery_question_stale" });
+
+  const daemon = await startDaemon({ handlers: f.handlers, port: 0, offline: true, runQueue: false });
+  const cli = (...args) => promisify(execFile)(process.execPath,
+    [fileURLToPath(new URL("../../cli/src/hifabu.mjs", import.meta.url)), "relay", ...args]);
+  let accepted;
+  try {
+    const { id, workId, version } = answer(current);
+    for (const name of ["relay.accept", "relay.decline"]) {
+      const def = findCommand(name);
+      assert.equal(def.permission, "local");
+      assert.equal(def.localOnly, true);
+      assert.equal(def.remote, false);
+      assert.equal(def.card, null);
+      assert.deepEqual(def.roles, ["executor"]);
+      assert.ok(!MAKER_COMMANDS.some((command) => command.name === name));
+    }
+    const { stdout } = await cli("status", "--human");
+    assert.ok(stdout.includes(`hifabu relay accept ${id} ${workId} ${version}`));
+    assert.ok(stdout.includes(`hifabu relay decline ${id} ${workId} ${version}`));
+    const path = findCommand("relay.accept").http.path.replace(":id", id);
+    const [response, repeated] = await Promise.all([
+      fetch(`http://127.0.0.1:${daemon.port}${path}`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ workId, version }),
+      }).then((res) => res.json()),
+      cli("accept", id, workId, version, "--json").then(({ stdout }) => JSON.parse(stdout)),
+    ]);
+    assert.deepEqual(response, { ok: true, ...repeated });
+    accepted = repeated;
+    assert.throws(() => f.handlers["relay.decline"](answer(current)), { code: "delivery_question_answered" });
+  } finally {
+    await daemon.close();
+  }
+  assert.notEqual(accepted.workId, f.workId);
+  for (const [i, rows] of snapshot().entries()) {
+    assert.deepEqual(rows.filter((row) => originalRows[i].some(({ id }) => id === row.id)), originalRows[i]);
+    assert.equal(rows.length, originalRows[i].length * 2);
+  }
+  assert.ok(accepted.summary.drafts.length && accepted.summary.drafts.every(({ publishId }) => store.getPublish(publishId).state === "pending_confirm"));
+  await f.handlers["relay.pull"]();
+  assert.deepEqual(f.handlers["relay.status"]().waiting, []);
+  assert.equal((await f.read(beforeDelete)).summary.workId, accepted.workId);
+  list.mock.restore();
+  const latest = await f.send(manifest("重新收下之后正常更新"));
+  assert.deepEqual((await f.handlers["relay.pull"]()).ingested, [latest]);
+  assert.equal((await f.read(latest)).summary.workId, accepted.workId);
+  assert.equal(store.getWork(accepted.workId).title, "重新收下之后正常更新");
+});
+
+test("ACC-delete-11、ACC-iface-05 旧清单按 source 询问并切换到新作品，保留原来的路径和编号", async (t) => {
+  const f = await fixture(t, "legacy-accept");
+  const source = join(f.home, "maker", "episode");
+  const sendLegacy = (title, name) => {
+    const { video } = manifest(title, [name]).cuts[0];
+    const legacy = { title, source, cuts: [{ title: "长片", versions: [{ language: "zh", asset: `blob:${video.sha256}` }] }] };
+    return f.send(legacy, undefined, [video]);
+  };
+  const initial = await sendLegacy("旧清单", "old.mp4");
+  await f.handlers["relay.pull"]();
+  const { workId } = store.getRelayDelivery(initial);
+  remove(f.handlers, "work.delete", { workId });
+  const before = store.getWork(workId);
+  const id = await sendLegacy("改过标题的旧清单", "new.mp4");
+  await f.handlers["relay.pull"]();
+  const [question] = f.handlers["relay.status"]().waiting;
+  assert.deepEqual([question.id, question.action.workId], [id, workId]);
+  const accepted = await f.handlers["relay.accept"](answer(question));
+  assert.notEqual(accepted.workId, workId);
+  assert.deepEqual(store.getWork(workId), before);
+  await f.handlers["relay.pull"]();
+  const next = await sendLegacy("之后继续更新", "newer.mp4");
+  assert.deepEqual((await f.handlers["relay.pull"]()).ingested, [next]);
+  assert.equal(store.getRelayDelivery(next).workId, accepted.workId);
+});
+
+test("ACC-delete-13 上游明确已收或缺失才结束询问，迟到的旧答复不会盖掉较新的询问", async (t) => {
+  const f = await fixture(t, "resolve");
+  remove(f.handlers, "work.delete", { workId: f.workId });
+  const before = snapshot();
+  const id = await f.send();
+  await f.handlers["relay.pull"]();
+  const [original] = f.handlers["relay.status"]().waiting;
+  const fetchNormally = globalThis.fetch;
+  let upstream = () => Response.json({ id }, { status: 200 });
+  const route = `/v1/deliveries/${id}`;
+  const inspect = t.mock.method(globalThis, "fetch", (input, init) =>
+    new URL(input).pathname === route ? upstream() : fetchNormally(input, init));
+  for (const result of [
+    () => { throw new Error("断网"); },
+    () => Response.json({ error: "unauthorized" }, { status: 401 }),
+    () => Response.json({ state: "ingested" }),
+    () => Response.json({ error: "not_found" }, { status: 404 }),
+  ]) {
+    upstream = result;
+    await f.handlers["relay.pull"]();
+    assert.deepEqual(f.handlers["relay.status"]().waiting.map(answer), [answer(original)]);
+  }
+  const newer = await f.send(manifest("新询问"));
+  const { promise, resolve } = Promise.withResolvers();
+  const { promise: inspecting, resolve: inspected } = Promise.withResolvers();
+  upstream = () => {
+    upstream = () => Response.json({ id });
+    inspected();
+    return promise;
+  };
+  const round = f.handlers["relay.pull"]();
+  await inspecting;
+  // 另一轮已在同一个发布机看到新投递，旧 HTTP 响应现在才到。
+  await mk()["relay.pull"]();
+  assert.equal(store.getDeletedDelivery("", newer).state, "waiting");
+  resolve(Response.json({ id, state: "ingested" }));
+  await round;
+  inspect.mock.restore();
+  const [current] = f.handlers["relay.status"]().waiting;
+  assert.equal(current?.id, newer);
+  await reportState({ url: f.url, token: PULL, id: newer, state: "ingested" });
+  await f.handlers["relay.pull"]();
+  assert.deepEqual(f.handlers["relay.status"]().waiting, []);
+  assert.equal(store.getDeletedDelivery("", newer).state, "resolved");
+  const missing = await f.send(manifest("缺失"));
+  await f.handlers["relay.pull"]();
+  const notFound = t.mock.method(globalThis, "fetch", (input, init) => new URL(input).pathname === `/v1/deliveries/${missing}`
+    ? Response.json({ error: "not_found", message: "没有这个投递" }, { status: 404 }) : fetchNormally(input, init));
+  await f.handlers["relay.pull"]();
+  notFound.mock.restore();
+  assert.deepEqual(f.handlers["relay.status"]().waiting, []);
+  assert.equal(store.getDeletedDelivery("", missing).state, "resolved");
+  assert.deepEqual(snapshot(), before);
+});
+
+test("ACC-delete-06/11/13 发布机重启后仍询问；普通拒收不能绕过版本；断网选择不要了，下轮补报", async (t) => {
   const f = await fixture(t, "relay");
   remove(f.handlers, "work.delete", { workId: f.workId });
   const before = snapshot();
@@ -81,7 +248,7 @@ test("ACC-delete-13 已删除的作品收到同一期：不入库、留住投递
   const restarted = mk();
   await restarted["relay.pull"]();
   const [waiting] = restarted["relay.status"]().waiting;
-  assert.deepEqual([waiting.id, waiting.errorCode, waiting.reason], [id, "delivery_work_deleted", "「第一期」这一期在这台发布机上删过，没有自动收下"]);
+  assert.deepEqual([waiting.id, waiting.errorCode, waiting.reason], [id, "delivery_work_deleted", "这一期你删过，要重新收下吗"]);
   assert.deepEqual(snapshot(), before);
   assert.deepEqual(store.getRelayState().retries[id].delivery.manifest.work.key, "ep/1");
 
@@ -92,8 +259,26 @@ test("ACC-delete-13 已删除的作品收到同一期：不入库、留住投递
   assert.equal(view.message, "这一期在发布机上删过，等发布机确认要不要重新收下");
   assert.doesNotMatch(view.message, /自动收下/);
 
-  restarted["relay.dismiss"]({ id });
+  assert.throws(() => restarted["relay.dismiss"]({ id }), { code: "delivery_question_required" });
+  assert.throws(() => restarted["relay.decline"]({ ...answer(waiting), version: "stale" }), { code: "delivery_question_stale" });
+  const fetchNormally = globalThis.fetch;
+  const network = t.mock.method(globalThis, "fetch", (input, init) => {
+    if (new URL(input).origin === f.url) throw new Error("断网");
+    return fetchNormally(input, init);
+  });
+  const accepted = restarted["relay.accept"](answer(waiting));
+  const declined = restarted["relay.decline"](answer(waiting));
+  await assert.rejects(accepted, { code: "delivery_question_answered" });
+  assert.deepEqual(restarted["relay.decline"](answer(waiting)), declined);
   assert.deepEqual(restarted["relay.status"]().waiting, []);
+  assert.deepEqual(snapshot(), before);
+  await restarted["relay.pull"]().catch((err) => assert.equal(err.code, "unreachable"));
+  network.mock.restore();
+  assert.equal((await f.read(id)).error_code, "delivery_work_deleted");
+  core.close();
+  core.migrate();
+  await mk()["relay.pull"]();
+  assert.equal(deliveryStatusView(await f.read(id)).message, "发布机上已删除");
   assert.deepEqual(snapshot(), before);
 });
 
@@ -104,9 +289,16 @@ test("ACC-delete-13 删过的作品先认出来：账号组没了也不提示去
   const id = await f.send();
   await f.handlers["relay.pull"]();
   assert.equal(store.getRelayDelivery(id).errorCode, "delivery_work_deleted");
+  const [question] = f.handlers["relay.status"]().waiting;
+  const before = snapshot();
+  await assert.rejects(f.handlers["relay.accept"](answer(question)), { code: "delivery_group_missing" });
+  assert.deepEqual(f.handlers["relay.status"]().waiting.map(answer), [answer(question)]);
+  assert.deepEqual(snapshot(), before);
+  core.open().prepare("UPDATE account_group SET name = ? WHERE id = ?").run(GROUP, f.groupId);
+  assert.notEqual((await f.handlers["relay.accept"](answer(question))).workId, f.workId);
 });
 
-test("ACC-delete-13 制作机直连送来的同一期也留住", async (t) => {
+test("ACC-delete-06/11/13 直连与中转共享询问，重新收下直连的投递回报新作品", async (t) => {
   const f = await fixture(t, "direct");
   const accountId = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
   const device = { deviceId: "01ARZ3NDEKTSV4RRFFQ69G5FAX", accountId };
@@ -131,11 +323,26 @@ test("ACC-delete-13 制作机直连送来的同一期也留住", async (t) => {
     const sig = createHmac("sha256", Buffer.from(pointer.inboxKey, "base64url")).update(`${method}\n${path}\n${ts}`).digest("hex");
     return { authorization: `Hifabu-Inbox v=1, device=${pointer.deviceId}, kid=${pointer.kid}, ts=${ts}, sig=${sig}` };
   };
-  const id = await f.send(manifest(), { url: `http://127.0.0.1:${pointer.port}`, token });
+  const remoteId = await f.send();
+  await receiver["relay.pull"]();
+  const [old] = receiver["relay.status"]().waiting;
+  assert.equal(old.id, remoteId);
+  const directUrl = `http://127.0.0.1:${pointer.port}`;
+  const id = await f.send(manifest(), { url: directUrl, token });
   await inbox.pendingPull();
   const waiting = receiver["relay.status"]().waiting;
   assert.deepEqual(waiting.map((row) => [row.id, row.route, row.errorCode]), [[id, "direct", "delivery_work_deleted"]]);
   assert.deepEqual(snapshot(), before);
+  assert.throws(() => receiver["relay.decline"](answer(old)), { code: "delivery_question_stale" });
+  const fresh = await receiver["relay.accept"](answer(waiting[0]));
+  assert.notEqual(fresh.workId, f.workId);
+  await inbox.pendingPull();
+  const direct = inbox.connection();
+  const receipt = await getDeliveryStatus({ url: directUrl, token: direct.pullToken, id });
+  assert.equal(receipt.state, "ingested");
+  assert.equal(receipt.summary.workId, fresh.workId);
+  await receiver["relay.pull"]();
+  assert.equal((await f.read(remoteId)).error_code, "delivery_superseded");
 });
 
 test("ACC-delete-07 旧版记成失败的投递，上游已经没有了就只收尾一次，不反复查", async (t) => {
@@ -150,12 +357,15 @@ test("ACC-delete-07 旧版记成失败的投递，上游已经没有了就只收
   assert.deepEqual(f.handlers["relay.status"]().waiting, []);
 });
 
-test("ACC-delete-04/07 还留着已发布记录的作品照常收更新：删掉的平台稿不重新生成，新成片正常入库", async (t) => {
+test("ACC-delete-04/07/12、ACC-iface-02 还留着已发布记录的作品照常收更新并回报哪些稿已删除", async (t) => {
   const f = await fixture(t, "partial");
   const drafts = store.showWork(f.workId).cuts[0].publishes;
   const sent = drafts.find((p) => p.platform === "bilibili").id;
   const deleted = drafts.find((p) => p.platform === "youtube").id;
   for (const to of ["queued", "auto_running", "published"]) core.transitionPublish(sent, to, { reason: "test" });
+  const publishRow = () => core.open().prepare("SELECT * FROM publish WHERE id = ?").get(sent);
+  const published = publishRow();
+  const publishedCopy = store.resolvePublishCopy(sent);
   assert.equal(remove(f.handlers, "work.delete", { workId: f.workId }).workRemoved, false);
   const id = await f.send(manifest("第一期", ["long.mp4", "second.mp4"]));
   assert.deepEqual((await f.handlers["relay.pull"]()).ingested, [id]);
@@ -163,6 +373,13 @@ test("ACC-delete-04/07 还留着已发布记录的作品照常收更新：删掉
   assert.equal(store.getPublish(deleted).state, "canceled");
   assert.deepEqual(work.cuts.find((c) => c.title === "long.mp4").publishes.map((p) => p.id), [sent]);
   assert.equal(work.cuts.find((c) => c.title === "second.mp4").publishes.length, 2);
+  assert.deepEqual(publishRow(), published);
+  assert.deepEqual(store.resolvePublishCopy(sent), publishedCopy);
+  assert.deepEqual(f.handlers["relay.status"]().waiting, []);
+  const receipt = await f.read(id);
+  assert.equal(receipt.summary.workId, f.workId);
+  assert.deepEqual(receipt.summary.deleted.map(({ publishId }) => publishId), [deleted]);
+  assert.match(receipt.summary.message, /已经删除，不会重新生成/);
 });
 
 test("ACC-delete-13 系统页的等待提示：删过的作品不显示补设置按钮，也不说会自动收下", () => {

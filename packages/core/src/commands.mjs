@@ -1387,6 +1387,32 @@ export const COMMANDS = [
     card: null,
     audit: "always",
   },
+  {
+    name: "relay.accept",
+    summary: "发布机：重新收下已删除的一期，交给人确认新平台稿",
+    permission: "local",
+    roles: ["executor"],
+    remote: false,
+    localOnly: true,
+    args: { id: "string", workId: "string", version: "string" },
+    http: { method: "POST", path: "/api/relay/deliveries/:id/accept" },
+    cli: { usage: "hifabu relay accept <投递号> <已删除作品号> <询问版本>" },
+    card: null,
+    audit: "always",
+  },
+  {
+    name: "relay.decline",
+    summary: "发布机：不要这次送来的已删除作品",
+    permission: "local",
+    roles: ["executor"],
+    remote: false,
+    localOnly: true,
+    args: { id: "string", workId: "string", version: "string" },
+    http: { method: "POST", path: "/api/relay/deliveries/:id/decline" },
+    cli: { usage: "hifabu relay decline <投递号> <已删除作品号> <询问版本>" },
+    card: null,
+    audit: "always",
+  },
 ];
 
 export const findCommand = (name) => COMMANDS.find((c) => c.name === name) ?? null;

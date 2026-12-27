@@ -96,7 +96,7 @@ export const ERROR_CODE_LIST = Object.keys(ERROR_CODES);
 
 /** An adapter failure that carries a code the core understands. */
 export class AdapterError extends Error {
-  constructor(code, detail, { cause = null, evidence = null } = {}) {
+  constructor(code, detail, { cause = null, evidence = null, failedBeforeSubmission = false } = {}) {
     if (!(code in ERROR_CODES)) {
       throw new Error(`未登记的错误码：${code}（只能是 ${ERROR_CODE_LIST.join(" / ")}）`);
     }
@@ -106,6 +106,7 @@ export class AdapterError extends Error {
     this.detail = detail ?? null;
     this.evidence = evidence;
     if (cause) this.cause = cause;
+    if (failedBeforeSubmission === true) this.failedBeforeSubmission = true;
   }
 }
 

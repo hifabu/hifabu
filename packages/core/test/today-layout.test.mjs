@@ -129,7 +129,8 @@ test("ACC-layout-11 现在就发、先不发走原有命令；一支没确认上
 
 test("ACC-layout-11 有一条没发出去：和要核对的各占一行，带能解决它的按钮", async () => {
   const problems = [
-    { publishId: "bad", workId: "w", workTitle: "出了问题的作品", cutId: "c", platform: "tiktok", state: "failed", error: { message: "TikTok 处理视频超时了" } },
+    { publishId: "bad", workId: "w", workTitle: "出了问题的作品", cutId: "c", platform: "tiktok", state: "failed", failureRevision: "evt_before:1", error: { message: "成片格式不对" } },
+    { publishId: "legacy", workId: "w", workTitle: "出了问题的作品", cutId: "c", platform: "youtube", state: "failed", error: { message: "处理超时" } },
     { publishId: "unsure", workId: "w", workTitle: "出了问题的作品", cutId: "c", platform: "douyin", state: "notify_pending", error: { code: "result_unconfirmed" } },
   ];
   const ui = await openToday(() => ({
@@ -139,11 +140,15 @@ test("ACC-layout-11 有一条没发出去：和要核对的各占一行，带能
   const html = ui.main.innerHTML;
   assert.equal(count(html, /class="task-wrap"/g), 1);
   assert.equal(count(html, /btn pri/g), 1);
-  assert.match(html, /data-row="bad"[^]*?TikTok[^]*?没发出去：TikTok 处理视频超时了[^]*?data-retry="bad">再试一次[^]*?⋯[^]*?看经过[^]*?data-drop="bad">不发了/);
+  assert.match(html, /data-row="bad"[^]*?TikTok[^]*?没发出去：成片格式不对[^]*?data-retry="bad" data-failure-revision="evt_before:1">再试一次[^]*?⋯[^]*?看经过[^]*?data-drop="bad">不发了/);
   assert.match(html, /data-row="unsure"[^]*?可能已经发出去了，结果没确认到[^]*?data-review-action="confirm">已经发出去了[^]*?data-review-action="retry">没发出去，重发[^]*?⋯[^]*?data-review-action="drop">不发了/);
   assert.doesNotMatch(html, GONE);
-  await ui.click({ retry: "bad" });
-  assert.deepEqual(ui.posts().map((r) => r.path), ["/api/publishes/bad/retry"]);
+  assert.match(html, /data-row="legacy"[^]*?去作品页核对/);
+  assert.doesNotMatch(html, /data-retry="legacy"/);
+  await ui.click({ retry: "bad", failureRevision: "evt_before:1" });
+  assert.deepEqual(ui.posts().map(({ path, args }) => ({ path, args })),
+    [{ path: "/api/publishes/bad/retry", args: { failureRevision: "evt_before:1" } }]);
+  await ui.click({ retry: "legacy" });
   await ui.click({ retry: "unsure" });
   assert.equal(ui.posts().length, 1, "要核对的稿不能走普通重试");
 });

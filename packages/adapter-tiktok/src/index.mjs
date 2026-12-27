@@ -427,9 +427,9 @@ function pathnameOf(href) {
 
 function requireFile(value, what) {
   const text = asText(value);
-  if (!text) throw new AdapterError("asset_invalid", `没有配置${what}路径`);
+  if (!text) throw new AdapterError("asset_invalid", `没有配置${what}路径`, { failedBeforeSubmission: true });
   const path = isAbsolute(text) ? text : resolve(text);
-  if (!existsSync(path)) throw new AdapterError("asset_invalid", `${what}不存在：${path}`);
+  if (!existsSync(path)) throw new AdapterError("asset_invalid", `${what}不存在：${path}`, { failedBeforeSubmission: true });
   return path;
 }
 

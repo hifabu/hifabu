@@ -120,6 +120,7 @@ CREATE TABLE IF NOT EXISTS publish (
   fallback_reason TEXT,
   error_code      TEXT,
   error_message   TEXT,
+  failed_before_submission INTEGER CHECK (failed_before_submission = 1),
   attempts        INTEGER NOT NULL DEFAULT 0,
   created_at      INTEGER NOT NULL,
   updated_at      INTEGER NOT NULL,
@@ -250,3 +251,12 @@ CREATE TABLE IF NOT EXISTS post_snapshot (
   UNIQUE (post_id, captured_at)
 );
 CREATE INDEX IF NOT EXISTS idx_post_snapshot ON post_snapshot(post_id, captured_at DESC);
+
+-- publish failure migration v1
+-- 旧程序写入同一码、同一句的新错误时也要清空这次失败的标记。
+CREATE TRIGGER IF NOT EXISTS clear_publish_failed_before_submission
+AFTER UPDATE OF state, error_code, error_message ON publish
+WHEN NEW.failed_before_submission IS NOT NULL
+BEGIN
+  UPDATE publish SET failed_before_submission = NULL WHERE id = NEW.id;
+END;

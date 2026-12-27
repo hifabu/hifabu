@@ -55,13 +55,13 @@ export function planDraft(copy) {
   const body = asText(copy?.body);
   const { topics, dropped } = normaliseTopics(copy?.tags ?? meta.tags ?? []);
 
-  if (!title) throw new AdapterError("asset_invalid", "抖音发布需要标题，这条平台稿的标题是空的；没有开浏览器");
+  if (!title) throw new AdapterError("asset_invalid", "抖音发布需要标题，这条平台稿的标题是空的；没有开浏览器", { failedBeforeSubmission: true });
   if (chars(title) > MAX_TITLE_CHARS) {
-    throw new AdapterError("asset_invalid", `抖音标题最多 ${MAX_TITLE_CHARS} 字，现在是 ${chars(title)} 字：改短后重试；没有开浏览器`);
+    throw new AdapterError("asset_invalid", `抖音标题最多 ${MAX_TITLE_CHARS} 字，现在是 ${chars(title)} 字：改短后重试；没有开浏览器`, { failedBeforeSubmission: true });
   }
   const combined = chars([title, body, topics.map((t) => `#${t}`).join(" ")].filter(Boolean).join("\n"));
   if (combined > MAX_COMBINED_CHARS) {
-    throw new AdapterError("asset_invalid", `抖音文案（标题、正文、话题合计）最多 ${MAX_COMBINED_CHARS} 字，现在是 ${combined} 字：改短后重试；没有开浏览器`);
+    throw new AdapterError("asset_invalid", `抖音文案（标题、正文、话题合计）最多 ${MAX_COMBINED_CHARS} 字，现在是 ${combined} 字：改短后重试；没有开浏览器`, { failedBeforeSubmission: true });
   }
 
   return { title, body, topics, droppedTopics: dropped, cover: asText(overrides.cover ?? overrides.douyin?.cover ?? douyin.cover ?? meta.cover) || null };
@@ -70,11 +70,11 @@ export function planDraft(copy) {
 /** 素材文件校验：存在、是文件、扩展名对。返回绝对路径。 */
 export function requireMedia(value, what, extensions) {
   const text = asText(value);
-  if (!text) throw new AdapterError("asset_invalid", `没有${what}路径`);
+  if (!text) throw new AdapterError("asset_invalid", `没有${what}路径`, { failedBeforeSubmission: true });
   const path = isAbsolute(text) ? text : resolve(text);
-  if (!existsSync(path) || !statSync(path).isFile()) throw new AdapterError("asset_invalid", `${what}不存在：${path}`);
+  if (!existsSync(path) || !statSync(path).isFile()) throw new AdapterError("asset_invalid", `${what}不存在：${path}`, { failedBeforeSubmission: true });
   const ext = extname(path).toLowerCase();
-  if (!extensions.includes(ext)) throw new AdapterError("asset_invalid", `${what}格式不对（${ext || "没有扩展名"}），抖音收 ${extensions.join(" / ")}：${path}`);
+  if (!extensions.includes(ext)) throw new AdapterError("asset_invalid", `${what}格式不对（${ext || "没有扩展名"}），抖音收 ${extensions.join(" / ")}：${path}`, { failedBeforeSubmission: true });
   return path;
 }
 

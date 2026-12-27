@@ -95,7 +95,8 @@ export function close() {
 export function migrate() {
   const p = ensureDirs();
   const conn = open();
-  const [schema, accountPostsSchema] = readFileSync(SCHEMA, "utf8").split("-- account posts migration v1");
+  const [tables, failureTrigger] = readFileSync(SCHEMA, "utf8").split("-- publish failure migration v1");
+  const [schema, accountPostsSchema] = tables.split("-- account posts migration v1");
   try {
     conn.exec(schema);
   } catch (err) {
@@ -107,6 +108,7 @@ export function migrate() {
   conn.exec(schema); // 幂等：补齐第一遍因缺列而没建成的索引
   backfillCuts(conn);
   dropLegacyPublishUnique(conn);
+  conn.exec(failureTrigger);
   backfillApprovedNow(conn);
   backfillTimeSource(conn);
   unsnapshotGenericCopy(conn);
@@ -152,6 +154,7 @@ const COLUMNS = {
   run: { lane: "TEXT" },
   publish: {
     published_at: "INTEGER",
+    failed_before_submission: "INTEGER CHECK (failed_before_submission = 1)",
     cut_id: "TEXT REFERENCES cut(id)",
     version_id: "TEXT REFERENCES cut_version(id)",
     approved_now: "INTEGER NOT NULL DEFAULT 0 CHECK (approved_now IN (0, 1))",

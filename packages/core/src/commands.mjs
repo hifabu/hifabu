@@ -794,8 +794,8 @@ export const COMMANDS = [
     name: "publish.retry",
     summary: "重试一次发布",
     remote: true,
-    args: { publishId: "string", again: "boolean?" },
-    idempotent: (a) => `retry:${a.publishId}${a.again ? ":again" : ""}`,
+    args: { publishId: "string", again: "boolean?", failureRevision: "string?" },
+    idempotent: (a) => `retry:${a.publishId}${a.again ? ":again" : ""}${a.failureRevision ? `:${a.failureRevision}` : ""}`,
     ttlMs: 24 * 3600e3,
     http: { method: "POST", path: "/api/publishes/:publishId/retry" },
     cli: { usage: "hifabu publish retry <publishId> [--again]" },
@@ -1791,7 +1791,7 @@ export const remoteCommands = () => COMMANDS.filter((c) => c.remote);
  */
 // 空字符串本身是有意义的值的参数：publish.edit 的 body 给 "" 表示清空正文（ACC-v2-copy-04）。
 // 其他可选参数仍把 "" 当成没填，避免表单里的空输入框变成"改成空"。
-const EMPTY_STRING_MEANS_VALUE = { "publish.edit": ["body"] };
+const EMPTY_STRING_MEANS_VALUE = { "publish.edit": ["body"], "publish.retry": ["failureRevision"] };
 
 export function parseArgs(command, input = {}) {
   const args = command.args ?? {};

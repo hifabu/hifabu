@@ -9,7 +9,7 @@ import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "no
 import { types } from "node:util";
 import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit, MISSED_WHILE_LOGGED_OUT, SHIPINHAO_PUBLIC_RECONFIRM, RESTORED_BY_OPERATOR, TIKTOK_APP_RECONFIRM, PUBLISH_TRANSITIONS } from "./index.mjs";
 import { queueCollect, queuePublish } from "./runner.mjs";
-import { INTERNATIONAL_SUBMISSION_PLATFORMS, publishSubmissionLedger } from "./publish-flow.mjs";
+import { INTERNATIONAL_SUBMISSION_PLATFORMS, publishClickLedger, publishSubmissionLedger } from "./publish-flow.mjs";
 import {
   RANGE_DAYS, RANGE_MATURE_DAYS, RANK_WINDOW_DAYS, dailyCumulative, play24hWindow, postRatios, postValues, rankPosts, usualRange, withBaselines,
 } from "./baseline.mjs";
@@ -1036,6 +1036,29 @@ function hasPublishedRecord(conn, row) {
       LIMIT 1`).get(row.id));
 }
 
+const FAILURE_RETRY_STATES = new Set(["failed", "blocked", "expired", "notify_pending"]);
+
+/** A revision means the current failure was before submission and the evidence can still be read. */
+export function directRetryRevision(row) {
+  if (row.failed_before_submission !== 1 || !FAILURE_RETRY_STATES.has(row.state) ||
+      row.error_code === "result_unconfirmed") return null;
+  const conn = open({ readonly: true });
+  try {
+    if (hasPublishedRecord(conn, row) || publishSubmissionLedger(row.platform).hasPublishClick(row.id)) return null;
+    if (["douyin", "shipinhao"].includes(row.platform) && publishClickLedger(row.platform).hasPublishClick(row.id)) return null;
+    if (conn.prepare(`SELECT 1 FROM event WHERE publish_id = ? AND (
+        type = 'publish.degraded' OR
+        (type = 'publish.needs_human' AND json_extract(payload_json, '$.reason') = 'result_unconfirmed') OR
+        (type = 'publish.attempt_failed' AND json_extract(payload_json, '$.requestSent') = 1)
+      ) LIMIT 1`).get(row.id)) return null;
+    const failure = conn.prepare(`SELECT id FROM event WHERE publish_id = ? AND type = 'publish.attempt_failed'
+      AND json_extract(payload_json, '$.failedBeforeSubmission') = 1 ORDER BY rowid DESC LIMIT 1`).get(row.id);
+    return failure ? `${failure.id}:${row.updated_at}` : null;
+  } catch {
+    return null;
+  }
+}
+
 const restoredReviewMessage = (platform) => `上次可能已经发出去了，先到${platformName(platform)}里看一眼再确认`;
 
 const droppedAtSql = `SELECT CASE WHEN json_extract(e.payload_json, '$.reason') = '你选了不发了' THEN e.created_at END
@@ -1586,7 +1609,7 @@ function workView(work, coverAdapters, preflightDraft) {
       });
     const publishes = conn
       .prepare(
-        `SELECT p.id, p.state, p.mode, p.visibility, p.version_id, p.scheduled_at, p.requested_at, p.time_source, p.external_id, p.external_url, p.error_code, p.error_message, p.acked_at, p.skipped_individually,
+        `SELECT p.id, p.state, p.mode, p.visibility, p.version_id, p.scheduled_at, p.requested_at, p.time_source, p.external_id, p.external_url, p.error_code, p.error_message, p.failed_before_submission, p.updated_at, p.acked_at, p.skipped_individually,
                 p.overrides_json, p.published_at, p.account_id, a.platform, a.handle, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account_name,
                 a.state AS account_state, a.last_ok_at AS account_last_ok_at, a.removed_at, v.language, v.meta_json AS version_meta,
                 CASE WHEN p.state = 'canceled' THEN (${droppedAtSql}) END AS dropped_at
@@ -1605,6 +1628,7 @@ function workView(work, coverAdapters, preflightDraft) {
         const now = Date.now();
         const schedule = suggestedSchedule(p, now);
         const capability = coverAdapters?.get(p.platform)?.cover ?? null;
+        const failureRevision = covered.has(p.id) ? null : directRetryRevision(p);
         const reconfirmReason = p.state === "pending_confirm" ? restoredReviewReason(conn, p.id, p.platform) : null;
         return {
         id: p.id,
@@ -1634,6 +1658,8 @@ function workView(work, coverAdapters, preflightDraft) {
         ...timeView({ ...p, rev: c.rev }, now),
         url: p.external_url,
         error: p.error_code ? { code: p.error_code, message: p.error_message } : null,
+        ...(failureRevision ? { failureRevision } : {}),
+        ...(!p.error_code && p.error_message && FAILURE_RETRY_STATES.has(p.state) ? { failureMessage: p.error_message } : {}),
         ...(p.state === "queued" && p.account_state === "expired" ? { waitingForLogin: true, reloginAccountId: p.account_id } : {}),
         ...(covered.has(p.id) ? { coveredBy: covered.get(p.id) } : {}),
         ...(p.acked_at != null ? { ackedAt: p.acked_at } : {}),
@@ -3513,7 +3539,8 @@ function cancelQueuedPublishRuns(conn, publishId) {
 const TIKTOK_APP_REVISION = "tiktok.app_credentials_revision";
 export const tiktokAppRevision = () => readMeta(TIKTOK_APP_REVISION);
 const tiktokSubmissionKey = (publishId) => `tiktok.submission.${publishId}`;
-export const hasTikTokSubmission = (publishId) => readMeta(tiktokSubmissionKey(publishId)) === true;
+export const hasTikTokSubmission = (publishId) => Boolean(open()
+  .prepare("SELECT 1 FROM meta WHERE key=?").get(tiktokSubmissionKey(publishId)));
 
 export function recordTikTokSubmission(publishId, submitted) {
   if (submitted) putMeta(tiktokSubmissionKey(publishId), true);
@@ -3785,6 +3812,21 @@ export function requeuePublish(row, patch, clearSubmission) {
     queuePublish(row);
     return true;
   }, { immediate: true });
+}
+
+/** The row action only requeues the failure it displayed, with all evidence intact. */
+export function retryBeforeSubmission(publishId, failureRevision) {
+  return withPublishWriteLock(() => {
+    const row = getPublish(publishId);
+    if (!row || !failureRevision || directRetryRevision(row) !== failureRevision || coveredByFor(row)) {
+      throw coded("publish_changed", "这条稿的状态或平台提交记录已经变了，请刷新后查看或到平台核对");
+    }
+    const patch = { error_code: null, error_message: null };
+    if (isDirectPublishPlatform(row.platform) && row.mode === "draft") patch.mode = "auto";
+    transitionPublish(row.id, "queued", { reason: "manual_retry", patch });
+    queuePublish(row);
+    return { publishId, state: "queued" };
+  }, CONFIRM_WAIT_MS);
 }
 
 export function dropPublish({ publishId }) {

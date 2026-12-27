@@ -577,7 +577,7 @@ function pathExists(pathname) {
 }
 
 export function createDispatcher({ handlers, log = () => {}, doctor = null, webRoot = WEB_ROOT, assetsDir = join(paths().state, "assets"), offline = false }) {
-  return async function dispatch(req, res) {
+  return async function dispatch(req, res, { ipc = false } = {}) {
     const started = Date.now();
     const url = new URL(req.url, "http://127.0.0.1");
     const pathname = url.pathname;
@@ -662,8 +662,10 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
     }
 
     try {
-      // 改发布时间按来源区分要求（网页必须带时区），只有它需要知道是谁调的。
-      const result = (await (command.name === "publish.reschedule" ? handler(args, { origin }) : handler(args))) ?? {};
+      // The retry boundary uses the actual transport, never the caller's origin header.
+      const context = command.name === "publish.retry" ? { webRetry: !ipc }
+        : command.name === "publish.reschedule" ? { origin } : undefined;
+      const result = (await (context ? handler(args, context) : handler(args))) ?? {};
       audit({ command, args, origin, actor, result: "ok" });
       log(`[daemon] ${command.name} ok ${Date.now() - started}ms`);
       return send(res, 200, { ...(origin === "web" ? withoutCommandHints(result) : result), ok: result.ok ?? true });
@@ -1015,7 +1017,7 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
   const listener = (ipc) => async (req, res) => {
     const pathname = new URL(req.url, "http://127.0.0.1").pathname;
     const includeAddresses = pathname === DOCTOR_ADDRESSES_IPC;
-    if (pathname !== DOCTOR_NETWORK_IPC && !includeAddresses) return dispatch(req, res);
+    if (pathname !== DOCTOR_NETWORK_IPC && !includeAddresses) return dispatch(req, res, { ipc });
     const notFound = () => send(res, 404, { ok: false, error: { code: "not_found", message: "没有这个接口" } });
     if (!ipc || !networkDoctor || req.method !== "GET") return notFound();
     if (includeAddresses && (!privateAtBind || !privateSocketFile(socketPath) || !await privateSocketDirectory(socketPath))) return notFound();

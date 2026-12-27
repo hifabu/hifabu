@@ -43,12 +43,13 @@ async function renderWork(work, commands = {}, page = "work") {
   return { main, click, reviewClick, submit, withdraw, restore, toasts, window };
 }
 
-test("作品页保留其他待人工处理稿的重试入口", async () => {
+test("无提交前记录的待人工处理稿引导核对，不能直接重试", async () => {
   const publishes = [undefined, { code: "platform_reject", message: "平台拒稿" }].map((error, index) => ({
     id: `p${index}`, platform: "youtube", state: "notify_pending", title: "平台稿", error,
   }));
   const { main } = await renderWork({ id: "w", title: "作品", cuts: [{ id: "c", title: "成片", publishes }] });
-  for (const { id } of publishes) assert.match(main.innerHTML, new RegExp(`data-retry="${id}">再试一次`));
+  assert.doesNotMatch(main.innerHTML, /data-retry=|再试一次/);
+  assert.match(main.innerHTML, /去平台核对/);
 });
 
 test("ACC-cover-01 封面警告出现在作品经过中，发布状态与经过都不标红", async () => {
@@ -203,7 +204,7 @@ test("ACC-unconfirmed-05 只给排队中的稿撤回按钮，正在发的稿保�
   assert.doesNotMatch(main.innerHTML, /data-withdraw=/);
 });
 
-test("ACC-problems-03/08 与 ACC-flowfix-01：已补上的稿重发前要确认，私享稿可打开 Studio 并标为改好", async () => {
+test("ACC-fail-row-02 与 ACC-problems-08 / ACC-flowfix-01：已补上的稿先核对，私享稿可打开 Studio 并标为改好", async () => {
   const now = Date.now();
   const failed = { id: "failed", platform: "xiaohongshu", state: "failed", title: "测试标题", coveredBy: { cutTitle: "竖屏", state: "published" } };
   const locked = { id: "locked", platform: "youtube", state: "published_limited", title: "测试标题", error: { code: "visibility_forced_private" },
@@ -221,15 +222,11 @@ test("ACC-problems-03/08 与 ACC-flowfix-01：已补上的稿重发前要确认�
   assert.match(main.innerHTML, /href="https:\/\/studio\.youtube\.com\/video\/AbCdEf123_-\/edit"[^>]*>去 YouTube Studio 改成公开<\/a><button[^>]*data-ack="locked">我已改成公开/);
   assert.match(main.innerHTML, /href="#history">看经过/);
   assert.doesNotMatch(main.innerHTML, />知道了<\/button>/);
+  assert.doesNotMatch(main.innerHTML, /data-retry="failed"/);
+  assert.match(main.innerHTML, /去平台核对/);
   click({ retry: "failed" });
-  assert.deepEqual(calls, []);
-  assert.match(main.innerHTML, /小红书上会多一条同一个作品，确定再发吗？/);
-  click({ retryCancel: "failed" });
-  assert.doesNotMatch(main.innerHTML, /确定再发吗/);
-  click({ retry: "failed" });
-  click({ retryAgain: "failed" });
   await new Promise(setImmediate);
-  assert.deepEqual(calls, [["failed", true]]);
+  assert.deepEqual(calls, []);
   click({ drop: "failed" });
   await new Promise(setImmediate);
   assert.match(main.innerHTML, /你选了不发了：小红书/);

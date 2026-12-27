@@ -640,6 +640,7 @@ test("时长超过 creator_info 上限：在上传前就报错（asset_invalid�
   const p = row(id);
   assert.equal(p.state, "failed");
   assert.equal(p.error_code, "asset_invalid");
+  assert.equal(p.failed_before_submission, 1);
   assert.match(p.error_message, /125 秒.*最长 60 秒/);
   assert.equal(calls("/v2/post/publish/video/init/").length, 0);
   assert.equal(mock.state.uploads.length, 0);
@@ -652,6 +653,7 @@ test("TikTok 处理失败（fail_reason）：留现场，error_code + 人话", a
   await drain();
   assert.equal(row(id).state, "failed");
   assert.equal(row(id).error_code, "asset_invalid");
+  assert.equal(row(id).failed_before_submission, null);
   assert.match(row(id).error_message, /duration_check_failed/);
 });
 

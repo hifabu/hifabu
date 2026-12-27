@@ -323,10 +323,13 @@
     const limited = p.state === "published_limited";
     const reason = p.error?.message ?? "原因还没记下来";
     const droppable = canDrop(p);
+    const next = !droppable ? "" : p.failureRevision
+      ? `<button class="btn" type="button" data-retry="${esc(p.publishId)}" data-failure-revision="${esc(p.failureRevision)}">再试一次</button>`
+      : btnLink(url, "去作品页核对");
     return row(task, p, {
       bad: true,
       words: say("bad", `${limited ? "已发出，但" : "没发出去："}${esc(reason)}`),
-      actions: privateActions + (droppable ? `<button class="btn" type="button" data-retry="${esc(p.publishId)}">再试一次</button>` : "") +
+      actions: privateActions + next +
         moreMenu([historyItem, ...(droppable ? [moreButton(`data-drop="${esc(p.publishId)}"`, "不发了")] : [])], `更多：${name}`),
     });
   }
@@ -645,7 +648,11 @@
     }
     if (d.retry) {
       const p = problem(d.retry);
-      if (p && !resultUnconfirmed(p)) act(() => VK.retryPublish(d.retry), "正在重试");
+      if (p && d.failureRevision && !resultUnconfirmed(p)) {
+        act(() => VK.request(`/api/publishes/${encodeURIComponent(d.retry)}/retry`, {
+          method: "POST", body: { failureRevision: d.failureRevision },
+        }), "正在重试");
+      }
       return;
     }
     if (d.openStudio) {

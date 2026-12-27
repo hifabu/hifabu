@@ -20,10 +20,26 @@ const style = `
 #feedback, .section { display: grid; gap: 12px; }
 #feedback { gap: 24px; }
 .mine, .detail { width: 100%; max-width: 680px; margin: 0 auto; }
-.board { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; align-items: start; }
+.board { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 18px; align-items: start; }
 .board h2 { border-bottom: 1px solid var(--line); padding-bottom: 6px; font-size: 15px; }
 .item { display: grid; gap: 3px; padding: 10px 12px; border: 1px solid var(--line); background: var(--paper);
   border-radius: 8px; text-decoration: none; overflow-wrap: anywhere; min-height: 34px; }
+.board > section { padding: 12px; border: 1px solid var(--line); border-radius: 10px; }
+.board section[data-drop-active] { outline: 2px solid var(--ink); outline-offset: 2px; }
+.board .section { gap: 8px; }
+.board [draggable=true] { cursor: grab; }
+.board .item { border: 0; background: none; }
+.board .item:hover { text-decoration: underline; }
+.board-card { border: 1px solid var(--line); border-radius: 8px; background: var(--paper); }
+.board-card[aria-busy=true] { opacity: .65; }
+.board-actions { padding: 0 8px 8px; gap: 4px; }
+.feedback .board-actions button { min-height: 32px; padding: 3px 8px; }
+.board-result { position: sticky; bottom: 12px; z-index: 1; background: var(--paper); }
+.board-result button, .board-result a { white-space: nowrap; }
+.board .waiting { border-top: 1px solid var(--line); padding-top: 10px; }
+@media (hover: hover) and (pointer: fine) {
+  .board-card:not(:hover):not(:focus-within) .board-actions { opacity: 0; }
+}
 .item:hover { border-color: var(--ink-muted); }
 .mine .items, details .items { border-top: 1px solid var(--line); }
 .mine .item, details .item { border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: none; }
@@ -66,6 +82,9 @@ summary { cursor: pointer; min-height: 34px; padding-block: 5px; }
 .feedback .part label { display: flex; align-items: center; gap: 8px; min-height: 34px; }
 .feedback [hidden] { display: none; }
 .empty { padding: 36px 0; text-align: center; }
+@media (any-pointer: coarse) {
+  .board-card:not(:hover):not(:focus-within) .board-actions { opacity: 1; }
+}
 @media (max-width: 760px) {
   body { padding: 16px; }
   .board { grid-template-columns: 1fr; }
@@ -100,10 +119,24 @@ function runFeedbackPage(routes, canonicalFeedbackId) {
   let adminSummaries;
   let offset = 0;
 
+  const pending = new Set(["received", "needs_info"]);
+  const boardMoves = {
+    received: ["scheduled", "declined"], needs_info: ["scheduled", "declined"],
+    scheduled: ["return"], in_progress: ["return"], declined: ["return"], released: [],
+  };
+  const saving = new Set();
+  const refreshNeeded = new Set();
+  const expanded = new Set();
+  const narrow = matchMedia("(max-width: 760px)");
+  const finePointer = matchMedia("(any-pointer: fine)");
+  let pointerType;
+  let dragging;
+  let resultBar;
+
   function el(tag, attributes = {}, ...children) {
     const node = document.createElement(tag);
     for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
-    node.append(...children.flat().filter((child) => child != null));
+    node.append(...children.flat().filter((child) => child != null && child !== false));
     return node;
   }
 
@@ -144,7 +177,7 @@ function runFeedbackPage(routes, canonicalFeedbackId) {
     event.clipboardData.setData("text/plain", number.dataset.feedbackId);
     event.preventDefault();
   });
-  const status = (item) => labels[item.status];
+  const status = ({ status }) => (admin ? { released: "已上线", declined: "不做" }[status] : undefined) ?? labels[status];
   const question = (item) => item.messages.find(({ sender, round }) => sender === "owner" && round === item.activeRound)?.body;
   const instructions = (components) => Object.entries(parts).flatMap(([key, label]) => {
     const version = components?.[key];
@@ -207,43 +240,204 @@ function runFeedbackPage(routes, canonicalFeedbackId) {
     return el("span", { class: "pill" + tone }, status(item));
   }
 
+  function clearDrag() {
+    dragging = undefined;
+    root.querySelector("[data-drop-active]")?.removeAttribute("data-drop-active");
+  }
+
+  if (admin && id === null) {
+    root.addEventListener("pointerdown", (event) => { pointerType = event.pointerType; });
+    document.addEventListener("keydown", (event) => { if (event.key === "Escape") clearDrag(); });
+  }
+
+  const boardLabel = { scheduled: "做", declined: "不做", return: "放回待确认" };
+
+  function boardCard(item) {
+    const destinations = boardMoves[item.status];
+    const disabled = saving.has(item.id) || refreshNeeded.has(item.id);
+    const dragEnabled = finePointer.matches && destinations.length > 0 && !disabled;
+    const card = el("article", { class: "board-card", "data-card": item.id, draggable: String(dragEnabled),
+      "aria-busy": String(saving.has(item.id)) }, itemLink(item));
+    const title = card.firstElementChild;
+    title.id = "feedback-title-" + item.id;
+    title.draggable = false;
+    if (destinations.length) card.append(el("div", { class: "actions board-actions" },
+      destinations.map((target) => {
+        const control = button(boardLabel[target], () => moveCard(item, target), "link-secondary");
+        control.disabled = disabled;
+        control.setAttribute("aria-describedby", title.id);
+        return control;
+      })));
+    card.addEventListener("dragstart", (event) => {
+      if (!dragEnabled || saving.has(item.id) || pointerType === "touch" || event.target !== card) {
+        event.preventDefault();
+        return;
+      }
+      dragging = item;
+      event.dataTransfer.effectAllowed = "move";
+      event.dataTransfer.setData("text/plain", item.id);
+    });
+    card.addEventListener("dragend", clearDrag);
+    return card;
+  }
+
+  function dropColumn(node, target) {
+    const validDrop = () => dragging && boardMoves[dragging.status].includes(target) && !saving.has(dragging.id);
+    node.addEventListener("dragover", (event) => {
+      if (!validDrop()) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "move";
+      node.setAttribute("data-drop-active", "");
+    });
+    node.addEventListener("dragleave", (event) => {
+      if (!node.contains(event.relatedTarget)) node.removeAttribute("data-drop-active");
+    });
+    node.addEventListener("drop", (event) => {
+      if (!validDrop()) return;
+      event.preventDefault();
+      const item = dragging;
+      clearDrag();
+      moveCard(item, target);
+    });
+    return node;
+  }
+
+  const targetLabel = (item) => item.status === "scheduled" ? "在做（已排期）" : status(item);
+
+  function moveCard(item, target) {
+    const operation = target === "return" || target === "undo" ? target : "move";
+    const args = { id: item.id, revision: item.revision, ...(operation === "move" && { status: target }) };
+    return saveBoard(item, operation, args);
+  }
+
+  async function saveBoard(item, operation, args) {
+    if (saving.has(item.id) || refreshNeeded.has(item.id)) return;
+    saving.add(item.id);
+    const card = root.querySelector('[data-card="' + item.id + '"]');
+    if (card) {
+      card.draggable = false;
+      card.setAttribute("aria-busy", "true");
+      for (const control of card.querySelectorAll("button")) control.disabled = true;
+    }
+    const activeResult = root.querySelector(".board-result");
+    if (activeResult?.dataset.id === item.id) {
+      for (const control of activeResult.querySelectorAll("button")) control.disabled = true;
+    }
+    try {
+      const receipt = await call(command + operation, args);
+      const updated = { ...item, ...receipt };
+      entries.set(item.id, updated);
+      adminSummaries.set(item.id, updated);
+      resultBar = {
+        id: item.id, text: item.id + " · " + (operation === "undo" ? "已撤销，恢复为" : "已移至") +
+          (operation === "return" ? "待确认" : targetLabel(updated)),
+        ...(operation !== "undo" && { undo: () => moveCard(updated, "undo"), reason: updated.status === "declined" }),
+      };
+      await refreshCard(item.id);
+    } catch (failure) {
+      const conflict = failure.code === "feedback_state_conflict";
+      const refreshed = conflict && await refreshCard(item.id);
+      if (conflict && !refreshed) refreshNeeded.add(item.id);
+      resultBar = {
+        id: item.id, failed: true, text: conflict
+          ? (refreshed ? "这条反馈已被更新，已刷新。" : "这条反馈已被更新，请刷新后再操作。")
+          : "没保存成功，可以再试一次。",
+        ...(conflict && !refreshed && { refresh: true }),
+        ...(!conflict && { retry: () => saveBoard(item, operation, args) }),
+      };
+    } finally {
+      saving.delete(item.id);
+      renderList();
+      root.querySelector(".board-result")?.focus();
+    }
+  }
+
+  async function refreshCard(id) {
+    try {
+      const current = await call(command + "show", { id });
+      entries.set(id, current);
+      adminSummaries.set(id, current);
+    } catch (failure) {
+      if (failure.status !== 404) return false;
+      entries.delete(id);
+      adminSummaries.delete(id);
+    }
+    return true;
+  }
+
+  function boardResult() {
+    if (!resultBar) return null;
+    const { id, text, failed, undo, reason, retry, refresh } = resultBar;
+    return el("div", { class: "actions note board-result" + (failed ? "" : " good"), tabindex: "-1", "data-id": id },
+      el("span", { role: failed ? "alert" : "status" }, text),
+      undo && button("撤销", undo, "link-secondary"),
+      reason && link("写原因", base + "?id=" + encodeURIComponent(id) + "&note=1"),
+      retry && button("再试一次", retry, "link-secondary"),
+      refresh && link("刷新", base));
+  }
+
+  function renderBoard(items) {
+    const matching = (...statuses) => items.filter((item) => statuses.includes(item.status));
+    const cards = (records) => records.filter(({ id }) => entries.has(id)).map(({ id }) => boardCard(entries.get(id)));
+    const group = (records) => {
+      const visible = cards(records);
+      return visible.length ? el("div", { class: "section" }, visible) :
+        p(records.length ? "加载更多反馈后可查看" : "没有", "muted");
+    };
+    const fresh = matching("received").sort((a, b) => Number(b.supplemented) - Number(a.supplemented));
+    const waiting = matching("needs_info");
+    const doing = matching("scheduled", "in_progress");
+    const done = (label, records, target) => {
+      const key = label + "-column";
+      const overflow = records.slice(5);
+      const content = el("div", { class: "section" }, group(records.slice(0, 5)));
+      if (overflow.length) {
+        const more = el("details", expanded.has(label) ? { open: "" } : {},
+          el("summary", {}, "还有 " + overflow.length + " 条"), group(overflow));
+        more.addEventListener("toggle", () => more.open ? expanded.add(label) : expanded.delete(label));
+        content.append(more);
+      }
+      const column = el("section", { class: "section", "aria-label": label });
+      if (narrow.matches) {
+        const fold = el("details", expanded.has(key) ? { open: "" } : {}, el("summary", {}, label + " " + records.length), content);
+        fold.addEventListener("toggle", () => fold.open ? expanded.add(key) : expanded.delete(key));
+        column.append(fold);
+      } else {
+        column.append(el("h2", {}, label + " " + records.length), content);
+      }
+      return target ? dropColumn(column, target) : column;
+    };
+
+    root.replaceChildren(el("div", { class: "section" },
+      el("h1", {}, fresh.length ? "有 " + fresh.length + " 条反馈待确认" : "没有反馈待确认"),
+      p(!items.length ? "用户在 Claude 里说「提个问题」就会到这里。" :
+        finePointer.matches ? "把卡片拖到「在做」或「不做」，也可以用卡片上的按钮。" : "用卡片上的按钮决定做不做。", "muted")),
+    el("div", { class: "board" },
+      dropColumn(el("section", { class: "section", "aria-label": "待确认" }, el("h2", {}, "待确认 " + fresh.length),
+        group(fresh), waiting.length ? el("div", { class: "section waiting" }, el("h3", {}, "等对方补充"), group(waiting)) : null), "return"),
+      dropColumn(el("section", { class: "section", "aria-label": "在做" }, el("h2", {}, "在做 " + doing.length), group(doing)), "scheduled"),
+      done("已上线", matching("released")), done("不做", matching("declined"), "declined")));
+  }
+
   function renderList() {
     const items = [...(adminSummaries ?? entries).values()];
-    if (!items.length && offset === null) {
-      root.replaceChildren(el("h1", {}, admin ? "还没有反馈" : "我的反馈"),
-        el("div", { class: "empty section" }, admin ? p("用户在 Claude 里说「提个问题」就会到这里。")
-          : [p("你还没提过反馈。"), p("用插件时遇到问题，在 Claude 里说「提个问题」，可以附截图。", "muted")]));
-      return;
-    }
-    const matching = (...statuses) => items.filter((item) => statuses.includes(item.status));
-    const cards = (records) => records.filter(({ id }) => entries.has(id)).map(({ id }) => itemLink(entries.get(id)));
-    const section = (label, records) => {
-      const visible = cards(records);
-      return el("section", { class: "section" }, el("h2", {}, label),
-        visible.length ? el("div", { class: admin ? "section" : "items" }, visible) :
-          p(records.length ? "加载更多反馈后可查看" : "没有", "muted"));
-    };
     if (admin) {
-      const fresh = matching("received");
-      const first = [...fresh.filter((item) => item.supplemented), ...fresh.filter((item) => !item.supplemented), ...matching("needs_info")];
-      const declined = matching("declined");
-      root.replaceChildren(el("div", { class: "section" },
-        el("h1", {}, fresh.length ? "有 " + fresh.length + " 条新反馈" : "没有新反馈"),
-        p("点开一条，决定做不做。你改的状态，对方马上能看到。", "muted")),
-      el("div", { class: "board" }, section("新收到、待补充 " + first.length, first),
-        section("在做 " + matching("scheduled", "in_progress").length, matching("scheduled", "in_progress")),
-        section("已发布 " + matching("released").length, matching("released"))),
-      ...(declined.length ? [el("details", {}, el("summary", {}, "暂不做 " + declined.length),
-        el("div", { class: "items" }, cards(declined.filter(({ id }) => entries.has(id))),
-          ...(declined.some(({ id }) => !entries.has(id)) ? [p("加载更多反馈后可查看", "muted")] : [])))] : []));
+      renderBoard(items);
+    } else if (!items.length && offset === null) {
+      root.replaceChildren(el("h1", {}, "我的反馈"), el("div", { class: "empty section" },
+        p("你还没提过反馈。"), p("用插件时遇到问题，在 Claude 里说「提个问题」，可以附截图。", "muted")));
     } else {
-      const asked = matching("needs_info");
+      const asked = items.filter((item) => item.status === "needs_info");
       const other = items.filter((item) => item.status !== "needs_info");
+      const section = (label, records) => el("section", { class: "section" }, el("h2", {}, label),
+        el("div", { class: "items" }, records.map(itemLink)));
       root.replaceChildren(el("div", { class: "section" }, el("h1", {}, "我的反馈"), p(guide, "muted")),
         ...(asked.length ? [section("需要你补充", asked)] : []),
         ...(other.length ? [section(asked.length ? "其他" : "全部", other)] : []));
     }
     if (offset !== null) root.append(el("div", {}, button("加载更多反馈", loadList, "link-secondary")));
+    const result = boardResult();
+    if (result) root.append(result);
   }
 
   async function adminListPage() {
@@ -256,11 +450,13 @@ function runFeedbackPage(routes, canonicalFeedbackId) {
         nextOffset = result.nextOffset;
       } while (nextOffset !== null);
       // Load returned supplements first even when they are older than the first page.
-      const sorted = [...records.values()].sort((left, right) => Number(right.supplemented) - Number(left.supplemented));
+      const priority = (item) => pending.has(item.status) ? (item.supplemented ? 0 : 1) :
+        ["scheduled", "in_progress"].includes(item.status) ? 2 : 3;
+      const sorted = [...records.values()].sort((left, right) => priority(left) - priority(right));
       adminSummaries = new Map(sorted.map((item) => [item.id, item]));
     }
-    const pending = [...adminSummaries.values()].filter(({ id }) => !entries.has(id));
-    return { feedback: pending.slice(0, 24), nextOffset: pending.length > 24 ? offset + 24 : null };
+    const unloaded = [...adminSummaries.values()].filter(({ id }) => !entries.has(id));
+    return { feedback: unloaded.slice(0, 24), nextOffset: unloaded.length > 24 ? offset + 24 : null };
   }
 
   async function loadList(event) {
@@ -274,6 +470,7 @@ function runFeedbackPage(routes, canonicalFeedbackId) {
         })));
       for (const [index, item] of details.entries()) {
         if (item) {
+          if ((entries.get(item.id)?.revision ?? 0) > item.revision) continue;
           entries.set(item.id, item);
           adminSummaries?.set(item.id, item);
         } else {
@@ -342,8 +539,8 @@ function runFeedbackPage(routes, canonicalFeedbackId) {
 
   function canUndo(item) {
     const undone = new Set(item.events.map(({ undoesEventId }) => undoesEventId));
-    const previous = item.events.findLast((entry) => entry.kind === "progress" && !undone.has(entry.id));
-    return previous?.toStatus === item.status;
+    const previous = item.events.findLast((entry) => ["progress", "returned"].includes(entry.kind) && !undone.has(entry.id));
+    return previous?.toStatus === item.status && !item.events.some((entry) => entry.id > previous.id && entry.kind === "replied");
   }
 
   function adminControls(item) {
@@ -351,8 +548,13 @@ function runFeedbackPage(routes, canonicalFeedbackId) {
     const args = { id: item.id, revision: item.revision };
     const move = (status, evidence) => call(command + "move", { ...args, status, ...(evidence && { evidence }) });
     const refresh = async (operation, message) => {
-      await operation;
-      await loadDetail(message);
+      try {
+        await operation;
+        await loadDetail(message);
+      } catch (failure) {
+        if (failure.code !== "feedback_state_conflict") throw failure;
+        await loadDetail("这条反馈已被更新，已刷新。", true);
+      }
     };
     const actions = el("div", { class: "actions" });
     let triggered;
@@ -369,11 +571,22 @@ function runFeedbackPage(routes, canonicalFeedbackId) {
       if (!value?.trim()) throw new Error(prompt);
       return value.trim();
     };
-    if (item.status === "received" || item.status === "needs_info") {
-      action(item.status === "received" ? "排进开发" : "不等了，排进开发", () => [
-        textField("依据", "basis", 1000), p("写问题单号，或一句为什么现在做。只有你能看到。", "muted"),
-      ], (values) => refresh(move("scheduled", { basis: nonblank(values.get("basis"), "请填写工单号或排期依据。") }), "已排进开发"),
-      item.status === "received" ? "" : "link-secondary", "排进开发");
+    function immediate(label, operation, fields, message) {
+      const control = button(label, async () => {
+        for (const entry of target.querySelectorAll("button")) entry.disabled = true;
+        try {
+          await refresh(call(command + operation, { ...args, ...fields }), message);
+        } catch (failure) {
+          for (const entry of target.querySelectorAll("button")) entry.disabled = false;
+          target.querySelector(".message")?.remove();
+          target.append(el("p", { class: "message", role: "alert" }, "没保存成功，可以再试一次。" + failure.message));
+          control.focus();
+        }
+      }, "link-secondary");
+      actions.append(control);
+    }
+    if (pending.has(item.status)) {
+      immediate("做", "move", { status: "scheduled" }, "已排期");
     }
     if (item.status === "received" && item.body !== null) {
       action("问提交的人", () => [textField("想问什么", "body", 4000),
@@ -385,7 +598,7 @@ function runFeedbackPage(routes, canonicalFeedbackId) {
       target.append(form("开始做了", [], () => refresh(move("in_progress"), "已开始做了")));
     }
     if (item.status === "in_progress") {
-      action("标为已发布", () => [
+      action("标为已上线", () => [
         el("fieldset", {}, el("legend", {}, "改了哪些地方，从哪个版本起能用"),
           Object.entries(parts).map(([key, label]) => el("div", { class: "part" },
             el("label", {}, el("input", { type: "checkbox", name: key }), label),
@@ -398,20 +611,34 @@ function runFeedbackPage(routes, canonicalFeedbackId) {
         const components = Object.fromEntries(selected.map((key) => [key,
           nonblank(values.get(key + "Version"), "请填写" + parts[key] + "版本或上线时间。")]));
         const confirmation = nonblank(values.get("confirmation"), "请填写怎么确认能用的。");
-        return refresh(move("released", { components, confirmation }), "已标为发布，对方能看到怎么更新");
+        return refresh(move("released", { components, confirmation }), "已标为上线，对方能看到怎么更新");
       });
     }
-    if (["received", "needs_info", "scheduled", "in_progress"].includes(item.status)) {
-      action("不做", () => [textField("不做的原因", "reason", 1000), p("对方会原样看到这句话。", "muted")],
-        (values) => refresh(move("declined", { reason: nonblank(values.get("reason"), "请填写不做的原因。") }), "原因已告诉对方"),
-        "link-secondary", "不做，告诉对方");
+    if (pending.has(item.status) || ["scheduled", "in_progress"].includes(item.status)) {
+      immediate("不做", "move", { status: "declined" }, "已移至不做");
     }
-    if (canUndo(item)) {
-      action("改回上一步", () => [textField("为什么改回", "reason", 1000),
-        p("只有你能看到。对方看到的状态会一起改回。", "muted")],
-      (values) => refresh(call(command + "undo", { ...args, reason: nonblank(values.get("reason"), "请填写改回原因。") }),
-        "已改回，对方看到的状态也改了"), "link-text");
+    if (["scheduled", "in_progress", "declined"].includes(item.status)) {
+      immediate("放回待确认", "return", {}, "已放回待确认");
+      const field = item.status === "declined" ? "reason" : "basis";
+      const label = field === "reason" ? "写原因" : "写排期依据";
+      action(label, () => {
+        const editor = textField(field === "reason" ? "不做的原因" : "排期依据", field, 1000);
+        editor.querySelector("textarea").value = item.evidence?.[field] ?? "";
+        return [editor, p(field === "reason" ? "对方会原样看到这句话。" : "只有你能看到。", "muted")];
+      }, (values) => refresh(call(command + "note", { ...args, evidence: {
+        [field]: nonblank(values.get(field), "请填写后再保存。"),
+      } }), "已保存"), "link-text", "保存");
+      if (query.has("note") && field === "reason") {
+        requestAnimationFrame(() => {
+          if (target.isConnected && query.has("note")) {
+            query.delete("note");
+            history.replaceState(history.state, "", base + "?" + query);
+            [...actions.children].find((control) => control.textContent === label)?.click();
+          }
+        });
+      }
     }
+    if (canUndo(item)) immediate(item.status === "released" ? "撤销上线，改回处理中" : "撤销上一步", "undo", {}, "已撤销上一步");
     const defaultView = [...target.children, actions];
     cancel.run = () => { target.replaceChildren(...defaultView); triggered?.focus(); };
     target.append(actions);
@@ -514,10 +741,14 @@ function runFeedbackPage(routes, canonicalFeedbackId) {
       item.events.map((event) => {
         const evidence = event.evidence;
         const label = {
-          submitted: "提交", replied: "对方已补充", progress_undone: "改回上一步",
+          submitted: "提交", replied: "对方已补充", progress_undone: "撤销上一步",
+          returned: "放回待确认", note: "补写说明",
           erased: "原文和截图已删除", expired: "原文和截图已到期",
         }[event.kind] ?? status({ status: event.toStatus }) ?? "更新反馈";
-        const note = [evidence?.basis, evidence?.reason, ...instructions(evidence?.components), evidence?.confirmation].filter(Boolean).join("；");
+        const note = [event.kind === "note" && [
+          event.previousEvidence?.basis ?? event.previousEvidence?.reason ?? "未填写",
+          event.evidence?.basis ?? event.evidence?.reason,
+        ].join(" → "), event.kind !== "note" && evidence?.basis, event.kind !== "note" && evidence?.reason, ...instructions(evidence?.components), evidence?.confirmation].filter(Boolean).join("；");
         return el("li", {}, time(event.at), " " + label + (note ? " · " + note : ""));
       })));
   }
@@ -554,7 +785,7 @@ function runFeedbackPage(routes, canonicalFeedbackId) {
     if (item.status === "released") notes.push(el("div", { class: "note good section" },
       p("已经修好。"), instructions(item.releasedComponents).map((text) => p(text + "。", "plain"))),
     p("还是不行的话，在 Claude 里再提一条，写上 " + item.id + "。", "muted"));
-    if (item.status === "declined") notes.push(p("这次先不做。" + (item.declineReason ?? ""), "note plain"));
+    if (item.status === "declined") notes.push(p(item.declineReason, "note plain"));
     return notes;
   }
 
@@ -583,6 +814,11 @@ function runFeedbackPage(routes, canonicalFeedbackId) {
       location.reload();
     }
   });
+  if (admin && id === null) {
+    const refreshLayout = () => { if (adminSummaries) renderList(); };
+    narrow.addEventListener("change", refreshLayout);
+    finePointer.addEventListener("change", refreshLayout);
+  }
   if (id === null) loadList();
   else loadDetail();
 }

@@ -50,7 +50,7 @@ JSON
 ```
 
 - 本人可用 `feedback list [条数] [偏移]`、`feedback show <反馈号>`、`feedback withdraw <反馈号> <修订号>` 和 `feedback erase <反馈号>`。补充时从详情取 `id`、`revision`、`activeRound`（作为 `round`），连同本次的 `clientId`、`body` 和 `policyVersion` 传给 `feedback reply`。回执丢失时可用原请求号和原参数重试。
-- 所有者可用 `feedback admin list` 和 `feedback admin show <反馈号>`。提问传入 `id`、`revision`、`body`。改进度传入 `id`、`revision`、`status`，按目标状态填写 `evidence`。`scheduled` 填 `basis`，`declined` 填 `reason`，`released` 填 `components`（键为 `plugin`、`executor` 或 `website`，每项填写版本或上线时间）和 `confirmation`。改回上一步传入 `id`、`revision`、`reason`。
+- 所有者可用 `feedback admin list` 和 `feedback admin show <反馈号>`。提问传入 `id`、`revision`、`body`。改进度传入 `id`、`revision`、`status`，可选填 `evidence`，`scheduled` 用 `basis`，`declined` 用 `reason`。省略不做原因时，提交人会看到固定说明。`released` 仍须填 `components`（键为 `plugin`、`executor` 或 `website`，每项填写版本或上线时间）和 `confirmation`。`feedback admin undo` 撤销传入 `id`、`revision`，可选填 `reason`。`feedback admin return` 放回待确认只传 `id`、`revision`，服务端根据经过确定回到已收到还是需要补充。放回后提交人可以撤回。`feedback admin note` 补写时传入 `id`、`revision`、`evidence`。在做时填写 `basis`（可补录工单号，仅所有者可见），不做时填写 `reason`（提交人原样可见）。管理写命令均从 stdin 读 JSON，版本冲突时先重新获取详情。
 
 ### 诊断样本
 

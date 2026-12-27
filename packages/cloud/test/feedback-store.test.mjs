@@ -312,7 +312,7 @@ test("ACC-userfb-store-01 独立连接并发提交，账号和全站额度不会
   });
 });
 
-test("ACC-userfb-store-02 / ACC-userfb-mine-06 假时钟验证跨年到期、重开与撤回", (t) => {
+test("ACC-userfb-store-02 / ACC-userfb-mine-06 / ACC-userfb-board-05 假时钟验证跨年到期、重开与撤回", (t) => {
   const fixture = setup(t);
   const { store } = fixture;
   const closed = store.submit(user, text("closed")).id;
@@ -334,20 +334,32 @@ test("ACC-userfb-store-02 / ACC-userfb-mine-06 假时钟验证跨年到期、重
 
   fixture.now = start + 2 * day;
   store.updateProgress(user, closed, { revision: 1, status: "declined", evidence: { reason: "演示原因" } });
-  const expiresAt = start + 92 * day;
-  assert.equal(store.get(user, closed).expiresAt, expiresAt);
+  const firstDeadline = start + 92 * day;
+  assert.equal(store.get(user, closed).expiresAt, firstDeadline);
   fixture.now = start + 12 * day;
   store.updateProgress(user, closed, { revision: 2, status: "received", undo: true });
+  assert.equal(store.get(user, closed).expiresAt, annual);
   store.updateProgress(user, closed, { revision: 3, status: "declined", evidence: { reason: "演示修订" } });
+  const expiresAt = start + 102 * day;
+  assert.equal(store.get(user, closed).expiresAt, expiresAt);
+  fixture.now = start + 22 * day;
+  const returned = store.changeProgress(closed, { revision: 4, returnToPending: true }, "owner");
+  assert.equal(returned.status, "received");
+  assert.equal(returned.expiresAt, expiresAt);
+  const reclosed = store.updateProgress(user, closed, { revision: returned.revision, status: "declined" });
   assert.equal(store.get(user, closed).expiresAt, expiresAt);
   fixture.now = expiresAt - 1;
   store.cleanup();
   assert.ok(store.get(user, closed).body);
   assert.ok(store.readImage(user, closed, "original"));
   fixture.now = expiresAt;
+  const lateReturn = store.changeProgress(closed, { revision: reclosed.revision, returnToPending: true }, "owner");
+  assert.equal(lateReturn.status, "received");
+  assert.equal(lateReturn.expiresAt, expiresAt);
   assert.equal(store.get(user, closed).body, null);
   assert.equal(store.readImage(user, closed, "original"), null);
   assert.equal(existsSync(path), true, "在清理落盘前也不可读");
+  store.updateProgress(user, closed, { revision: lateReturn.revision, status: "declined" });
   store.cleanup();
   assert.equal(existsSync(path), false);
   assert.equal(store.get(user, closed).status, "declined");

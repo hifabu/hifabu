@@ -648,8 +648,8 @@ async function api(path, { params, method = "GET", body, timeout } = {}) {
   const limit = Number(res.headers.get("x-ratelimit-limit") ?? "-1");
   if (!res.ok) {
     // 失败必须留现场：状态码 + GitHub 的原话 + 这条路径。
-    const text = await res.text();
-    throw new Error(`${res.status} ${method} ${path}\n  ${text.slice(0, 300)}`);
+    const text = await res.text().catch(() => "读不到 GitHub 错误详情");
+    throw Object.assign(new Error(`${res.status} ${method} ${path}\n  ${text.slice(0, 300)}`), { status: res.status });
   }
   // Actions rerun 接受请求后返回空的 201 响应。
   const raw = await res.text();
@@ -994,6 +994,7 @@ async function claimIssue(repo, issue, from = "ready", to = "doing", additionalL
     throw new Error(
       `认领 #${issue.number} 时已移除 s:${from}，但没能加上 s:${to}。\n` +
       `  issue 现在无状态，请手工加 s:${to} 或 s:blocked。\n  原因：${err.message}`,
+      { cause: err },
     );
   }
   return { ok: true };
@@ -1027,16 +1028,35 @@ async function buildGuard(repo, issue, pull, comments, record, save, { dryRun, c
 
 async function beginDoing(record, save, issue, release, transition) {
   const baseline = record.baseline;
+  const changed = !baseline || Boolean(release);
   record.baseline ??= { ids: issueAccIds(issue.body).sort(), source: "首次开工", at: new Date().toISOString() };
-  // 先把一次性登记写成已用。只有明确未取得状态锁时才能退还。
+  // 先保留开工记录，确保写不进去时不触碰标签。只有明确没进入 doing 才撤回。
   if (release) release.usedAt = new Date().toISOString();
-  if (!baseline || release) save();
-  const result = await transition();
-  if (result?.ok === false) {
+  if (changed) save();
+
+  function rollback() {
+    if (!changed) return;
     if (!baseline) delete record.baseline;
     if (release) delete release.usedAt;
-    if (!baseline || release) save();
+    save();
   }
+
+  let result;
+  try {
+    result = await transition();
+  } catch (err) {
+    const status = err.status ?? err.cause?.status;
+    // 明确拒绝的标签请求没有添加 doing。超时、服务端错误和断线可能已提交，保留记录待核实。
+    if (status >= 400 && status < 500 && status !== 408) {
+      try {
+        rollback();
+      } catch (undoError) {
+        throw new Error(`${err.message}\n  撤回 #${issue.number} 的开工记录失败：${undoError.message}`, { cause: err });
+      }
+    }
+    throw err;
+  }
+  if (result?.ok === false) rollback();
   return result;
 }
 

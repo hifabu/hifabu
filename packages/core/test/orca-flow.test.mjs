@@ -678,7 +678,7 @@ const passedChecks = () => requiredChecks.map((name) => ({ name, status: "comple
 async function offlineTick(t, {
   issues, pulls = [], prViews = {}, comments = {}, tasks = [], workers = [], worktrees = [],
   fail = {}, unknownStarts = {}, stopModes = {}, lanes = 2, acceptMax = 0, deepSeek = [], closedIssues = [], terminals = [], notePages = {},
-  checks = {}, ciRuns = {}, rerun, seedBaselines = true,
+  checks = {}, ciRuns = {}, rerun, seedBaselines = true, rejectLabelDelete,
 }) {
   const dir = mkdtempSync(join(testState, "tick-"));
   const fixture = join(dir, "orca.json");
@@ -779,8 +779,13 @@ esac
       data = { id: 1000 + thread.length, created_at: new Date().toISOString(), body: JSON.parse(input).body };
       thread.push(data);
     } else if (req.method === "DELETE" && issue?.labels.some((l) => l.name === label)) {
-      issue.labels = issue.labels.filter((l) => l.name !== label);
-      data = issue.labels;
+      if (rejectLabelDelete?.(issue.number, label)) {
+        status = 403;
+        data = { message: "拒绝删除状态标签" };
+      } else {
+        issue.labels = issue.labels.filter((l) => l.name !== label);
+        data = issue.labels;
+      }
     } else if (req.method === "POST" && issue && path.endsWith("/labels")) {
       let input = "";
       for await (const chunk of req) input += chunk;
@@ -1937,7 +1942,11 @@ test("ACC-harness-orca-28：重复失败挡住强制迁移和两种认领，新�
       { id: 15, body: "<!-- agent-verdict-void -->\nvoids: 10" },
     ],
   };
-  const runner = await offlineTick(t, { issues: [issue], pulls: [pull], comments, lanes: 1 });
+  let denyDelete = false;
+  const runner = await offlineTick(t, {
+    issues: [issue], pulls: [pull], comments, lanes: 1,
+    rejectLabelDelete: (number, label) => denyDelete && number === 1357 && label === "s:changes",
+  });
   const set = (to) => runner.agentctl(["set", "--issue", "1357", "--to", to, "--force"]);
   for (const to of ["changes", "doing"]) await assert.rejects(set(to), /ACC-harness-route-06 连续两次/);
   assert.deepEqual(issue.labels, [{ name: "s:changes" }]);
@@ -1962,6 +1971,13 @@ test("ACC-harness-orca-28：重复失败挡住强制迁移和两种认领，新�
   await runner.agentctl(["void", "--issue", "1357", "--comment", "12", "--reason", "范围检查结果过时"]);
   assert.deepEqual(record().voids.map(({ comment }) => comment), ["11", "12"]);
   await set("changes");
+  denyDelete = true;
+  for (const run of [() => set("doing"), () => runner.agentctl(["claim", "--role", "rework"])]) {
+    await assert.rejects(run(), /403 DELETE.*s%3Achanges/);
+    assert.deepEqual(issue.labels, [{ name: "s:changes" }]);
+    assert.equal(record().approaches[0].usedAt, undefined);
+  }
+  denyDelete = false;
   const dispatched = await runner.tick();
   assert.equal(dispatched.report.dispatched[0]?.kind, "rework");
   assert.ok(record().approaches[0].usedAt);

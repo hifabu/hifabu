@@ -3048,7 +3048,7 @@ try {
 } catch (err) {
   const message = err instanceof Error ? err.message : String(err);
   const details = {};
-  for (const key of ["hint", "conflicts", "suggestion", "suggestedAt", "choice", "current", "blocked", "requestId"]) if (err[key] != null) details[key] = err[key];
+  for (const key of ["hint", "conflicts", "suggestion", "suggestedAt", "choice", "current", "blocked", "deleted", "requestId"]) if (err[key] != null) details[key] = err[key];
   if (human) {
     console.error(`出错：${message}${err.hint ? `\n下一步：${err.hint}` : ""}`);
     for (const c of err.conflicts ?? []) console.error(`  ${rescheduleLabel(c.platform)}  ${c.publishId}：${c.reason}`);

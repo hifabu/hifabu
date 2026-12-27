@@ -747,6 +747,39 @@ test("ACC-delete-05 旧飞书卡片对已删除的唯一平台稿说明删除原
   assert.equal(row(publishId).state, "canceled");
 });
 
+test("ACC-delete-05 旧飞书成片卡片成功回执只在有删除稿时加说明", async (t) => {
+  for (const [command, expected, state] of [
+    ["publish.approve", "已确认 1 条，现在发：", "queued"],
+    ["publish.skip", "这支先不发。", "skipped"],
+  ]) {
+    for (const partial of [true, false]) await t.test(`${command} ${partial ? "部分删除" : "没有删除"}`, async () => {
+      const f = fixture();
+      const [cutId] = f.cutIds;
+      const live = f.draft("xiaohongshu");
+      const deleted = partial ? f.draft("bilibili") : null;
+      const now = Date.now();
+      const args = { cutId, ...(command === "publish.approve" ? { when: "now" } : {}) };
+      const action = cardCallbackValue(command, args, { key: `old-card:${cutId}`, now, ttlMs: 60e3 });
+      if (deleted) remove({ publishId: deleted });
+      const operator = "offline-delete-test";
+      const updates = [];
+      const result = await handleCardEvent({
+        evt: { action_value: action, operator_id: operator, message_id: "old-card" },
+        channel: { channel: "feishu", updateCard: async ({ card }) => { updates.push(card); } },
+        binding: { external_user_id: operator },
+        handlers, now,
+      });
+      assert.equal(result.ok, true);
+      assert.equal(updates.length, 1);
+      const lines = updates[0].body.elements.filter(({ tag }) => tag === "markdown").map(({ content }) => content).join("\n").split("\n");
+      const original = command === "publish.approve" ? [expected, "小红书　现在发"] : [expected];
+      assert.deepEqual(lines, partial ? [...original, "B站这条已经删除"] : original);
+      assert.equal(row(live).state, state);
+      if (deleted) assert.equal(row(deleted).state, "canceled");
+    });
+  }
+});
+
 test("ACC-delete-05 整个作品删掉后，成片和作品的入口也说已经删除", async () => {
   const f = fixture();
   f.draft("bilibili");
@@ -974,6 +1007,12 @@ test("ACC-delete-05 删除稿已在 current 里，原字段保留，HTTP 和 CLI
     assert.equal(error.message.split(error.deleted[0].reason).length, 2);
     await assert.rejects(call("publish.approve", args), (err) => {
       assert.deepEqual([err.code, err.message, err.current, err.deleted], [error.code, error.message, error.current, error.deleted]);
+      return true;
+    });
+    await assert.rejects(cli("publish", "approve", "--cut", cutId, "--seen", args.seen.join(",")), (err) => {
+      const viaCli = JSON.parse(err.stdout).error;
+      assert.deepEqual([viaCli.code, viaCli.message, viaCli.current, viaCli.deleted],
+        [error.code, error.message, error.current, error.deleted]);
       return true;
     });
   } finally {

@@ -649,9 +649,10 @@ function refreshExpiredCard({ parsed: { cmd, args = {} }, channel, evt, handlers
 
 function resultFor(cmd, res, args, cutTitle, now, cutRows, key) {
   const r = res.result ?? {};
+  const deleted = (r.deleted ?? []).map(({ reason }) => reason);
   if (cmd === "publish.skip") {
     const publishIds = r.skipped?.map((item) => item.publishId) ?? (args.publishId ? [args.publishId] : []);
-    return { title: `${cutTitle} · 先不发`, lines: [args.publishId ? "这条先不发。" : "这支先不发。"], undo: undoAction(publishIds, key), now };
+    return { title: `${cutTitle} · 先不发`, lines: args.publishId ? ["这条先不发。"] : ["这支先不发。", ...deleted], undo: undoAction(publishIds, key), now };
   }
   if (cmd === "publish.approve" && args.cutId) {
     const immediate = args.when === "now";
@@ -667,7 +668,7 @@ function resultFor(cmd, res, args, cutTitle, now, cutRows, key) {
     for (const x of r.held ?? []) lines.push(`等确认：${cardGuidance(x.reason, WORK_PAGE_GUIDE)}`);
     if (r.incomplete?.length) lines.push(TIKTOK_PRIVACY_GUIDE);
     else if (r.perItem?.length) lines.push(TIKTOK_REVIEW_GUIDE);
-    return { title: `${cutTitle} · 已确认`, lines };
+    return { title: `${cutTitle} · 已确认`, lines: [...lines, ...deleted] };
   }
   const item = r.approved?.[0] ?? r;
   const who = platformLabel(item.platform ?? "xiaohongshu");

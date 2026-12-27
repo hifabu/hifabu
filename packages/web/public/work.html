@@ -224,7 +224,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   const reviewLink = (p) => openPublished(/^https?:\/\//i.test(p.url ?? "") ? p.url : reviewDestinations[p.platform], "去平台核对");
 
   const filePathStart = /file:\/{1,3}|[a-z]:[\\/]|[\\/]|~\/|\.{1,2}[\\/]/i;
-  const relativePathStart = /[^\s\\/:：，。；！？、（）()<>[\]"'`“‘][^\\/:：，。；！？、（）()<>[\]"'`“‘]*?(?<!\s)[\\/](?=\S|$)/u;
+  const relativePathStart = /[^\s\\/:：，。；！？、（）()<>[\]"'`“‘][^\\/:：，。；！？、（）()<>[\]]*?(?<!\s)[\\/](?=\S|$)/u;
   const mediaFilename = /[\w\p{L}\p{N}][^\r\n:：，。；！？、/\\<>()（）]*\.(?:mp4|m4v|mov|webm|mkv|avi|jpg|jpeg|png|webp|gif|heic|bmp|tiff?)\b/iu;
   const webUrl = /https?:\/\/[^\s<>"'，。；：！？、（）]+/i;
   // Keep a URL's public part. For a suspected file path, hide the entire tail, including

@@ -181,6 +181,7 @@ test("ACC-fail-row-01 行上展示两行以内的失败原因，经过保留全�
     "./私人素材/原片.mp4",
     "素材 Folder/剪辑/原片.mp4 里有 2 个文件",
     "exports/shorts/clip.mp4",
+    "Editor's Cut/原片.mp4",
     "/Users/demo/" + "私人素材".repeat(150).slice(0, 477),
     "素材/没有后缀的文件",
     "素材/",

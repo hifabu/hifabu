@@ -67,7 +67,7 @@ async function withEvidence(tab, accountId, tag, err) {
   return e;
 }
 
-async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, onNote, tab: injectedTab = null, fillOptions = {} } = {}) {
+async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, onNote, beforeSubmit, tab: injectedTab = null, fillOptions = {} } = {}) {
   if (typeof publishId !== "string" || !publishId.trim()) throw new AdapterError("unknown", "publishId 必须是非空字符串");
   if (!dryRun) {
     const recorded = publishClickError(publishId);
@@ -113,7 +113,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       return { dryRun: true, target, form: result.form, screenshot, ...(result.notes.length ? { notes: result.notes } : {}) };
     }
     const outcome = await publishFilledForm(tab, plan, {
-      listTimeoutMs: fillOptions.listTimeoutMs, step, signal,
+      listTimeoutMs: fillOptions.listTimeoutMs, step, signal, beforeSubmit,
       recordClick() {
         const clickedAt = Date.now();
         if (!ledger.recordPublishClick(publishId, clickedAt)) throw publishClickError(publishId);

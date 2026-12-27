@@ -10,7 +10,7 @@
 
 import { enqueue, emit, open, newId, transitionPublish, WAITING_FOR_QUOTA_RESET } from "./index.mjs";
 import { AdapterError, ERROR_CODES } from "./errors.mjs";
-import { pausedAccountIds } from "./egress.mjs";
+import { pausedAccountIds, publishPassIds } from "./egress.mjs";
 import { collectBudgetDay, collectUsage, getCollectBudget, matchesInternationalExecution, recordInternationalExecution, nextCollectBudgetWindow, pauseForPlatformError, postStorageReady, expireAccountLogin, getAccount, hasAccountLoginEvidence, recordCollectSession, reserveCollectDetail, reserveCollectPage, reserveListSession, refundCollectSession, releaseListPage } from "./store.mjs";
 import { collectQuotaBlock, collectWindow, dailyCollectDetails, dailyCollectPages, dailyListSessions, isListKind, isListRejection, isScheduledList, LIST_HEAD_INTERVAL_MS, LIST_MANUAL } from "./collect-plan.mjs";
 import { listCheckedToday } from "./scheduler.mjs";
@@ -18,6 +18,7 @@ import { applyPublishError, getPublishRow, INTERNATIONAL_SUBMISSION_PLATFORMS, p
 
 export const BACKOFF_MS = [60_000, 5 * 60_000, 30 * 60_000];
 export const MAX_ATTEMPTS = 3;
+export const EGRESS_PASS_ENDED = "egress_pass_ended";
 
 const BUDGETED_KINDS = new Set(["list", "list_head", "check", "collect"]);
 const isCollection = (kind) => isListKind(kind) || kind === "collect";
@@ -113,6 +114,7 @@ export function createRunner({
   function claim() {
     const conn = db();
     const at = now();
+    publishPassIds(); // Record any expirations outside the claim transaction.
     conn.exec("BEGIN IMMEDIATE");
     try {
       conn.prepare("UPDATE account SET paused_until=NULL, pause_reason=NULL WHERE paused_until <= ?").run(at);
@@ -130,7 +132,11 @@ export function createRunner({
            AND (r.kind NOT IN ('list','list_head') OR NOT EXISTS (
              SELECT 1 FROM run busy WHERE busy.state='running' AND busy.kind IN ('list','list_head')
            ))
-           AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE value=COALESCE(r.lane, a.id))
+           AND (NOT EXISTS (SELECT 1 FROM json_each(?) WHERE value=COALESCE(r.lane, a.id))
+             OR (r.kind='publish' AND p.state='queued' AND p.error_code IS NOT 'result_unconfirmed'
+               AND p.mode IN ('auto','draft') AND (p.scheduled_at IS NULL OR p.scheduled_at <= ?)
+               AND a.removed_at IS NULL AND a.is_manual=0 AND a.state IN ('ok','expiring')
+               AND EXISTS (SELECT 1 FROM json_each(?) WHERE value=p.account_id AND value=a.id)))
            AND (r.kind NOT IN ('list','list_head','collect') OR NOT EXISTS (
              SELECT 1 FROM json_each(?) WHERE value=COALESCE(r.lane, a.id)
            ))
@@ -141,8 +147,11 @@ export function createRunner({
          ORDER BY r.priority ASC, r.created_at ASC
          LIMIT 1`,
       );
+      const held = new Set(heldLanes());
+      const passes = publishPassIds();
       const args = [at, Number(canClaimPublish()), Number(canClaimInternationalPublish()),
-        JSON.stringify(INTERNATIONAL_SUBMISSION_PLATFORMS), JSON.stringify([...heldLanes()]), JSON.stringify([...heldCollectionLanes(), ...loginBusyLanes()])];
+        JSON.stringify(INTERNATIONAL_SUBMISSION_PLATFORMS), JSON.stringify([...held]), at,
+        JSON.stringify([...passes.keys()]), JSON.stringify([...heldCollectionLanes(), ...loginBusyLanes()])];
       let run;
       for (let candidate = next.get(...args); candidate; candidate = next.get(...args)) {
         const { id, kind, account_id: accountId, platform, target_type: targetType, run_after: runAfter } = candidate;
@@ -176,6 +185,7 @@ export function createRunner({
         if (kind === "publish" && INTERNATIONAL_SUBMISSION_PLATFORMS.includes(platform)) {
           recordInternationalExecution(run, { claim: true });
         }
+        if (kind === "publish" && held.has(accountId)) run.egressPassId = passes.get(accountId);
         break;
       }
       conn.exec("COMMIT");
@@ -381,7 +391,8 @@ export function createRunner({
     }
     const platform = run.kind === "publish" ? getPublishRow(run.target_id)?.platform : null;
     const tracked = INTERNATIONAL_SUBMISSION_PLATFORMS.includes(platform);
-    const lease = usesSubmissionLedger(platform) ? { ...run } : null;
+    const hasLedger = usesSubmissionLedger(platform);
+    const lease = hasLedger || run.egressPassId ? { ...run } : null;
     const owned = () => Boolean(db().prepare(`SELECT 1 FROM run WHERE id=? AND state='running'
       AND attempts=? AND heartbeat_at IS ? AND lease_until IS ?`).get(run.id, run.attempts, lease.heartbeat_at, lease.lease_until));
     const finishRecorded = () => {
@@ -393,14 +404,14 @@ export function createRunner({
       if (!lease) return finish(run, error);
       // Quota deferral already owns a transaction and does not change the execution's attempt count.
       if (ERROR_CODES[error?.code]?.countsAttempt === false && Number.isSafeInteger(error.retryAt) &&
-          !publishSubmissionLedger(platform).hasPublishClick(run.target_id)) {
+          (!hasLedger || !publishSubmissionLedger(platform).hasPublishClick(run.target_id))) {
         if (owned()) finish(run, error);
         return;
       }
       submissionTransaction(() => {
         if (!owned()) return;
         const publish = error && getPublishRow(run.target_id);
-        if (publish && publishSubmissionLedger(platform).hasPublishClick(publish.id)) {
+        if (hasLedger && publish && publishSubmissionLedger(platform).hasPublishClick(publish.id)) {
           if (publish.error_code === "result_unconfirmed") return finishRecorded();
           if (["queued", "auto_running", "draft_running"].includes(publish.state)) {
             // The submit may already have succeeded. Give the sweeper the run
@@ -420,11 +431,33 @@ export function createRunner({
       });
     };
     const listAccount = run.lane && isListKind(run.kind) ? getAccount(run.lane) : null;
+    const passEnded = run.egressPassId && Object.assign(
+      new AdapterError("timeout", "临时发布放行已失效，这条稿留在队列等待。"), { egressPassEnded: true },
+    );
     active.set(run.id, { beat: beat(run, tracked, lease), collecting: isCollection(run.kind) });
     try {
-      await handler(run, collectionBudget(run), lease ? { stillCurrent: owned, finishRecorded } : undefined);
+      const beforeSubmit = run.egressPassId && (() => {
+        const account = getAccount(run.lane);
+        if (publishPassIds().get(run.lane) !== run.egressPassId || !account || account.is_manual ||
+            account.paused_until > now() || !["ok", "expiring"].includes(account.state)) {
+          throw passEnded;
+        }
+      });
+      await handler(run, collectionBudget(run), lease ? { stillCurrent: owned, finishRecorded, beforeSubmit } : undefined);
       finishOwned(null);
     } catch (err) {
+      if (passEnded && err === passEnded) {
+        submissionTransaction(() => {
+          if (!owned()) return;
+          const row = getPublishRow(run.target_id);
+          if (row.state === "auto_running") transitionPublish(row.id, "queued", { reason: EGRESS_PASS_ENDED });
+          db().prepare("UPDATE run SET state='queued', lease_until=NULL WHERE id=?").run(run.id);
+          if (tracked) recordInternationalExecution(db().prepare("SELECT * FROM run WHERE id=?").get(run.id));
+          emit({ type: "publish.attempt_failed", severity: "warn", publishId: row.id,
+            payload: { error_code: EGRESS_PASS_ENDED, message: err.message, runId: run.id } });
+        });
+        return;
+      }
       if (run.lane && isListKind(run.kind)) {
         const account = listAccount;
         const paused = account && pauseForPlatformError(run.lane, account.platform, err, run.kind, now());

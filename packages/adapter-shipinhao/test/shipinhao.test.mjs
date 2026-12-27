@@ -19,6 +19,7 @@ const { fillDraft, setPace, UPLOAD_TIMEOUT_MS, CREATE } = await import("../src/f
 const { startQrLogin, qrLoginStatus, QR_SESSION_MS } = await import("../src/login.mjs");
 const { ChannelsMock, fakeTab, LIST_PATH } = await import("../fixtures/channels-mock.mjs");
 const { validateAdapter } = await import("../../core/src/contract.mjs");
+const { AdapterError } = await import("../../core/src/errors.mjs");
 
 setPace(0.001); // 页面动画级别的等待压到几乎为零；超时与重试次数照旧
 const db = () => core.open();
@@ -122,6 +123,18 @@ test("ACC-shipinhao-02 封面：16:9 两张卡片，各传一张；第二张先�
   await run(page, plan({ covers: { profile: COVER34, share: COVER43 } }));
   assert.deepEqual(page.log.filter((l) => l.startsWith("cover:")), ["cover:0:cover34.png", "cover:1:cover43.png"]);
   assert.ok(page.log.includes("click:直接编辑"), "另一张已有图时先弹直接编辑");
+});
+
+test("ACC-egress-pass-02 视频号真正点击前复核，撤销时不点击、不留投稿记录", async () => {
+  const page = new ChannelsMock({ ratio: "9:16" });
+  const publishId = "pub_pass_revoked";
+  await assert.rejects(adapter.publish({
+    publishId, asset: VIDEO, copy: { title: plan().shortTitle, body: "正文" },
+    tab: fakeTab(page), fillOptions: { accountId: "sph_pass_revoked", listTimeoutMs: 100 },
+    beforeSubmit: () => { throw Object.assign(new AdapterError("timeout", "临时放行已失效"), { egressPassEnded: true }); },
+  }), { egressPassEnded: true });
+  assert.ok(!page.log.includes("click:发表"));
+  assert.equal(adapter.publishClickError(publishId), null);
 });
 
 test("ACC-shipinhao-02 封面：入库清单没给就用平台默认，一张都不传", async () => {

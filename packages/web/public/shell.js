@@ -330,7 +330,7 @@
           ? [`<a class="nw" href="/system#tab=accounts" data-health-link="accounts"><span class="dot bad"></span><span>${reloginCount} 个账号要重新登录</span></a>`]
           : []),
       ...(machine?.egress?.pausedCount
-        ? [`<a class="nw" href="/system#tab=devices" data-health-link="devices"><span class="dot wait"></span><span>位置变了，暂停发布</span></a>`]
+        ? [`<a class="nw" href="/system#tab=devices" data-health-link="devices"><span class="dot wait"></span><span>${machine.egress.publishPassCount === machine.egress.pausedCount ? "发布已临时放行" : "位置变了，暂停发布"}</span></a>`]
         : []),
       ...(hasUpdate
         ? [`<a class="nw" href="/system#tab=devices" data-health-link="devices"><span class="dot wait"></span><span>有新版本</span></a>`]

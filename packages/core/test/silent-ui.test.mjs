@@ -1320,3 +1320,58 @@ test("ACC-egress-auto-04 今天页原地确认，提交已过期时重问，恢�
   assert.doesNotMatch(ui.main.innerHTML, /data-egress-todo/);
   assert.equal(ui.reloads(), 0);
 });
+
+test("ACC-egress-pass-03 系统和今天的按钮一次放行、撤销及旧确认码拒绝后重读", async (t) => {
+  const { state, routes, open } = publisherRoutes();
+  const initial = (line, code) => ({
+    line, accountPlaces: [], title: `${line === "cn" ? "国内" : "海外"}平台先停发：现在查不到，上次在日本`,
+    detail: "发布机会每分钟检查一次，确认位置恢复后自动接着发。",
+    reason: "这次没查到位置，先继续暂停。",
+    publishPass: { code, action: "grant", label: "仍然接着发",
+      detail: "涉及 2 个账号。现在查不到位置。继续后，已确认且到时间的稿件可能立即发出。发布机会继续检查，发现位置不同时再次暂停。" },
+  });
+  const overseas = initial("intl", "intl");
+  const set = (domestic) => { state.egress = { ...state.egress, notices: [domestic, overseas] }; };
+  set(initial("cn", "first"));
+  routes["/api/today"] = () => ({ group: { id: "g1" }, awaiting: [], problems: [], egress: { notices: state.egress.notices, pausedCount: 3 } });
+  routes["/api/works"] = () => ({ works: [] });
+  const attempts = [];
+  routes["POST /api/egress/pass"] = (args) => {
+    attempts.push(["pass", args]);
+    if (args.confirmationCode === "first") {
+      set(initial("cn", "fresh"));
+      return reject("待处理的位置或账号已变化，请刷新后再试。", "egress_pass_stale");
+    }
+    set({ ...initial("cn", "fresh"), title: "国内平台：位置仍查不到，发布已临时放行", reason: null,
+      publishPass: { code: "revoke", action: "revoke", label: "撤销放行", detail: "涉及 2 个账号。" } });
+    return state.egress;
+  };
+  routes["POST /api/egress/revoke"] = (args) => {
+    attempts.push(["revoke", args]);
+    set(initial("cn", "again"));
+    return state.egress;
+  };
+
+  const system = await open(t);
+  const today = await openPage("today", routes);
+  const shared = state.egress.notices[0].publishPass.detail;
+  for (const ui of [system, today]) {
+    assert.match(ui.main.innerHTML, /仍然接着发/);
+    assert.ok(ui.main.innerHTML.includes(shared));
+  }
+  await system.click({ ipx: "pass", ipLine: "cn" });
+  assert.match(system.toasts.at(-1), /请刷新后再试/);
+  assert.match(system.main.innerHTML, /仍然接着发/);
+  await system.click({ ipx: "pass", ipLine: "cn" });
+  assert.deepEqual(noticesOf(system.main.innerHTML).map(buttonsOf), [["撤销放行"], ["仍然接着发"]]);
+  today.domReady();
+  await today.frame([], "initial", null, "granted");
+  assert.match(today.main.innerHTML, /位置仍查不到，发布已临时放行.*撤销放行/s);
+  await today.click({ ipAction: "revoke", ipLine: "cn" });
+  assert.doesNotMatch(today.main.innerHTML, /撤销放行/);
+  assert.deepEqual(attempts, [
+    ["pass", { group: "g1", line: "cn", confirmationCode: "first" }],
+    ["pass", { group: "g1", line: "cn", confirmationCode: "fresh" }],
+    ["revoke", { group: "g1", line: "cn", confirmationCode: "revoke" }],
+  ]);
+});

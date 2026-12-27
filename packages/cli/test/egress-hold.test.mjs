@@ -57,6 +57,19 @@ test("ACC-egress-hold-02/03 CLI 报告未知位置，ACC-egress-auto-03 确认�
   assert.equal(held.now, null);
   assert.equal(held.lastKnown.country, "JP");
   assert.equal(held.baseline.country, "CN");
+
+  const pass = JSON.parse((await run("pass", "--line", "cn")).stdout).confirmation;
+  assert.match(pass.effect, /已确认且到时间的稿件可能立即发出/);
+  assert.deepEqual(pass.accounts.map((a) => a.accountId), ["cn-account"]);
+  assert.equal(JSON.parse((await run("status")).stdout).paused[0].publishPass, undefined);
+  assert.deepEqual(JSON.parse((await run("pass", "--line", "cn", "--code", pass.code)).stdout).granted, ["cn-account"]);
+  const passing = (await run("status", "--human")).stdout;
+  assert.match(passing, /位置仍查不到，发布已临时放行.*平时 中国.*上次测到 日本/);
+  assert.doesNotMatch(passing, /先继续暂停|已恢复/);
+  const revoke = JSON.parse((await run("revoke", "--line", "cn")).stdout).confirmation;
+  assert.deepEqual(JSON.parse((await run("revoke", "--line", "cn", "--code", revoke.code)).stdout).revoked, ["cn-account"]);
+  assert.match((await run("status", "--human")).stdout, /这次没查到位置，先继续暂停/);
+
   const preview = JSON.parse((await run("accept", "--yes")).stdout);
   assert.equal(preview.confirmation.code, null);
   assert.equal(preview.confirmation.accounts.length, 2);

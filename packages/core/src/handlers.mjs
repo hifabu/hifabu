@@ -83,6 +83,7 @@ const egressSummary = (groupId) => {
     lines: v.lines.map((l) => ({ key: l.key, label: l.label, place: l.place, ip: l.ip, datacenter: l.datacenter ?? null, error: l.error ?? null })),
     split: v.split,
     pausedCount: v.pausedCount,
+    publishPassCount: v.paused.filter((a) => a.publishPass).length,
     waitingCount: v.waitingCount,
     note: v.notes[0] ?? null,
   };
@@ -1674,7 +1675,6 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const conn = open();
       return {
         ...today,
-        egress: { ...today.egress, notices: egress.view({ groupId }).notices },
         canceled: store.listDroppedPublishes(groupId),
         awaiting: today.awaiting.map((w) => ({
           ...w,
@@ -2227,6 +2227,18 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const g = group ? requireGroup(group) : store.currentGroup();
       const done = egress.acceptNewPlace({ groupId: g?.id ?? null, accountId, line, confirm, confirmationCode });
       return { ...done, ...egress.view({ groupId: g?.id ?? null }) };
+    },
+
+    "egress.pass": ({ group = null, ...args } = {}) => {
+      const groupId = (group ? requireGroup(group) : store.currentGroup())?.id ?? null;
+      const done = egress.changePublishPass({ ...args, groupId, action: "grant" });
+      return args.preview ? done : { ...done, ...egress.view({ groupId }) };
+    },
+
+    "egress.revoke": ({ group = null, ...args } = {}) => {
+      const groupId = (group ? requireGroup(group) : store.currentGroup())?.id ?? null;
+      const done = egress.changePublishPass({ ...args, groupId, action: "revoke" });
+      return args.preview ? done : { ...done, ...egress.view({ groupId }) };
     },
 
     "egress.wait": ({ group = null, accountId = null } = {}) => {

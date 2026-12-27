@@ -246,6 +246,15 @@ test("ACC-douyin-pub-01 上传、填文案及封面、点击发布、回读作�
   assert.ok(state.hasPublishClick(pub));
 });
 
+test("ACC-egress-pass-02 抖音真正点击前复核，撤销时不点击、不留投稿记录", async () => {
+  const { adapter, input, pub, sim } = setup();
+  const ended = Object.assign(new AdapterError("timeout", "临时放行已失效"), { egressPassEnded: true });
+  await assert.rejects(adapter.publish(input({ beforeSubmit: () => { throw ended; } })), { egressPassEnded: true });
+  assert.ok(!sim.site.log.includes("click PUBLISH"));
+  assert.equal(state.hasPublishClick(pub), false);
+  assert.equal(sim.site.works.length, 0);
+});
+
 test("[03] 标题刚好 55 字可以，56 字在开浏览器之前就报错（asset_invalid，没有截图因为没开页面）", async () => {
   assert.equal(MAX_TITLE_CHARS, 55);
   const ok = setup({ title: "字".repeat(55) });

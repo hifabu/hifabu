@@ -464,7 +464,8 @@ export function buildHandlers(adapters, {
       // 租约重领时，先保留上次提交的未确认结果，无论账号或文案后来发生了什么变化。
       const tracked = INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform);
       const usesLedger = usesSubmissionLedger(row.platform);
-      const stillCurrent = () => !usesLedger || !run.id || (
+      const passGuard = execution?.beforeSubmit;
+      const stillCurrent = () => (!usesLedger && !passGuard) || !run.id || (
         execution ? execution.stillCurrent() : (!tracked && run.lease_until == null) || Boolean(open().prepare(
           "SELECT 1 FROM run WHERE id=? AND state='running' AND attempts=? AND heartbeat_at IS ? AND lease_until IS ?",
         ).get(run.id, run.attempts ?? 0, run.heartbeat_at ?? null, run.lease_until ?? null))
@@ -539,17 +540,21 @@ export function buildHandlers(adapters, {
 
       const running = row.mode === "draft" ? "draft_running" : "auto_running";
       if (!stillCurrent()) return { skipped: true };
-      if (row.state === "queued") {
-        if (usesLedger && run.id) {
-          const started = submissionTransaction(() => {
-            if (!stillCurrent()) return false;
-            transitionPublish(publishId, running);
-            if (tracked) recordInternationalExecution(open().prepare("SELECT * FROM run WHERE id=?").get(run.id), { running: true });
-            return true;
-          });
-          if (!started) return { skipped: true };
-        } else transitionPublish(publishId, running);
-      }
+      // The run owns the lane while a temporarily released publish prepares to submit.
+      // Keep the publish queued until the adapter returns a result so revocation can defer it.
+      const deferRunningState = Boolean(passGuard && row.state === "queued");
+      const startPublish = () => {
+        if (row.state !== "queued") return true;
+        const write = () => {
+          if (!stillCurrent()) return false;
+          transitionPublish(publishId, running);
+          if (tracked && run.id) recordInternationalExecution(open().prepare("SELECT * FROM run WHERE id=?").get(run.id), { running: true });
+          return true;
+        };
+        return usesLedger && run.id && !open().isTransaction ? submissionTransaction(write) : write();
+      };
+      passGuard?.();
+      if (!deferRunningState && !startPublish()) return { skipped: true };
 
       // ACC-pubtimeout-01：进展只续空闲时限。绝对上限仍约束整次发布。
       const controller = new AbortController();
@@ -611,8 +616,9 @@ export function buildHandlers(adapters, {
         input = publishInputFor(publishId, {
           signal: controller.signal,
           ...(route && { route }),
-          ...(usesLedger ? { beforeSubmit: () => {
+          ...(usesLedger || passGuard ? { beforeSubmit: () => {
             if (!stillCurrent()) throw new AdapterError("timeout", "发布任务已被收回");
+            passGuard?.();
           } } : {}),
           ...(row.platform === "bilibili" && { queued: true }),
           onStep: (label) => {
@@ -653,9 +659,10 @@ export function buildHandlers(adapters, {
         if (!stillCurrent()) return { skipped: true };
         if (result?.dryRun) return result;
         const usesList = ["api", "web"].includes(adapter.list) && postStorageReady();
-        const saveResult = () => stillCurrent()
-          ? applyPublishResult(publishId, result, input, { collect: !usesList && adapter.collect !== "none" })
-          : null;
+        const saveResult = () => {
+          if (!stillCurrent() || (deferRunningState && !startPublish())) return null;
+          return applyPublishResult(publishId, result, input, { collect: !usesList && adapter.collect !== "none" });
+        };
         savingResult = true;
         const applied = usesLedger ? submissionTransaction(saveResult) : saveResult();
         savingResult = false;
@@ -677,6 +684,14 @@ export function buildHandlers(adapters, {
         return applied;
       } catch (err) {
         if (!stillCurrent()) return { skipped: true };
+        if (err.egressPassEnded) {
+          if (publishSubmitted || recordedPublishError(adapter, publishId) ||
+              (usesLedger && publishSubmissionLedger(row.platform).hasPublishClick(publishId))) {
+            err = new AdapterError("result_unconfirmed", "平台可能已收到发布请求，请核对发布结果。");
+          } else {
+            throw err;
+          }
+        }
         const paused = recordPublishPause(publishId, row, err);
         if (paused && !["platform_reject", "result_unconfirmed"].includes(err.code)) {
           err = new AdapterError("platform_reject", err.message, { cause: err, evidence: err.evidence });

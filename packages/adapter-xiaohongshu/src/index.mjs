@@ -520,7 +520,7 @@ const unconfirmed = (reason) => new AdapterError(
 );
 
 /** Guard the editor and listen on the same tab throughout the human handoff. */
-async function watchPublish(tab, { signal, onVerificationWait, step, verify, onClicked, note }) {
+async function watchPublish(tab, { signal, onVerificationWait, step, verify, onClicked, note, beforeSubmit }) {
   const responses = await tab.observeJson(PUBLISH_API, { includeStatus: true });
   let waitedMs = 0;
   let verified = 0;
@@ -597,6 +597,7 @@ async function watchPublish(tab, { signal, onVerificationWait, step, verify, onC
             onClicked();
             return false;
           }
+          beforeSubmit?.();
           firstClickAt ??= Date.now();
           responseUntil ??= now() + RESPONSE_BUDGET;
           onClicked();
@@ -741,7 +742,7 @@ async function uploadVideo(tab, file, step, { signal, onUploadProgress, checkVer
   signal?.throwIfAborted();
 }
 
-async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, onNote, onVerificationWait, onPublishSubmitted, tab: injectedTab = null, openTab = openCreatorTab } = {}) {
+async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, onNote, onVerificationWait, onPublishSubmitted, beforeSubmit, tab: injectedTab = null, openTab = openCreatorTab } = {}) {
   requireId(publishId);
   let tab = null;
   let accountId = null;
@@ -854,7 +855,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       }
     };
     watch = await watchPublish(tab, {
-      signal, onVerificationWait, step, verify, note: reportNote,
+      signal, onVerificationWait, step, verify, note: reportNote, beforeSubmit,
       onClicked: () => {
         clicked = true;
         onPublishSubmitted?.();
@@ -937,7 +938,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
     return published(await watch.waitForResult());
   } catch (err) {
     if (err instanceof PublishObserved) return published(err.noteId);
-    const out = clicked && !(err instanceof AdapterError) && !aborted ? unconfirmed(err.message) : err;
+    const out = clicked && (err.egressPassEnded || (!(err instanceof AdapterError) && !aborted)) ? unconfirmed(err.message) : err;
     throw await wrap(tab, accountId, "publish")(out);
   } finally {
     watch?.close();

@@ -603,30 +603,37 @@ export function createAdapter({
     }
   }
 
-  async function publishAndVerify(ctx, { publishId, title, signal, step }) {
+  async function publishAndVerify(ctx, { publishId, title, signal, step, beforeSubmit }) {
     const { tab } = ctx;
     await tab.eval(page.removeOverlays).catch(() => 0);
     const point = await pointOrNull(tab, page.findButton, page.T.publish);
     await guard(ctx, "点发布前");
     if (!point) throw new AdapterError("flaky_ui", "抖音创作者中心上找不到可用的「发布」按钮，页面可能改版了");
     step("点「发布」");
-    checkAbort(signal);
-    const clickedAt = now();
-    if (!ledger.recordPublishClick(publishId, clickedAt)) throw clickRecorded();
+    let clickedAt;
+    const recordClick = () => {
+      checkAbort(signal);
+      beforeSubmit?.();
+      const at = now();
+      if (!ledger.recordPublishClick(publishId, at)) throw clickRecorded();
+      clickedAt = at;
+    };
+    if (!beforeSubmit) recordClick();
     try {
-      await tab.click(point);
+      await tab.click(point, beforeSubmit ? { beforePress: recordClick } : undefined);
       await waitAfterClick(ctx, signal, "点发布之后", TIMEOUTS.publish,
         (tab) => tab.eval(page.publishOutcome, page.T.publishSuccess), "没有等到抖音跳转或显示发布成功");
 
       step("到「内容管理 → 作品」核对");
       return await readPublishedWork(ctx, title, clickedAt, signal, "抖音那边没核对到这一条");
     } catch (err) {
+      if (clickedAt == null) throw err;
       throw unconfirmed(`已点发布，${err?.code === "timeout" ? "回读已经超时" : err?.message ?? "回读失败"}`, err);
     }
   }
 
   // 彩排和真发共用发布前的填表及回读步骤，彩排在实际点击发布前返回截图。
-  async function run({ tab, accountId, plan, asset, cover, notes, signal, onStep, onUploadProgress, publishId, dryRun }) {
+  async function run({ tab, accountId, plan, asset, cover, notes, signal, onStep, onUploadProgress, publishId, dryRun, beforeSubmit }) {
     const ctx = ctxOf(tab, accountId);
     const steps = [];
     const step = (name) => {
@@ -684,12 +691,12 @@ export function createAdapter({
       return { steps, evidence: shot ?? undefined };
     }
 
-    return publishAndVerify(ctx, { publishId, title: plan.title, signal, step });
+    return publishAndVerify(ctx, { publishId, title: plan.title, signal, step, beforeSubmit });
   }
 
   // ---------------------------------------------------------------- 发布
 
-  async function publish({ publishId = null, asset: given = null, copy = null, covers: selectedCovers, dryRun = false, preview = null, signal = null, onStep = null, onUploadProgress, onNote } = {}) {
+  async function publish({ publishId = null, asset: given = null, copy = null, covers: selectedCovers, dryRun = false, preview = null, signal = null, onStep = null, onUploadProgress, onNote, beforeSubmit } = {}) {
     let tab = null;
     let accountId = null;
     const closeOnAbort = () => void tab?.close().catch(() => {});
@@ -738,7 +745,7 @@ export function createAdapter({
 
       tab = await open({ accountId, onNote });
       signal?.addEventListener("abort", closeOnAbort, { once: true });
-      const out = await run({ tab, accountId, plan, asset: media, cover, notes, signal, onStep, onUploadProgress, publishId, dryRun });
+      const out = await run({ tab, accountId, plan, asset: media, cover, notes, signal, onStep, onUploadProgress, publishId, dryRun, beforeSubmit });
       if (plan.droppedTopics.length) notes.push(`话题超过 ${MAX_TOPICS} 个或过长，没有填：${plan.droppedTopics.map((t) => `#${t}`).join(" ")}`);
 
       return {

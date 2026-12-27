@@ -248,8 +248,9 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
         const id = impl(arg);
         return id ? { id } : null;
       },
-      click: async (p) => {
+      click: async (p, { beforePress } = {}) => {
         if (!p?.id) throw new TypeError("click 需要 point() 的结果");
+        if (await beforePress?.() === false) return false;
         clickTable[p.id]();
         if (p.id === "publish") await site.faults.afterPublishClick?.();
       },

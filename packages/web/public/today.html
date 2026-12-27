@@ -134,7 +134,7 @@
     state.data = data;
     state.covers = new Map(works.map((w) => [w.id, w.coverVersionId]));
     render();
-    if (!canDraw) panel.refreshPaused?.();
+    if (!verificationOnly) panel.refreshPaused?.();
   }
 
   const workUrl = (workId, { cutId, publishId } = {}) => `/work?id=${encodeURIComponent(workId)}` +
@@ -392,8 +392,11 @@
       const places = item.accountPlaces.map((a) => `<div class="sub">${esc(pfName(a.platform))} ${esc(a.handle)}平时在${esc(a.place)}</div>`).join("");
       const words = `<b>${esc(item.title)}</b>${places}<div class="sub">${esc(item.detail)}</div>` +
         (item.reason ? `<div class="sub">${esc(item.reason)}</div>` : "") +
+        (item.publishPass ? `<div class="sub">${esc(item.publishPass.detail)}</div>` : "") +
         (confirming ? `<div class="sub">${esc(item.consequence)}</div>` : "");
-      out.push(hint(words, confirming
+      out.push(hint(words, item.publishPass
+        ? button(item.publishPass.action === "grant" ? "pass" : "revoke", item.publishPass.label)
+        : confirming
         ? button("back", "取消") + button("accept", "继续用新位置")
         : button("ask", "是我换了地方", !item.confirmationCode), { attrs: " data-egress-todo" }));
     }
@@ -500,15 +503,17 @@
       if (item.confirmationCode) ipSteps.set(line, item.confirmationCode);
       return render();
     }
-    const confirmationCode = ipSteps.get(line);
-    if (!confirmationCode || confirmationCode !== item.confirmationCode) return render();
+    const pass = action === "pass" || action === "revoke" ? item.publishPass : null;
+    const endpoint = pass ? pass.action === "grant" ? "pass" : "revoke" : "accept";
+    const confirmationCode = pass ? pass.code : ipSteps.get(line);
+    if (!confirmationCode || (pass ? action !== endpoint : confirmationCode !== item.confirmationCode)) return render();
     ipBusy = true;
     render();
     try {
-      await VK.request("/api/egress/accept", {
-        method: "POST", body: { group: data.group?.id, line, confirm: true, confirmationCode },
+      await VK.request(`/api/egress/${endpoint}`, {
+        method: "POST", body: { group: data.group?.id, line, confirmationCode, ...(pass ? {} : { confirm: true }) },
       });
-      shell.toast("已把新位置设为平时的位置");
+      shell.toast(pass ? endpoint === "pass" ? "位置仍查不到，发布已临时放行" : "已撤销临时放行" : "已把新位置设为平时的位置");
     } catch (err) {
       shell.toast(err.message);
     } finally {
@@ -517,6 +522,7 @@
       render();
       await refresh().catch(() => {});
       await shell.refreshTodo?.(state.data);
+      await shell.refreshHealth?.();
     }
   }
 
@@ -711,6 +717,7 @@
       if (await refresh({ canDraw }) === false) return;
       egressRevisionSeen = egressRevision;
       await shell.refreshTodo?.(state.data);
+      await shell.refreshHealth?.();
     } catch {
       // 下一帧重新读取位置。
     } finally {

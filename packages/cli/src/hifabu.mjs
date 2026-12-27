@@ -54,6 +54,7 @@ VALUE_FLAGS.add("--when");
 VALUE_FLAGS.add("--followup-kind");
 VALUE_FLAGS.add("--delivery-id");
 VALUE_FLAGS.add("--account");
+VALUE_FLAGS.add("--line");
 VALUE_FLAGS.add("--days");
 VALUE_FLAGS.add("--metric");
 // publish reschedule
@@ -2590,8 +2591,21 @@ async function cmdEgress() {
     const place = a.locationUnknown
       ? `现在查不到${a.lastKnown?.countryName ? `，上次测到 ${a.lastKnown.countryName}` : ""}`
       : `现在 ${a.now?.countryName}${a.now?.city ? ` ${a.now.city}` : ""}`;
-    console.log(`暂停发布：${a.platform} ${shownAccountById(a)}（平时 ${a.baseline?.countryName}，${place}）`);
+    console.log(`${a.publishPass ? a.note : "暂停发布"}：${a.platform} ${shownAccountById(a)}（平时 ${a.baseline?.countryName}，${place}）`);
   };
+  const passAction = sub === "pass" || sub === "revoke";
+  const line = val("--line");
+  if (passAction && !["cn", "intl"].includes(line)) throw new Error("用 --line cn 选择国内平台，或用 --line intl 选择海外平台");
+  if (passAction && !code) {
+    const data = await send(`egress.${sub}`, { ...group, line, preview: true });
+    if (human) {
+      for (const a of data.confirmation.accounts) showPaused(a);
+      console.log(data.confirmation.effect);
+      if (data.confirmation.code) console.log(`确认码：${data.confirmation.code}（执行时加 --code）`);
+      else console.log("当前没有可以执行这项操作的账号");
+    } else out(data);
+    return data;
+  }
   if (preview) {
     const { confirmation } = await send("egress.status", { ...group, ...account });
     if (human) {
@@ -2607,15 +2621,16 @@ async function cmdEgress() {
     sub === "recheck" ? await send("egress.recheck", group)
     : sub === "geodb" ? await send("egress.geodb", group)
     : sub === "accept" ? await send("egress.accept", { ...group, ...account, confirm: has("--yes"), confirmationCode: code })
+    : passAction ? await send(`egress.${sub}`, { ...group, line, confirmationCode: code })
     : sub === "wait" ? await send("egress.wait", { ...group, ...account })
     : sub === "status" ? await send("egress.status", group)
-    : (() => { throw new Error(`没有 hifabu egress ${sub}：可用 status、recheck、geodb、accept、wait`); })();
+    : (() => { throw new Error(`没有 hifabu egress ${sub}：可用 status、recheck、geodb、accept、pass、revoke、wait`); })();
   if (human) {
     for (const l of data.lines) console.log(`${l.label}：${l.error ? l.error : `${l.place}  ${l.ip}${l.datacenter ? "  机房线路，可能是代理" : ""}`}`);
     if (!data.lines.length) console.log("还没有探测过出口位置");
     for (const a of data.paused) showPaused(a);
-    if (before?.paused.length) {
-      if (data.paused.some((a) => a.locationUnknown)) console.log("这次没查到位置，先继续暂停");
+    if (before?.paused.length && (!data.paused.length || data.paused.some((a) => !a.publishPass))) {
+      if (data.paused.some((a) => a.locationUnknown && !a.publishPass)) console.log("这次没查到位置，先继续暂停");
       else if (data.pausedCount) console.log("还没回到平时的位置，继续暂停");
       else {
         const restored = data.accounts.filter((a) => !a.locationUnknown && before.paused.some((p) =>
@@ -2624,7 +2639,7 @@ async function cmdEgress() {
         if (places.length) console.log(`位置回到${places.join("、")}了，已恢复发布`);
       }
     }
-    for (const n of data.notes) console.log(n);
+    for (const n of data.notes) if (!data.paused.some((a) => a.publishPass && a.note === n)) console.log(n);
     console.log(data.source);
   } else out(data);
   return data;
@@ -2935,6 +2950,7 @@ function usage() {
       "  hifabu plan apply <cutId> [--accounts a,b] [--group <组>]   按成片和发布方案生成平台稿（待确认，建议时间守平台规则）",
       "  hifabu machine [--group <组>]                               发布机：心跳、排着要发、正在发、等你确认",
       "  hifabu egress [recheck | geodb | accept [--yes --code <确认码>] | wait] [--group <组>]  发布机网络位置：查看、重新检查、下载位置库、确认新位置",
+      "  hifabu egress <pass|revoke> --line <cn|intl> [--group <组>] [--code <确认码>]  预览、临时放行或撤销",
       "  hifabu publish <素材> --to tiktok,bilibili [--group <组>] [--title] [--schedule 2h] [--visibility] [--dry-run]",
       "  hifabu publish release|confirm <publishId>",
       ...["retry", "approve", "skip", "unskip", "drop", "restore", "ack", "confirm"].map((name) => `  ${findCommand(`publish.${name}`).cli.usage}`),

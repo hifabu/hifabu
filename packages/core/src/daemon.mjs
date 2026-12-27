@@ -27,10 +27,10 @@ import { createStatsPusher } from "./stats-push.mjs";
 import { applyTerminalFailure, getPublishRow, sweepStuckPublishesWithBrowser } from "./publish-flow.mjs";
 import { publishTimeoutMs, readConfig } from "./config.mjs";
 import { startCheckSweeper, startLoginChecker } from "./scheduler.mjs";
-import { startEgressWatcher } from "./egress.mjs";
+import { egressStatusRevision, resetEgressPasses, startEgressWatcher } from "./egress.mjs";
 import { setLoginRecording } from "./adapters.mjs";
 import { deliverPending, handleCardEvent } from "./notify.mjs";
-import { getAccount, getBinding, migrateInternationalSubmissions, statusSnapshot, listPublishes, listRuns, listAccounts, countPublished, recordHeartbeat, publishCoverFile, publishAttemptEvidenceFile, egressRevision } from "./store.mjs";
+import { getAccount, getBinding, migrateInternationalSubmissions, statusSnapshot, listPublishes, listRuns, listAccounts, countPublished, recordHeartbeat, publishCoverFile, publishAttemptEvidenceFile } from "./store.mjs";
 import { setupStatus } from "./setup.mjs";
 import { platformLabel } from "./cards.mjs";
 import { startAutoUpdate, buildInfo, displayVersion, hasLocalUpdateSource } from "./update.mjs";
@@ -470,7 +470,7 @@ export function coerceArgs(command, raw) {
 
 function audit({ command, args, origin, actor, result, reason }) {
   if (command.audit !== "always") return;
-  if (command.name === "egress.accept" && args?.confirmationCode) args = { ...args, confirmationCode: "[redacted]" };
+  if (command.name.startsWith("egress.") && args?.confirmationCode) args = { ...args, confirmationCode: "[redacted]" };
   try {
     open()
       .prepare("INSERT INTO command_audit (id, name, actor, origin, args_json, result, reason, created_at) VALUES (?,?,?,?,?,?,?,?)")
@@ -540,7 +540,7 @@ function streamState(req, res, { log, doctor = null }) {
       at: Date.now(),
       build: { commit: build.commit, version: displayVersion(build) },
       status: { ...status, accounts },
-      egressRevision: egressRevision(),
+      egressRevision: egressStatusRevision(),
       setup: { nextStep: setup.nextStep, done: setup.done, total: setup.total, steps: setup.steps.map((s) => ({ id: s.id, status: s.status })) },
       publishes: listPublishes({ limit: 20 }).map((p) => ({ id: p.id, state: p.state, updated_at: p.updated_at, platform: p.platform })),
       runs: listRuns({ limit: 20 }).map((r) => ({ id: r.id, kind: r.kind, state: r.state, target_id: r.target_id, attempts: r.attempts })),
@@ -1205,6 +1205,7 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
         }
       }
       runner.stop();
+      resetEgressPasses();
       await stuckSweep;
       try {
         removeDaemonFile(infoFile);

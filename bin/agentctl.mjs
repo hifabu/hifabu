@@ -2303,7 +2303,10 @@ async function cmdScopeAccept(repo, { issue: number, reason }) {
     const missing = !record.baseline;
     let change = record.scopeChanges?.at(-1);
     if (missing) {
-      // 只给升级时漏记的单补：已有未作废的验收结论。没验收过的单走首次开工。
+      // 只给升级时已冻结而漏记的单补，三个条件都要满足：还冻结着、验收过、正文有编号。
+      if (!(issue.labels ?? []).some((l) => (l.name ?? l) === "hold:human")) {
+        throw new Error(`#${number} 缺少口径基线，但没有冻结（hold:human），不能补记，请核对本机流程记录`);
+      }
       const { pulls } = await loadBoard(repo, { allPages: true });
       const pull = findPull(pulls, issue);
       const verdicts = pull ? effectiveVerdictComments(await listComments(repo, pull.number), voidedCommentIds(record, pull.number)) : [];

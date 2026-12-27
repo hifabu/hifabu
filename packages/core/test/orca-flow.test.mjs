@@ -2046,7 +2046,9 @@ test("ACC-harness-orca-29：冻结首次认领的编号，跨重启挡住认领�
 test("ACC-harness-orca-29：升级时已冻结的单用 scope-accept 补记基线，不解冻也不消耗许可", { skip: posixOnly }, async (t) => {
   const frozen = boardIssue(1332, "blocked");
   frozen.labels.push({ name: "hold:human" });
-  const issues = [frozen, boardIssue(1333, "blocked")];
+  const unreviewed = boardIssue(1333, "blocked");
+  unreviewed.labels.push({ name: "hold:human" });
+  const issues = [frozen, unreviewed];
   const pulls = [{ number: 1348, body: "Closes #1332", head: { ref: "issue-1332", sha: testHead } }];
   const comments = { 1348: [{ id: 20, body: `verdict: FAIL\nhead_sha: ${testHead}` }] };
   let down = true;
@@ -2054,6 +2056,13 @@ test("ACC-harness-orca-29：升级时已冻结的单用 scope-accept 补记基�
   const accept = (number) => runner.agentctl(["scope-accept", "--issue", String(number), "--reason", "升级时漏记"]);
   const record = () => JSON.parse(readFileSync(runner.recordPath(1332), "utf8"));
 
+  const labels = frozen.labels;
+  for (const state of ["review", "changes", "blocked"]) {
+    frozen.labels = boardIssue(1332, state).labels;
+    await assert.rejects(accept(1332), /没有冻结/);
+    assert.equal(existsSync(runner.recordPath(1332)), false);
+  }
+  frozen.labels = labels;
   await assert.rejects(accept(1333), /没有有效的验收结论/);
   const verdict = comments[1348][0].body;
   comments[1348][0].body = "verdict: FAIL";

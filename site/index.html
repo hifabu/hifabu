@@ -1,123 +1,185 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-type="software" data-radius="round" data-buttons="arrow" data-motion>
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Hifabu (Hi 发布): publish your videos to every platform from your own computer</title>
-<meta name="description" content="Hifabu (Hi 发布) is a desktop app for individual creators. It keeps your finished videos on your own computer and publishes them to the platforms you connect, after you confirm.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<script>try{if((localStorage.getItem('hifabu-lang')||navigator.language||'').toLowerCase().startsWith('zh'))location.replace('zh/'+location.search+location.hash)}catch(e){}</script>
+<title>Hifabu (Hi 发布): post your videos to every platform in one click</title>
+<meta name="description" content="Hifabu is a desktop app for video creators. Give each platform its own title and cover: YouTube, TikTok, Xiaohongshu, Douyin, WeChat Channels, Bilibili. Nothing goes out until you confirm.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Hifabu (Hi 发布): post your videos to every platform in one click">
+<meta property="og:description" content="Each platform gets its own title and cover. Nothing goes out until you confirm.">
+<meta name="twitter:card" content="summary_large_image">
+<meta property="og:url" content="https://hifabu.com/">
+<meta property="og:image" content="https://hifabu.com/home/share-en.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<link rel="canonical" href="https://hifabu.com/">
+<link rel="alternate" hreflang="en" href="https://hifabu.com/">
+<link rel="alternate" hreflang="zh-CN" href="https://hifabu.com/zh/">
+<link rel="alternate" hreflang="x-default" href="https://hifabu.com/">
 <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png">
 <link rel="icon" type="image/png" sizes="16x16" href="favicon-16.png">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
-<link rel="stylesheet" href="style.css">
+<meta name="theme-color" content="#ffdf73">
+<meta name="site-kind" content="software">
+<meta name="page-type" content="software">
+<link rel="preload" href="home/font/cover.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="home/assets/system.css">
+<link rel="stylesheet" href="home/assets/ui/cards.css">
+<link rel="stylesheet" href="home/assets/motion/motion.css">
+<link rel="stylesheet" href="home/assets/backgrounds/backgrounds.css">
+<link rel="stylesheet" href="home/assets/layout/layout.css">
+<link rel="stylesheet" href="home/assets/icons/icon.css">
+<style>
+@font-face{font-family:"Hifabu Cover";src:url(home/font/cover.woff2) format("woff2");font-display:swap}
+@font-face{font-family:Figtree;src:url(home/font/figtree.woff2) format("woff2");font-weight:300 900;font-display:swap}
+:root{
+  --p-bg:#ffffff;--p-surface:#fff3d6;--p-ink:#15171c;--p-muted:#6c6d71;
+  --p-accent:#ff5c35;--p-accent-ink:#111111;--p-action:#15171c;--p-action-ink:#ffffff;
+  --p-inv-bg:#15171c;--p-inv-surface:#222429;--p-inv-ink:#ffffff;--p-inv-muted:#9d9ea0;
+  --p-inv-accent:#ff5c35;--p-inv-accent-ink:#111111;--p-inv-action:#ff5c35;--p-inv-action-ink:#111111;
+  --font-display:"Hifabu Cover","PingFang SC","Microsoft YaHei",sans-serif;
+  --font-text:Figtree,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  --font-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  --display-weight:400;--display-tracking:-.01em;--display-tracking-xl:-.02em;
+  --ground:#ffdf73;--sun:#ffdb66;--hot:#ff7d5c;--deep:#15171c;
+}
+</style>
+<link rel="stylesheet" href="home/page.css">
+<script>document.documentElement.classList.add('m-enter');setTimeout(()=>document.documentElement.classList.add('m-enter-done'),700)</script>
+<script>document.documentElement.classList.add('mo-js');setTimeout(()=>document.documentElement.classList.add('mo-safe'),2500)</script>
 </head>
 <body>
-<main class="home">
-
-<header>
-  <a class="brand" href="./" aria-label="Hi 发布 (Hifabu) home">
-    <picture>
-      <source srcset="logo-dark.svg" media="(prefers-color-scheme: dark)">
-      <img src="logo-light.svg" width="140" height="51" alt="Hifabu (Hi 发布)">
-    </picture>
-  </a>
-  <nav aria-label="Site">
-    <a href="download/">Download</a>
-    <a href="plugin/">Claude Code plugin</a>
-    <a href="privacy/">Privacy Policy</a>
-    <a href="terms/">Terms of Service</a>
-    <a href="/login">Sign in</a>
+<!-- kind: software. deal: hero product · Figtree 正文 + 得意黑子集标题 · nav-centre · footer-columns · close-type · dark-band · arrow · round · moments pinned-chapters, liquid-hover -->
+<header class="nav nav--centre"><div class="wrap nav__bar">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <a class="nav__logo" href="#main"><img src="logo-light.svg" width="107" height="39" alt="Hifabu (Hi 发布)"></a>
+  <nav class="nav__links" aria-label="Main">
+    <div class="nav__item"><a class="nav__link" href="#confirm">Publish</a></div>
+    <div class="nav__item"><a class="nav__link" href="#data">Stats</a></div>
+    <div class="nav__item"><a class="nav__link" href="#plugin">Plugin</a></div>
+    <div class="nav__item"><a class="nav__link" href="#faq">FAQ</a></div>
   </nav>
-</header>
+  <div class="nav__actions"><a class="nav__link lang" href="zh/" lang="zh-CN" hreflang="zh-CN">中文</a><a class="nav__link login" href="/login">Sign in</a><a class="btn btn--primary btn--sm" href="download/">Download</a></div>
+  <button class="nav__toggle" type="button" aria-label="Menu" aria-expanded="false"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M3 7h14M3 13h14"/></svg></button>
+</div></header>
 
-<section class="hero">
-  <p class="kicker">Hifabu · Hi 发布</p>
-  <h1>Hifabu: publish your finished videos to every platform, from your own computer.</h1>
-  <p class="lead">Hifabu is a desktop app for individual creators. It keeps a library of the videos you have made on your own computer, publishes each one to the platform accounts you connect, and then shows you how it performed. Nothing is published until you confirm it.</p>
-  <p class="zh" lang="zh-CN">Hi 发布（Hifabu）是给个人创作者用的桌面工具。作品保存在你自己的电脑上，确认之后一次发到你接入的各个平台，再回来看每个平台的表现。没有你的确认，什么都不会发出去。</p>
-  <ul class="platforms" aria-label="Supported platforms">
-    <li>Xiaohongshu</li><li>Douyin</li><li>WeChat Channels</li><li>Bilibili</li><li>TikTok</li><li>YouTube</li>
-  </ul>
-</section>
+<main id="main">
+<section class="hero hero--product sun" data-enter aria-labelledby="hero-h"><div class="wrap"><div class="hero-text hero__in">
+  <div class="hero__head">
+    <div><h1 id="hero-h">Hifabu: one click posts<br> your video everywhere</h1>
+    <p class="hero__lead">One video, with its own title, cover and time on each platform. Look it over, click confirm, and it goes out on schedule.</p></div>
+    <div class="btn-row"><a class="btn btn--primary" href="download/">Free download <svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a></div>
+  </div>
+  <div class="hero__stage wall" data-ui role="img" aria-label="One skateboarding video with a different cover on Xiaohongshu, Douyin, Bilibili, YouTube, TikTok and WeChat Channels">
+    <div class="cv cv-xhs"><img src="home/img/jump.webp" alt="" fetchpriority="high"><span class="pf xiaohongshu"></span><b><i>滑板小白</i><i>30 天跳起来了</i></b></div>
+    <div class="cv cv-dy"><img src="home/img/night.webp" alt=""><span class="pf douyin"></span><b>下班<br>去滑板</b></div>
+    <i class="br"></i>
+    <div class="stack">
+      <div class="cv cv-bl"><img src="home/img/deck.webp" alt=""><span class="pf bilibili"></span><b>练 ollie 的<br>第 30 天</b></div>
+      <div class="cv cv-yt"><img src="home/img/sunset.webp" alt=""><span class="pf youtube"></span><b>30 DAYS<br>TO OLLIE</b></div>
+    </div>
+    <div class="cv cv-tt"><img src="home/img/deck.webp" alt=""><span class="pf tiktok"></span><b>DAY<br>30</b></div>
+    <div class="cv cv-sp"><img src="home/img/side.webp" alt=""><span class="pf shipinhao"></span><b>三十岁<br>学滑板<i>晚吗？</i></b></div>
+  </div>
+</div></div></section>
 
-<section>
-  <h2>Who it is for</h2>
-  <p>People who make their own videos and post them to their own accounts on several platforms. Hifabu is not a service that posts on your behalf: you install it, you connect only your own accounts, and you approve every post.</p>
-  <p class="zh" lang="zh-CN">给自己做视频、发到自己账号的人用。它不是代发服务：程序装在你的电脑上，只接你自己的账号，每一条都由你确认。</p>
-</section>
+<section class="section" id="confirm" style="--h: 1"><div class="wrap">
+  <div class="two-head"><h2>Nothing posts until you confirm</h2><p>Everything due today sits in one list. Read one, confirm one, here or in Feishu on your phone. Anything you have not confirmed stays put.</p></div>
+  <div class="win fill" data-ui role="img" aria-label="Today in Hifabu: the posts due today in one list, three waiting for you to confirm, with the YouTube post open on the right">
+    <div class="win-list">
+      <p class="win-day">Today <span>October 17</span></p>
+      <div class="row on"><span class="pf youtube"></span><p>30 days to ollie<small lang="en">YouTube · 18:30</small></p><em class="wait">To confirm</em></div>
+      <div class="row"><span class="pf douyin"></span><p lang="zh-CN">下班去滑板<small lang="en">Douyin · 19:00</small></p><em class="wait">To confirm</em></div>
+      <div class="row"><span class="pf shipinhao"></span><p lang="zh-CN">三十岁学滑板，晚吗？<small lang="en">WeChat Channels · 20:00</small></p><em class="wait">To confirm</em></div>
+      <div class="row"><span class="pf bilibili"></span><p lang="zh-CN">练 ollie 的第 30 天<small lang="en">Bilibili · 21:00</small></p><em class="ok">Confirmed</em></div>
+      <div class="row"><span class="pf xiaohongshu"></span><p lang="zh-CN">滑板小白 30 天跳起来了<small lang="en">Xiaohongshu · 22:00</small></p><em class="ok">Confirmed</em></div>
+      <div class="row"><span class="pf tiktok"></span><p>Day 30<small lang="en">TikTok · 12:00</small></p><em class="done">Posted</em></div>
+    </div>
+    <div class="win-open">
+      <div class="win-form"><p class="lb">Title</p><p class="ti">30 days to ollie</p><p class="lb">Description</p><p>On day one I could not stand on the board. On day 30 I left the ground. Here is what I practised each day, so you can follow along.</p><p class="lb">Time</p><p>Today 18:30</p><span class="fake">Confirm</span></div>
+      <div class="cv cv-yt"><img src="home/img/sunset.webp" alt=""><b>30 DAYS<br>TO OLLIE</b></div>
+    </div>
+  </div>
+</div></section>
 
-<section>
-  <h2>How it works</h2>
-  <ol class="steps">
-    <li>
-      <h3>Install it on your computer</h3>
-      <p>Hifabu runs on your own computer. Using it on one computer does not need an account with us. <a href="download/">Download for Mac</a>.</p>
-      <p class="zh" lang="zh-CN">装在自己的电脑上。只用一台电脑时，不需要注册任何账号。<a href="download/">下载发布机</a>。</p>
-    </li>
-    <li>
-      <h3>Connect your own platform accounts</h3>
-      <p>You sign in to each platform on that computer. Those logins stay on your computer and are never sent to us.</p>
-      <p class="zh" lang="zh-CN">在这台电脑上登录你自己的平台账号。这些登录信息只留在你的电脑上，不会发给我们。</p>
-    </li>
-    <li>
-      <h3>Add a video and confirm</h3>
-      <p>Add a finished video, write the title and caption for each platform, check them, and confirm. Hifabu then publishes to the platforms you chose.</p>
-      <p class="zh" lang="zh-CN">加入做好的视频，给每个平台写好标题和文案，核对后确认，程序再发到你选的平台。</p>
-    </li>
-    <li>
-      <h3>See how it performed</h3>
-      <p>Hifabu collects the views, likes and comments each platform reports for your own posts, so you can compare them in one place.</p>
-      <p class="zh" lang="zh-CN">程序把各平台返回的播放、点赞、评论数收回来，放在一处对比。</p>
-    </li>
-  </ol>
-</section>
+<section class="section" id="versions" data-moment="pinned-chapters" style="--h: 2"><div class="wrap mo-pc__grid">
+  <div class="mo-pc__text"><h2>One video, styled<br>for each platform</h2>
+    <ol class="mo-pc__steps">
+      <li class="mo-pc__step"><h3>A title for each</h3><p>Chinese on Bilibili, English on YouTube. Change one and the others stay as they are.</p>
+        <figure class="mo-pc__visual mo-pc__visual--lit v-title"><div class="titles">
+          <p><span class="pf xiaohongshu"></span>滑板小白 30 天跳起来了</p><p><span class="pf bilibili"></span>练 ollie 的第 30 天，全过程</p><p><span class="pf douyin"></span>下班去滑板</p><p><span class="pf shipinhao"></span>三十岁学滑板，晚吗？</p><p><span class="pf youtube"></span>30 days to ollie</p><p><span class="pf tiktok"></span>Day 30</p></div></figure></li>
+      <li class="mo-pc__step"><h3>A cover for each</h3><p>Tall, wide or 3:4, each with its own picture and words. No more cropping one image to fit them all.</p>
+        <figure class="mo-pc__visual mo-pc__visual--lit v-cover"><div class="covers"><div class="cv cv-dy"><img src="home/img/night.webp" alt=""><b>下班<br>去滑板</b></div><div class="cv cv-sp"><img src="home/img/side.webp" alt=""><b>三十岁<br>学滑板<i>晚吗？</i></b></div><div class="cv cv-bl"><img src="home/img/deck.webp" alt=""><b>练 ollie 的<br>第 30 天</b></div></div></figure></li>
+      <li class="mo-pc__step"><h3>A time for each</h3><p>Douyin for the ride home, Bilibili before bed. The whole week is on one timetable. Drag a post to move it.</p>
+        <figure class="mo-pc__visual mo-pc__visual--lit v-time"><div class="week"><p class="d">Thu</p><p class="d">Fri</p><p class="d">Sat</p>
+          <span style="--c:1;--r:2" class="wait"><i class="pf xiaohongshu"></i>18:30</span><span style="--c:1;--r:4" class="ok"><i class="pf bilibili"></i>21:00</span><span style="--c:2;--r:3" class="wait"><i class="pf douyin"></i>19:00</span><span style="--c:2;--r:5" class="ok"><i class="pf youtube"></i>22:00</span><span style="--c:3;--r:2" class="ok"><i class="pf tiktok"></i>12:00</span><span style="--c:3;--r:4" class="wait"><i class="pf shipinhao"></i>20:00</span></div></figure></li>
+    </ol></div>
+  <div class="mo-pc__visuals frame"></div>
+</div></section>
 
-<section>
-  <h2>The Hifabu account is optional</h2>
-  <p>You only need a Hifabu account if you work across two computers, for example one where you edit and another that publishes. Signing both computers in to the same Hifabu account connects them, so a finished video can be sent from one to the other.</p>
-  <ul>
-    <li>Transfer between computers is off by default and is turned on per account.</li>
-    <li>Only computers signed in to your own account can receive your files.</li>
-    <li>Transferred files are deleted from our server 7 days after the receiving computer confirms it has them.</li>
-  </ul>
-  <p class="zh" lang="zh-CN">Hifabu 账号是可选的。只有在两台电脑上分工时才需要，比如一台剪辑、一台发布：两台电脑登录同一个 Hifabu 账号后接在一起，成片可以从一台传到另一台。传片默认关闭，按账号开通；只有登录了你自己账号的电脑能收到你的文件；对方电脑确认收到 7 天后，文件从我们的服务器上删除。</p>
-</section>
+<section class="section night" id="data" style="--h: 1"><div class="wrap split">
+  <div><h2>Did this one beat<br>your usual?</h2><p>Views, likes and comments come back on their own. Each platform is compared only with your own usual numbers, so you can see where to post more.</p></div>
+  <div class="bars" data-ui role="img" aria-label="Example: Bilibili at 2.4 times the usual, Xiaohongshu 1.6, YouTube 1.1, WeChat Channels 0.6, Douyin 0.3">
+    <div class="bar up" style="--v:2.4"><b>2.4<small>×</small></b><div class="fillup"><span class="pf bilibili"></span></div></div>
+    <div class="bar up" style="--v:1.6"><b>1.6<small>×</small></b><div class="fillup"><span class="pf xiaohongshu"></span></div></div>
+    <div class="bar" style="--v:1.1"><b>1.1<small>×</small></b><div class="fillup"><span class="pf youtube"></span></div></div>
+    <div class="bar" style="--v:.6"><b>0.6<small>×</small></b><div class="fillup"><span class="pf shipinhao"></span></div></div>
+    <div class="bar" style="--v:.3"><b>0.3<small>×</small></b><div class="fillup"><span class="pf douyin"></span></div></div>
+    <span class="base"><i>Your usual</i></span>
+  </div>
+</div></section>
 
-<section>
-  <h2>What "Sign in with Google" is used for</h2>
-  <p>You can sign in to a Hifabu account with Google. Hifabu uses Google sign-in only to identify your Hifabu account.</p>
-  <ul>
-    <li>We request only the basic sign-in scopes: <code>openid</code> and <code>email</code>.</li>
-    <li>We store your email address and your Google account identifier. We do not ask for your name or profile picture.</li>
-    <li>We do not access your contacts, files, or any other Google data.</li>
-    <li>We do not sell or share this data, show ads, or use it to train AI models.</li>
-  </ul>
-  <p>The full details are in the <a href="privacy/">Privacy Policy</a>.</p>
-  <p class="zh" lang="zh-CN">可以用 Google 登录 Hifabu 账号。Google 登录只用来确认「这是你的 Hifabu 账号」：我们只请求基本的登录权限，只保存你的邮箱和 Google 账号标识，不索取姓名和头像，不读取联系人、文件或其他 Google 数据，不出售、不共享、不用来训练 AI 模型。完整说明见<a href="privacy/">隐私政策</a>。</p>
-</section>
+<section class="section" id="plugin" style="--h: 1"><div class="wrap split">
+  <div><h2>Edit with AI?<br>Just say send it</h2><p>Add the plugin and your AI finds the finished video, covers and captions, then sends them to the computer that does the posting. It works with Claude Code today, with more AI tools to come.</p><a class="link" href="plugin/">How to install the plugin</a></div>
+  <div class="talk" data-ui role="img" aria-label="You tell the AI to send the skateboard video. The plugin answers that it has arrived and is waiting for you to confirm">
+    <p class="me">Send the skateboard video to Hifabu</p>
+    <div class="it"><div class="cv cv-yt wide"><img src="home/img/sunset.webp" alt=""><b>30 DAYS<br>TO OLLIE</b></div><p>Found it: one finished video, two covers and a caption for each platform. Sending now.</p></div>
+    <p class="me">Did it arrive?</p>
+    <p class="it">Yes. It is waiting for you to confirm.</p>
+  </div>
+</div></section>
 
-<section>
-  <h2>Use it from Claude Code</h2>
-  <p>If you make your videos with Claude Code, the Hifabu plugin hands a finished video to your publishing computer when you ask for it in the same session.</p>
-  <p><a class="more" href="plugin/">Install the Hifabu plugin for Claude Code</a></p>
-  <p class="zh" lang="zh-CN">如果你用 Claude Code 做视频，装上 Hifabu 插件后，在会话里说一句话就能把成片交给发布机。<a href="plugin/">安装 Claude Code 插件</a></p>
-</section>
+<section class="section" id="local" style="--h: 1"><div class="wrap">
+  <div class="two-head"><h2>Your videos and logins<br>stay on your computer</h2><p>You sign in to each platform on your own computer, and those logins are never sent to us. Finished videos are kept there too, with no cloud drive in between.</p></div>
+  <figure class="photo fill" data-moment="liquid-hover" data-moment-opts='{"strength": 0.8}'><img src="home/img/sunset.webp" alt="A skateboard resting on a car roof at dusk under a pink and orange sky" width="1800" height="1202" loading="lazy"></figure>
+</div></section>
 
-<section>
-  <h2>Download</h2>
-  <p>Hifabu is available for macOS (Apple silicon and Intel). You can read everything about the app and download it without signing in. Questions: <a href="mailto:creator.omnikit@gmail.com">creator.omnikit@gmail.com</a></p>
-  <p><a class="more" href="download/">Download Hifabu for your publishing computer</a></p>
-  <p class="zh" lang="zh-CN">支持 macOS（Apple 芯片和 Intel），下载不需要登录。<a href="download/">下载 Hifabu 发布机</a>。有问题请写信到上面的邮箱。</p>
-</section>
-
-<footer>
-  <a href="download/">Download</a>
-  <a href="plugin/">Claude Code plugin</a>
-  <a href="privacy/">Privacy Policy</a>
-  <a href="terms/">Terms of Service</a>
-  <a href="mailto:creator.omnikit@gmail.com">Contact</a>
-  <span>© 2026 Hifabu</span>
-</footer>
-
+<section class="section" id="faq" style="--h: 1"><div class="wrap split top">
+  <div><h2>Before you<br>install</h2>
+  <div class="google" id="account"><img class="g" src="home/assets/icons/google-icon.svg" alt="" width="32" height="32"><h3>What “Sign in with Google” is used for</h3><p>Hifabu uses Google sign-in only to identify your Hifabu account.</p>
+    <ul><li>We request only the basic sign-in scopes: <code>openid</code> and <code>email</code>.</li><li>We store your email address and your Google account identifier. We do not ask for your name or profile picture.</li><li>We do not access your contacts, files, or any other Google data.</li><li>We do not sell or share this data, show ads, or use it to train AI models.</li></ul>
+    <a class="link" href="privacy/">Read the Privacy Policy</a></div></div>
+  <div class="faq">
+    <div class="faq__item"><h3>Will it ever post without asking me?</h3><p>No. Only the posts you have confirmed go out.</p></div>
+    <div class="faq__item"><h3>Do I need an account?</h3><p>Yes. Signing up is free. Your account tells us which computers are yours.</p></div>
+    <div class="faq__item"><h3>Is the app in English?</h3><p>Not yet. The app itself is in Chinese for now. The screens on this page are translated.</p></div>
+    <div class="faq__item"><h3>Does my computer have to stay on?</h3><p>It has to be on and online when a post is due. Closing the laptop lid pauses the schedule.</p></div>
+    <div class="faq__item"><h3>Which computer should I install it on?</h3><p>One on the same network as the phone you usually post from, such as your home Wi-Fi. Platforms may treat a login from somewhere new as a risk.</p></div>
+    <div class="faq__item"><h3>How do I send videos between two computers?</h3><p>Install Tailscale on both and sign in to the same Hifabu account, and they can send files directly. If the other one is off, the video waits in line.</p></div>
+  </div>
+</div></section>
+<section class="section sun" id="get"><div class="wrap">
+  <h2>Your next video, <br class="m">posted everywhere</h2>
+  <div class="get__row"><div class="get__act"><a class="btn btn--primary" href="download/">Free download <svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a><p>For Mac and Windows.</p></div><div class="get__pf" aria-hidden="true"><span class="pf xiaohongshu"></span><span class="pf douyin"></span><span class="pf shipinhao"></span><span class="pf bilibili"></span><span class="pf youtube"></span><span class="pf tiktok"></span></div></div>
+</div></section>
 </main>
+
+<footer class="footer night" id="contact"><div class="wrap">
+  <div class="grid">
+    <div class="span-4"><img src="logo-dark.svg" width="120" height="44" alt="Hifabu (Hi 发布)"><p class="footer__lede">Post your videos to every platform in one click</p></div>
+    <div class="footer__col span-2"><h3>Product</h3><ul><li><a href="#confirm">Publish</a></li><li><a href="#data">Stats</a></li><li><a href="#plugin">Plugin</a></li><li><a href="download/">Download</a></li></ul></div>
+    <div class="footer__col span-2"><h3>Account</h3><ul><li><a href="/login">Sign in</a></li><li><a href="/account">My Hifabu</a></li></ul></div>
+    <div class="footer__col span-2"><h3>Help</h3><ul><li><a href="#faq">FAQ</a></li><li><a href="mailto:creator.omnikit@gmail.com">Email us</a></li></ul></div>
+    <div class="footer__col span-2"><h3>Legal</h3><ul><li><a href="privacy/">Privacy Policy</a></li><li><a href="terms/">Terms of Service</a></li></ul></div>
+  </div>
+  <div class="footer__legal"><span>© 2026 Hifabu</span><span>The accounts, posts and stats shown here are examples. Platform logos are trademarks of their owners.</span><span>Photos: Zachary Staines, Oscar Söderlund, Alex Wong, Andrea Junqueira, Imani Clovis (Wikimedia Commons, CC0, cropped)</span></div>
+</div></footer>
+<script type="module" src="home/assets/system.js"></script>
+<script type="module" src="home/assets/motion/motion.js"></script>
+<script type="module" src="home/assets/layout/layout.js"></script>
+<script type="module" src="home/assets/moments/moments.js"></script>
+<script>document.querySelector('.lang').addEventListener('click',()=>{try{localStorage.setItem('hifabu-lang','zh')}catch(e){}})</script>
 </body>
 </html>

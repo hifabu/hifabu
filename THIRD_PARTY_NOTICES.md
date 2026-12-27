@@ -41,3 +41,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## 官网首页（`site/home/`）用到的外部素材
+
+只用在 hifabu.com 首页，不进安装包。
+
+- **得意黑 Smiley Sans**：<https://github.com/atelier-anchor/smiley-sans>，SIL OFL 1.1。`font/cover.woff2` 只留了首页标题用到的字，按许可要求改名为 Hifabu Cover；许可全文见 `site/home/font/HifabuCover-OFL.txt`。
+- **Figtree**：<https://github.com/erikdkennedy/figtree>，SIL OFL 1.1；许可全文见 `site/home/font/Figtree-OFL.txt`。
+- **tasteskill**：<https://github.com/Leonxlnx/taste-skill>，MIT。`assets/` 里的样式和脚本来自它；许可全文见 `site/home/assets/LICENSE.txt`。
+- **平台图标**：Simple Icons，CC0-1.0；Google 图标来自 gilbarbara/logos，CC0-1.0。商标归各平台所有。
+- **照片**（`img/`）：Wikimedia Commons，CC0。

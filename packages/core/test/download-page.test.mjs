@@ -251,15 +251,18 @@ test("ACC-win-08: 下载入口按系统推荐，锚点优先，静态页面保�
 });
 
 test("ACC-release-05: 官网页头导航与首页链接指向下载页，插件页不链回下载页", () => {
-  const home = readFileSync(join(REPO, "site/index.html"), "utf8");
   const privacy = readFileSync(join(REPO, "site/privacy/index.html"), "utf8");
   const terms = readFileSync(join(REPO, "site/terms/index.html"), "utf8");
   const plugin = readFileSync(join(REPO, "site/plugin/index.html"), "utf8");
   const downloadTemplate = readFileSync(join(REPO, "site/download/template.html"), "utf8");
 
-  assert.match(home, /<nav[^>]*>[\s\S]*?<a href="download\/">Download<\/a>[\s\S]*?<\/nav>/);
-  assert.match(home, /<footer>[\s\S]*?<a href="download\/">Download<\/a>[\s\S]*?<\/footer>/);
-  assert.ok((home.match(/href="download\/"/g) ?? []).length >= 3, "首页正文、页头、页脚均应链到下载页");
+  for (const [path, href] of [["index.html", "download/"], ["zh/index.html", "../download/"]]) {
+    const home = readFileSync(join(REPO, "site", path), "utf8");
+    const part = (tag) => home.match(new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)</${tag}>`))?.[1] ?? "";
+    for (const tag of ["header", "main", "footer"]) {
+      assert.ok(part(tag).includes(`href="${href}"`), `${path} 的 ${tag} 应链到下载页`);
+    }
+  }
   assert.match(privacy, /<nav[^>]*>[\s\S]*?<a href="\.\.\/download\/">Download<\/a>[\s\S]*?<\/nav>/);
   assert.match(privacy, /<footer>[\s\S]*?<a href="\.\.\/download\/">Download<\/a>[\s\S]*?<\/footer>/);
   assert.match(terms, /<nav[^>]*>[\s\S]*?<a href="\.\.\/download\/">Download<\/a>[\s\S]*?<\/nav>/);
@@ -268,9 +271,35 @@ test("ACC-release-05: 官网页头导航与首页链接指向下载页，插件�
   assert.doesNotMatch(plugin, /download\//, "插件页不链回下载页（DESIGN.md §3.1）");
 });
 
-test("ACC-cloud-10: 官网和两种下载页的最后一个导航项都链到 /login", () => {
+test("ACC-cloud-10: 首页中英文两版页头都有登录，手机宽度不收进菜单", () => {
+  for (const [path, label] of [["index.html", "Sign in"], ["zh/index.html", "登录"]]) {
+    const html = readFileSync(join(REPO, "site", path), "utf8");
+    const header = html.match(/<header\b[^>]*>([\s\S]*?)<\/header>/)?.[1] ?? "";
+    assert.ok(header.includes(`<a class="nav__link login" href="/login">${label}</a>`), path);
+  }
+  const css = readFileSync(join(REPO, "site/home/page.css"), "utf8");
+  assert.match(css, /\.nav:not\(\.is-open\) \.nav__actions>\.login\{display:inline-flex\}/);
+});
+
+test("首页中英文互相指向，引用的本地文件都在", () => {
+  for (const path of ["index.html", "zh/index.html"]) {
+    const html = readFileSync(join(REPO, "site", path), "utf8");
+    assert.doesNotMatch(html, /noindex/, path);
+    assert.match(html, /hreflang="en" href="https:\/\/hifabu\.com\/"/, path);
+    assert.match(html, /hreflang="zh-CN" href="https:\/\/hifabu\.com\/zh\/"/, path);
+    for (const [, ref] of html.matchAll(/(?:href|src)="([^"#]+)"/g)) {
+      if (/^(?:https?:|mailto:|\/)/.test(ref)) continue;
+      assert.ok(existsSync(join(REPO, "site", dirname(path), ref)), `${path} → ${ref}`);
+    }
+    for (const [, name] of html.matchAll(/https:\/\/hifabu\.com\/(home\/[^"]+)"/g)) {
+      assert.ok(existsSync(join(REPO, "site", name)), `${path} → ${name}`);
+    }
+  }
+});
+
+test("ACC-cloud-10: 官网其他页和两种下载页的最后一个导航项都链到 /login", () => {
   const pages = new Map(
-    ["index.html", "privacy/index.html", "terms/index.html", "plugin/index.html"]
+    ["privacy/index.html", "terms/index.html", "plugin/index.html"]
       .map((path) => [path, readFileSync(join(REPO, "site", path), "utf8")]),
   );
   pages.set("download (release)", renderDownloadPage({ manifest: sampleManifest(), installSha256: "c".repeat(64) }));

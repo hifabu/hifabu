@@ -248,6 +248,13 @@ BEGIN SELECT RAISE(ABORT, '这个作品已经从发布机删除，没有更新�
 CREATE TRIGGER IF NOT EXISTS trg_deleted_work_update BEFORE UPDATE ON work
 WHEN EXISTS (SELECT 1 FROM work_deletion WHERE work_id = NEW.id)
 BEGIN SELECT RAISE(ABORT, '这个作品已经从发布机删除，没有更新。请先把发布机上的 Hifabu 更新到最新版本'); END;
+-- Windows 旧版从另一盘启动时，会把盘符不全的旧清单来源认成一个新作品。
+CREATE TRIGGER IF NOT EXISTS trg_deleted_legacy_work_insert BEFORE INSERT ON work
+WHEN NEW.source GLOB '[A-Za-z]:\*' AND EXISTS (
+  SELECT 1 FROM work_deletion d JOIN meta m ON m.key = 'relay.legacy-root.' || d.work_id
+   WHERE m.value = json_quote(substr(NEW.source, 3))
+)
+BEGIN SELECT RAISE(ABORT, '这个作品已经从发布机删除，没有更新。请先把发布机上的 Hifabu 更新到最新版本'); END;
 CREATE TRIGGER IF NOT EXISTS trg_deleted_work_cut_insert BEFORE INSERT ON cut
 WHEN EXISTS (SELECT 1 FROM work_deletion WHERE work_id = NEW.work_id)
 BEGIN SELECT RAISE(ABORT, '这个作品已经从发布机删除，没有更新。请先把发布机上的 Hifabu 更新到最新版本'); END;

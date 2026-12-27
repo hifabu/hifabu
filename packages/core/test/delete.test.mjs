@@ -86,6 +86,8 @@ test("ACC-delete-01 预览列出要删的、要留下的、不能删的和清单
   assert.deepEqual([list.delete, list.keep, list.blocked].map((rows) => rows.map(({ publishId }) => publishId)), [[pending], [sent], [boxed]]);
   assert.match(list.version, /^[0-9a-f]{64}$/);
   assert.equal(list.canDelete, false);
+  assert.match(list.delete[0].reason, /没有提交/);
+  assert.match(previewOf(pending).delete[0].reason, /没有提交/);
   assert.match(list.keep[0].reason, /已经发出去了/);
   assert.match(list.blocked[0].reason, /草稿箱/);
   assert.match(list.blocked[0].nextStep, /草稿箱/);
@@ -140,6 +142,27 @@ test("ACC-delete-02 重复同一次删除得到同样的结果，不多记事件
   assert.deepEqual(handlers["work.delete"]({ workId: f.workId, version }), whole);
   assert.deepEqual(handlers["publish.delete"]({ publishId: one }), first, "删过的不再给新清单");
   assert.deepEqual([dump(), counts()], before);
+});
+
+test("ACC-delete-02 已有的点击记录变化时也要重新预览", () => {
+  const f = fixture();
+  const id = f.draft("douyin");
+  const safe = f.draft("bilibili");
+  const ledger = publishClickLedger("douyin", "抖音");
+  const args = { workId: f.workId };
+  ledger.recordPublishClick(id, 100);
+  const first = handlers["work.delete"](args);
+  ledger.clearPublishClick(id);
+  ledger.recordPublishClick(id, 200);
+  const next = handlers["work.delete"](args);
+  assert.deepEqual(first.blocked.map(({ publishId, code }) => [publishId, code]), [[id, "submitted"]]);
+  assert.deepEqual(next.blocked, first.blocked);
+  assert.notEqual(next.version, first.version);
+  const before = dump();
+  assert.throws(() => handlers["work.delete"]({ ...args, version: first.version }),
+    (err) => err.code === "delete_list_changed" && err.current.version === next.version);
+  assert.equal(dump(), before);
+  assert.equal(row(safe).state, "pending_confirm");
 });
 
 test("ACC-delete-02/07 状态、排队任务、删除记录、事件在一个事务里：中途失败全部退回", () => {
@@ -223,6 +246,19 @@ const UNSAFE = {
     assert.equal(ledger.hasPublishClick(id), false);
     assert.equal(row(id).state, "queued");
   }],
+  "仅核对了第二次，第一次点击后的超时仍有疑点": ["douyin", "attempted", async (id) => {
+    const ledger = publishClickLedger("douyin", "抖音");
+    const adapter = { ready: () => null, clearPublishClick: ledger.clearPublishClick };
+    const own = createCoreHandlers({ adapters: [{ platform: "douyin", adapter }], log: () => {} });
+    attempt(id);
+    ledger.recordPublishClick(id, 100);
+    applyPublishError(id, new AdapterError("timeout"));
+    await own["publish.retry"]({ publishId: id });
+    assert.equal(row(id).state, "queued");
+    assert.equal(ledger.hasPublishClick(id), false);
+    move(id, "auto_running");
+    await checkedRetry(id, own);
+  }],
   "转给人处理后点了重试": ["bilibili", "awaiting_manual", async (id) => { attempt(id, ["notify_pending", "platform_reject"]); await handlers["publish.retry"]({ publishId: id }); }],
   "链接批准重试过": ["bilibili", "attempted", (id) => { attempt(id, ["failed", "timeout"]); applyApproval(signApproval({ publishId: id }), "retry"); }],
   "等配额重新排队": ["youtube", "attempted", (id) => {
@@ -269,6 +305,20 @@ for (const [name, [platform, code, setup]] of Object.entries(UNSAFE)) {
     assert.equal(dump(), before);
   });
 }
+
+test("ACC-delete-03 同一毫秒的两次开始也要分别留下证据", async (t) => {
+  const f = fixture();
+  const id = f.draft("xiaohongshu");
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  attempt(id, ["failed", "timeout"]);
+  await handlers["publish.retry"]({ publishId: id });
+  move(id, "auto_running");
+  await checkedRetry(id);
+  const history = events("publish.state_changed").filter((event) => event.publish_id === id);
+  assert.equal(history.filter(({ payload_json }) => JSON.parse(payload_json).to === "auto_running").length, 2);
+  assert.equal(previewOf(id).blocked[0].code, "attempted");
+});
 
 test("ACC-delete-03 本机发布记录读不出来就拒绝，修好后可以删", () => {
   for (const platform of ["douyin", "shipinhao"]) {
@@ -543,6 +593,29 @@ test("ACC-delete-04 都没发过：作品从作品页、日历、今天、计数
   assert.ok(ids.every((id) => row(id).state === "canceled"));
 });
 
+test("ACC-delete-04 有发布时间的历史取消稿在账本损坏时仍留下", () => {
+  const f = fixture();
+  const sent = f.draft("douyin");
+  const pending = f.draft("bilibili");
+  move(sent, "canceled");
+  db().prepare("UPDATE publish SET published_at = 1 WHERE id = ?").run(sent);
+  const file = join(core.paths().credentials, "douyin", "_state.json");
+  mkdirSync(join(file, ".."), { recursive: true });
+  const saved = readFileSync(file, { throwIfNoEntry: false });
+  try {
+    writeFileSync(file, "{坏的");
+    const list = handlers["work.delete"]({ workId: f.workId });
+    assert.deepEqual(list.keep.map(({ publishId }) => publishId), [sent]);
+    assert.deepEqual(list.blocked, []);
+    assert.equal(list.canDelete, true);
+    assert.deepEqual(remove({ workId: f.workId }).deleted, [pending]);
+    assert.equal(row(sent).published_at, 1);
+    assert.equal(store.isWorkDeleted(f.workId), false);
+  } finally {
+    if (saved) writeFileSync(file, saved); else rmSync(file);
+  }
+});
+
 test("ACC-delete-05 删掉的稿在每个入口都拒绝或跳过，并说已经删除", async () => {
   const f = fixture();
   const id = f.draft("bilibili");
@@ -577,6 +650,9 @@ test("ACC-delete-05 删掉的稿在每个入口都拒绝或跳过，并说已经
   assert.deepEqual(approved.deleted.map((d) => d.publishId), [id]);
   assert.match(approved.deleted[0].reason, /已经删除/);
   assert.equal(row(other).state, "queued");
+  const again = handlers["publish.approve"]({ cutId: f.cutIds[0], when: "now" });
+  assert.equal(again.already, true);
+  assert.deepEqual(again.deleted, approved.deleted);
   const moved = handlers["schedule.move"]({ workId: f.workId, at, force: true });
   assert.ok(moved.skipped.some((s) => s.publishId === id && s.reason === "这条已经删除"));
   const canceled = handlers["schedule.cancel"]({ workId: f.workId });
@@ -639,7 +715,7 @@ test("ACC-restore-01 普通「不发了」照常能恢复，只有删掉的不�
 test("ACC-delete-07 数据库只多了记录表、索引和触发器；旧库重建 publish 后保护还在；提示和代码里的一致", (t) => {
   const schema = readFileSync(new URL("../src/schema.sql", import.meta.url), "utf8");
   const [base] = schema.split("-- account posts migration v1");
-  assert.equal(base.split(`'${store.WORK_DELETED_IN_DATABASE}'`).length - 1, 6);
+  assert.equal(base.split(`'${store.WORK_DELETED_IN_DATABASE}'`).length - 1, 7);
   core.close();
   process.env.HIFABU_HOME = join(home, "rebuild");
   t.after(() => { core.close(); process.env.HIFABU_HOME = home; });
@@ -651,7 +727,7 @@ test("ACC-delete-07 数据库只多了记录表、索引和触发器；旧库重
   core.migrate();
   assert.doesNotMatch(db().prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'publish'").get().sql, /UNIQUE \(work_id, account_id\)/);
   const triggers = db().prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'trg_deleted_%'").all();
-  assert.equal(triggers.length, 9);
+  assert.equal(triggers.length, 10);
   assert.throws(() => db().prepare("DELETE FROM publish_deletion WHERE publish_id = ?").run(id), /删除记录不能去掉/);
   assert.throws(() => db().prepare("UPDATE publish SET state = 'queued' WHERE id = ?").run(id), /已经删除/);
 });

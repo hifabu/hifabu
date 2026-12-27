@@ -398,6 +398,7 @@ export const MISSED_WHILE_LOGGED_OUT = "missed_while_logged_out";
 export const WAITING_FOR_QUOTA_RESET = "waiting_for_quota_reset";
 export const SHIPINHAO_PUBLIC_RECONFIRM = "shipinhao_public_reconfirm";
 export const RESTORED_BY_OPERATOR = "restored_by_operator";
+export const RESTORED_BY_DELIVERY = "delivery_target_restored";
 export const TIKTOK_APP_RECONFIRM = "tiktok_app_credentials_changed";
 
 export const PUBLISH_TRANSITIONS = {
@@ -437,7 +438,7 @@ export function transitionPublish(publishId, to, { reason = null, patch = {}, in
   if (row.state === "auto_running" && (reason !== WAITING_FOR_QUOTA_RESET || row.error_code !== "quota" || row.external_id != null || row.published_at != null)) {
     allowed = transitions.filter((state) => state !== "queued");
   }
-  if (row.state === "canceled" && reason !== RESTORED_BY_OPERATOR) allowed = [];
+  if (row.state === "canceled" && reason !== RESTORED_BY_OPERATOR && reason !== RESTORED_BY_DELIVERY) allowed = [];
   if (!allowed.includes(to)) {
     throw new Error(`非法状态迁移：${row.state} → ${to}（允许：${allowed.join(", ") || "无"}）`);
   }
@@ -469,7 +470,7 @@ export function transitionPublish(publishId, to, { reason = null, patch = {}, in
       ...([SHIPINHAO_PUBLIC_RECONFIRM, TIKTOK_APP_RECONFIRM].includes(reason) && to === "pending_confirm" ? { error_code: reason, message: fields.error_message } : {}),
       ...(row.state === "canceled" && row.error_code === "result_unconfirmed" ? { restoredAfterUnconfirmed: true } : {}),
     },
-    dedupeKey: `${publishId}:${row.state}->${to}:${row.updated_at}`,
+    // 每次实际迁移都是独立事件。同一毫秒内重试并再次开始也必须留下两次记录。
   });
   if (to === "published" || to === "published_limited") recordPublishedPost(conn, publishId);
   return { from: row.state, to };

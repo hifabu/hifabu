@@ -2376,6 +2376,8 @@ async function cmdPublish() {
       for (const a of data.approved) console.log(`已确认 ${platformLabelOf(a.platform).padEnd(12)}${a.publishId}  ${a.scheduledAt ? fmtTime(a.scheduledAt) : "尽快"}${a.shifted ? `（原定 ${fmtTime(a.originalAt)}，已顺延）` : ""}`);
       for (const x of data.held ?? []) console.log(`没发 ${platformLabelOf(x.platform)} ${x.publishId}：${x.reason}`);
       for (const x of data.incomplete ?? []) console.log(`还不能确认 ${platformLabelOf(x.platform)} ${x.publishId}：${x.reason}`);
+      if (data.already) console.log(data.message);
+      for (const x of data.deleted ?? []) console.log(`跳过 ${x.publishId}：${x.reason}`);
     } else out(data);
     return data;
   }

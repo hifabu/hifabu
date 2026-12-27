@@ -1399,7 +1399,8 @@ test("ACC-plugin-fb-09/10 四支成片按指定平台入库，复交只增删未
   assert.equal(pending.state, "pending_confirm");
   assert.equal(pending.title, "只更新等待确认的新稿");
   assert.equal(pending.notes[0].cutTitle, "英文竖屏");
-  assert.equal(updated[0].publishes.some(({ id }) => id === skipped.id), false);
+  assert.equal(updated[0].publishes.find(({ id }) => id === skipped.id)?.state, "canceled");
+  assert.equal(store.getPublish(skipped.id).state, "canceled", "撤下去向后保留原平台稿");
   as(MAKER);
   const changes = await maker["delivery.show"]({ id: second.id });
   assert.equal(updated[0].publishes.find(({ id }) => id === published.id).pendingEdit, undefined);
@@ -1418,6 +1419,7 @@ test("ACC-plugin-fb-09/10 四支成片按指定平台入库，复交只增删未
   const third = await submit({ ...manifest, cuts: [fallback] });
   assert.deepEqual(store.showWork(first.workId).cuts[0].publishes
     .filter(({ state }) => state === "pending_confirm").map(({ platform }) => platform), ["xiaohongshu"]);
+  assert.equal(store.getPublish(skipped.id).state, "pending_confirm", "重新选中时原稿回到待确认");
   assert.deepEqual([capture(scheduled.id), capture(published.id)], kept);
   as(MAKER);
   const fallbackReport = await maker["delivery.show"]({ id: third.id });
@@ -2283,11 +2285,12 @@ test("ACC-publish-at-01/03/05/06/07/09/10 交片按账号排、过期顺延、�
   delete doc.cuts[0].publish_at;
   await deliver(doc);
   as(PUBLISHER);
-  assert.equal(store.getPublish(first), null);
+  assert.equal(store.getPublish(first).state, "canceled");
+  assert.equal(store.getPublish(second).state, "canceled");
   doc.cuts[0].platforms = ["tiktok", "xiaohongshu"];
   doc.cuts[0].publish_at = { tiktok: "2027-01-05T21:00:00+08:00" };
   const added = await deliver(doc);
-  assert.equal(added.summary.created.filter(({ cut }) => cut === "正常和撞车").length, 2);
+  assert.deepEqual(added.summary.updated.filter(({ cut }) => cut === "正常和撞车").map(({ publishId }) => publishId).sort(), [first, second].sort());
   assert.equal(added.summary.schedule.find(({ cut, accountId }) => cut === "正常和撞车" && accountId === b1.id).result, "on_time");
 });
 

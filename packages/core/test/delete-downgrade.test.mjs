@@ -226,6 +226,19 @@ for (const format of ["v1", "旧清单"]) {
     const snapshot = () => ["work", "cut", "cut_version", "publish"].map((table) => core.open().prepare(`SELECT * FROM ${table} ORDER BY id`).all());
     const before = snapshot();
 
+    if (format === "旧清单" && process.platform === "win32") {
+      const { source } = before[0].find(({ id }) => id === workId);
+      const otherDrive = (source[0].toUpperCase() === "Z" ? "Y" : "Z") + source.slice(1);
+      // 两个盘符都不必存在：旧版接收旧清单后按归一化后的来源查库，不读制作机的路径。
+      const guarded = await old(home, `
+        return await attempt(() => store.upsertWork({
+          source: args.source, title: "另一盘符重交",
+          cuts: [{ title: "长片", versions: [{ language: "zh", asset: args.asset }] }],
+        }, { relay: true }));
+      `, { source: otherDrive, asset: video("long.mp4") });
+      assert.equal(guarded.error, REFUSED);
+    }
+
     const ids = [];
     for (const make of Object.values(REDELIVERIES)) ids.push(await send(...make()));
     const pulled = await old(home, `return await handlers["relay.pull"]();`);

@@ -962,7 +962,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       : legacyDeliveryPlan(delivery, m, filePaths, inboxDir);
     // 整个删过的作品先认出来：缺账号组、缺方案这些问题都不该盖过它，补齐设置也不会让它自动入库。
     const { t: title, sourceKey } = checkWorkPlan(plan, { deliveryV1, allowCopyOverlimit: true });
-    store.assertDeliveryWorkKept({ deliveryKey: deliveryV1 ? m.work.key : undefined, relayScope: accountId, sourceKey, title });
+    store.assertDeliveryWorkKept({ deliveryKey: deliveryV1 ? m.work.key : undefined, relayScope: accountId, sourceKey, title, source: plan.source });
     if (usesCutCovers(m)) checkCoverRatios(plan.cuts);
     const group = deliveryV1 ? store.listGroups().find(({ name }) => name === delivery.group) : store.findGroup(delivery.group);
     const accounts = group ? store.listAccounts({ groupId: group.id }) : [];
@@ -1051,7 +1051,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const pending = [...r.created, ...r.skipped].filter((p) => p.state === "pending_confirm");
       pendingIds.push(...pending.map((p) => p.publishId));
       for (const x of r.created) created.push({ cutId: cut.id, publishId: x.publishId });
-      for (const x of r.skipped) (refreshed.has(x.publishId) ? updated : kept).push({ cutId: cut.id, publishId: x.publishId });
+      for (const x of r.skipped) (x.restored || refreshed.has(x.publishId) ? updated : kept).push({ cutId: cut.id, publishId: x.publishId });
       for (const x of r.rejected) rejected.push({ ...x, account: accountNames.get(x.accountId) || x.handle, cutId: cut.id });
       const keptForCut = [];
       const skippedIds = new Set(r.skipped.map(({ publishId }) => publishId));
@@ -2099,7 +2099,8 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       for (const account of targets) {
         const requestedAt = publishTimes?.[store.copyPlatformOf(account.platform)];
         const existing = existingByAccount.get(account.id);
-        if (existing) {
+        const restore = fromRelay && existing?.state === "canceled" && store.wasWithdrawnByDelivery(existing.id);
+        if (existing && !restore) {
           skipped.push({ ...who(account), publishId: existing.id, state: existing.state,
             ...(store.isPublishDeleted(existing.id) ? { deleted: true, reason: "这条平台稿已经删除，不会重新生成" } : { reason: "已经有这支成片的平台稿" }) });
           continue;
@@ -2116,7 +2117,6 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         }
         const suggestedAt = placed.suggestedAt;
         const overrides = Object.keys(ownCopy).length ? { copy: ownCopy } : null;
-        const made = store.createPublish({ workId: cut.work_id, accountId: account.id, cutId: cut.id, versionId: version.id, scheduledAt: suggestedAt, requestedAt: requestedMs, overrides, fromRelay });
         const scheduleReason = {
           too_soon: "离收到投递不足一分钟，或时间已过",
           daily_cap: "达到账号每日上限",
@@ -2125,6 +2125,13 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         if (requestedAt != null) outcomes.set(account.id, {
           suggestedAt, result: suggestedAt === requestedMs ? "on_time" : "shifted", reason: scheduleReason[placed.scheduleReason] ?? "按指定时间排",
         });
+        if (restore) {
+          store.restoreWithdrawnDeliveryDraft(existing.id, { scheduledAt: suggestedAt, requestedAt: requestedMs, overrides });
+          skipped.push({ ...who(account), publishId: existing.id, state: "pending_confirm", restored: true, reason: "清单重新选中这条平台稿，等待确认" });
+          existingByAccount.delete(account.id);
+          continue;
+        }
+        const made = store.createPublish({ workId: cut.work_id, accountId: account.id, cutId: cut.id, versionId: version.id, scheduledAt: suggestedAt, requestedAt: requestedMs, overrides, fromRelay });
         const shown = store.effectiveCopy({ overrides: overrides ? JSON.stringify(overrides) : null, versionMeta: version.meta_json, cutTitle: cut.title });
         created.push({
           ...who(account),

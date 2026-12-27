@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -240,6 +240,16 @@ const greenChecks = {
 };
 
 async function mockAgentctlEnv(t, routes, env = {}) {
+  const state = await mkdtemp(join(tmpdir(), "agentctl-flow-"));
+  t.after(() => rm(state, { recursive: true, force: true }));
+  const records = join(state, "issue-flow");
+  await mkdir(records);
+  for (const issue of routes.get("issues") ?? []) {
+    if (!issue.labels.some((label) => ["s:doing", "s:review", "s:accept", "s:changes"].includes(label))) continue;
+    await writeFile(join(records, `${issue.number}.json`), JSON.stringify({
+      version: 1, baseline: { ids: issueAccIds(issue.body) },
+    }));
+  }
   const server = createServer(async (req, res) => {
     const path = new URL(req.url, "http://localhost").pathname.replace(/^\/repos\/example\/versekit\//, "");
     const route = routes.get(req.method === "GET" ? path : `${req.method} ${path}`);
@@ -247,9 +257,9 @@ async function mockAgentctlEnv(t, routes, env = {}) {
     if (typeof route === "function") {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
-      data = route(chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : undefined);
+      data = route(chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : undefined, res);
     }
-    res.writeHead(data === undefined ? 404 : 200, { "content-type": "application/json" });
+    res.writeHead(data === undefined ? 404 : res.statusCode, { "content-type": "application/json" });
     res.end(JSON.stringify(data ?? `${req.method} ${path}`));
   });
   t.after(() => server.close());
@@ -262,6 +272,8 @@ async function mockAgentctlEnv(t, routes, env = {}) {
     GIT_CONFIG_VALUE_0: "https://github.com/example/versekit.git",
     GH_TOKEN: "fixture",
     AGENTCTL_API_BASE: `http://127.0.0.1:${server.address().port}`,
+    FLOW_STATE_DIR: state,
+    FLOW_LOCK: join(state, "orca-flow.lock"),
     GIT_ALLOW_PROTOCOL: "file",
     ...env,
   };
@@ -386,7 +398,8 @@ test("ACC-harness-verdict-04：已判定的 head 不复派，坏判定告警，�
     { body: bareFailVerdict.replace(bareFailHead, verdictHead), eligible: true },
     { body: invalidVerdict.replace(bareFailHead, verdictHead), eligible: true },
     { body: `意见：等验收结果。\nhead_sha: ${bareFailHead}`, eligible: true },
-    { body: missingHead, voided: true, eligible: true },
+    { body: missingHead, voided: true },
+    { body: missingHead, voided: true, recorded: true, eligible: true },
   ];
   const issues = cases.map((_, i) => ({ number: 99990 + i, title: "验收回归", labels: ["s:review"], body: "ACC-harness-verdict-04" }));
   const pulls = issues.map(({ number }) => ({ number: number + 100, body: `Closes #${number}`, head: { sha: bareFailHead } }));
@@ -400,6 +413,14 @@ test("ACC-harness-verdict-04：已判定的 head 不复派，坏判定告警，�
     ["issues", issues], ["pulls", pulls],
     ...pulls.map(({ number }, i) => [`issues/${number}/comments`, comments[i]]),
   ]));
+  for (const [index, item] of cases.entries()) {
+    if (!item.recorded) continue;
+    const issue = issues[index];
+    await writeFile(join(env.FLOW_STATE_DIR, "issue-flow", `${issue.number}.json`), JSON.stringify({
+      version: 1, baseline: { ids: issueAccIds(issue.body) },
+      voids: [{ pull: pulls[index].number, comment: String(issue.number) }],
+    }));
+  }
   const cwd = fileURLToPath(new URL("../../../", import.meta.url));
   const args = ["bin/agentctl.mjs", "claim", "--role", "acceptance", "--dry-run", "--json"];
   const { stdout } = await runChild(process.execPath, args, { env, cwd, timeout: 10_000 });
@@ -635,23 +656,26 @@ test("作废的 FAIL：不再是最新判定，也不计返工轮次", async () 
   // listComments 的顺序：新的在前。
   const comments = [voidOf(40, 30), fail(30, 3), fail(20, 2), { id: 15, body: "随便聊聊" }, fail(10, 1)];
 
-  assert.deepEqual([...voidedCommentIds(comments)], ["30"]);
-  assert.equal(latestVerdict(comments).commentId, 20, "被作废的那条不能再当最新判定");
-  assert.equal(latestFail(comments).commentId, 20);
-  assert.equal(latestFail(comments).body, fail(20, 2).body, "返工任务书仍拿到旧 item 格式的 FAIL 原文");
-  assert.equal(effectiveFailCount(comments), 2, "环境原因的 FAIL 不计轮次");
+  const voided = voidedCommentIds({ voids: [{ pull: 101, comment: "30" }, { pull: 102, comment: "20" }] }, 101);
+  assert.deepEqual([...voided], ["30"]);
+  assert.equal(latestVerdict(comments, voided).commentId, 20, "被作废的那条不能再当最新判定");
+  assert.equal(latestFail(comments, voided).commentId, 20);
+  assert.equal(latestFail(comments, voided).body, fail(20, 2).body, "返工任务书仍拿到旧 item 格式的 FAIL 原文");
+  assert.equal(effectiveFailCount(comments, voided), 2, "环境原因的 FAIL 不计轮次");
+  assert.equal(latestVerdict(comments).commentId, 30, "单有评论不作废");
+  assert.equal(effectiveFailCount(comments), 3);
 
   // 没有作废评论时行为不变。
   const plain = [fail(30, 3), fail(20, 2), fail(10, 1)];
   assert.equal(latestVerdict(plain).commentId, 30);
   assert.equal(effectiveFailCount(plain), 3);
 
-  // 只有带标记的评论才能作废：正文里随手写一行 voids: 不算。
+  // 正文里随手写一行 voids: 不算。
   const fake = [{ id: 41, body: "voids: 30" }, fail(30, 3)];
   assert.equal(latestVerdict(fake).commentId, 30);
 
   // 全部作废 = 没有判定（等重新验收），而不是回退到更早的结论之外的猜测。
-  assert.equal(latestVerdict([voidOf(11, 10), fail(10, 1)]), null);
+  assert.equal(latestVerdict([voidOf(11, 10), fail(10, 1)], new Set(["10"])), null);
 });
 
 test("ACC-harness-void-01/03：只识别同一 head 上最新且已正式作废的 FAIL", async () => {
@@ -661,10 +685,12 @@ test("ACC-harness-void-01/03：只识别同一 head 上最新且已正式作废�
   const voidComment = { id: 40, body: "<!-- agent-verdict-void -->\nvoids: 30" };
   const otherHead = { id: 50, body: "verdict: FAIL\nhead_sha: bbbbbbb" };
   const newerPass = { id: 51, body: `verdict: PASS\nhead_sha: ${head}` };
-  assert.equal(latestVoidedFailId([otherHead, voidComment, fail], head), "30");
-  assert.equal(latestVoidedFailId([voidComment, fail], head.toUpperCase()), "30");
-  assert.equal(latestVoidedFailId([newerPass, voidComment, fail], head), null);
-  assert.equal(latestVoidedFailId([voidComment, fail], "b".repeat(40)), null);
+  const voided = new Set(["30"]);
+  assert.equal(latestVoidedFailId([otherHead, voidComment, fail], head, voided), "30");
+  assert.equal(latestVoidedFailId([voidComment, fail], head.toUpperCase(), voided), "30");
+  assert.equal(latestVoidedFailId([newerPass, voidComment, fail], head, voided), null);
+  assert.equal(latestVoidedFailId([voidComment, fail], "b".repeat(40), voided), null);
+  assert.equal(latestVoidedFailId([voidComment, fail], head), null);
   assert.equal(latestVoidedFailId([{ id: 41, body: "voids: 30" }, fail], head), null);
 });
 
@@ -819,4 +845,151 @@ test("六问小节认 ADR-0005 §13 / ACC-arch-09 标题（ACC-harness-arch-answ
   assert.equal(hasArchitectureAnswers("## 六问\n" + items), true);
   assert.equal(hasArchitectureAnswers("## ACC-arch-09\n1. a\n2. b"), false);
   assert.equal(hasArchitectureAnswers("## 其他\n" + items), false);
+});
+
+test("ACC-harness-orca-29：首次口径基线写不进去时不触碰认领状态", async (t) => {
+  const issue = { ...queuedIssue(50), labels: ["s:ready"] };
+  const writes = [];
+  const route = new Map([
+    ["issues", [issue]], ["pulls", []], ["issues/50", issue],
+    ["DELETE issues/50/labels/s%3Aready", () => { writes.push("delete"); return []; }],
+    ["POST issues/50/labels", () => { writes.push("add"); return []; }],
+  ]);
+  const env = await mockAgentctlEnv(t, route);
+  const records = join(env.FLOW_STATE_DIR, "issue-flow");
+  await rm(records, { recursive: true });
+  await writeFile(records, "not a directory");
+  const script = fileURLToPath(new URL("../../../bin/agentctl.mjs", import.meta.url));
+  await assert.rejects(runChild(process.execPath, [script, "claim", "--role", "engineer", "--json"], { env, timeout: 10_000 }), /EEXIST|ENOTDIR/);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(issue.labels, ["s:ready"]);
+});
+
+test("ACC-harness-orca-29：首次 set 或 claim 的 DELETE 被拒绝时，重试按开工时的编号冻结", async (t) => {
+  const cases = [
+    ["403 set", 403, ["set", "--issue", "50", "--to", "doing"]],
+    ["403 claim", 403, ["claim", "--role", "engineer"]],
+    ["503 set", 503, ["set", "--issue", "50", "--to", "doing"]],
+    ["503 claim", 503, ["claim", "--role", "engineer"]],
+  ];
+  for (const [name, status, args] of cases) {
+    await t.test(name, async (t) => {
+      const issue = { ...queuedIssue(50), body: "ACC-harness-orca-29", labels: ["s:ready"] };
+      let denied = true;
+      const writes = [];
+      const route = new Map([
+        ["issues", [issue]], ["pulls", []], ["issues/50", issue],
+        ["DELETE issues/50/labels/s%3Aready", (_, res) => {
+          writes.push("DELETE");
+          if (denied) {
+            res.statusCode = status;
+            return { message: "拒绝删除状态标签" };
+          }
+          issue.labels = [];
+          return issue.labels;
+        }],
+        ["POST issues/50/labels", ({ labels }) => {
+          writes.push("POST");
+          issue.labels.push(...labels);
+          return issue.labels;
+        }],
+      ]);
+      const env = await mockAgentctlEnv(t, route);
+      const recordPath = join(env.FLOW_STATE_DIR, "issue-flow", "50.json");
+      const script = fileURLToPath(new URL("../../../bin/agentctl.mjs", import.meta.url));
+      const run = () => runChild(process.execPath, [script, ...args, "--json"], { env, timeout: 10_000 });
+      const record = async () => JSON.parse(await readFile(recordPath, "utf8"));
+      await assert.rejects(run(), new RegExp(`${status} DELETE.*s%3Aready`));
+      assert.deepEqual(writes, ["DELETE"]);
+      assert.deepEqual(issue.labels, ["s:ready"]);
+      assert.equal((await record()).baseline, undefined);
+
+      denied = false;
+      issue.body = "ACC-harness-orca-30";
+      await run();
+      assert.deepEqual(writes, ["DELETE", "DELETE", "POST"]);
+      assert.deepEqual(issue.labels, ["s:doing"]);
+      assert.deepEqual((await record()).baseline.ids, ["ACC-harness-orca-30"]);
+    });
+  }
+});
+
+test("ACC-harness-orca-29：添加 doing 标签明确失败时撤回基线，提交结果不明时保留", async (t) => {
+  const cases = [
+    ["403 claim", 403, ["claim", "--role", "engineer"]],
+    ["503 claim", 503, ["claim", "--role", "engineer"]],
+    ["503 set", 503, ["set", "--issue", "50", "--to", "doing"]],
+  ];
+  for (const [name, status, args] of cases) {
+    await t.test(name, async (t) => {
+      const issue = { ...queuedIssue(50), body: "ACC-harness-orca-29", labels: ["s:ready"] };
+      const route = new Map([
+        ["issues", [issue]], ["pulls", []], ["issues/50", issue],
+        ["DELETE issues/50/labels/s%3Aready", () => {
+          issue.labels = [];
+          return issue.labels;
+        }],
+        ["POST issues/50/labels", ({ labels }, res) => {
+          // 503 也可能发生在服务端已经写入标签之后。
+          if (status === 503) issue.labels.push(...labels);
+          res.statusCode = status;
+          return { message: "添加标签请求返回错误" };
+        }],
+      ]);
+      const env = await mockAgentctlEnv(t, route);
+      const script = fileURLToPath(new URL("../../../bin/agentctl.mjs", import.meta.url));
+      await assert.rejects(runChild(process.execPath, [script, ...args], { env, timeout: 10_000 }),
+        new RegExp(`${status} POST.*/issues/50/labels`));
+      const record = JSON.parse(await readFile(join(env.FLOW_STATE_DIR, "issue-flow", "50.json"), "utf8"));
+      if (status === 403) {
+        assert.deepEqual(issue.labels, []);
+        assert.equal(record.baseline, undefined);
+      } else {
+        assert.deepEqual(issue.labels, ["s:doing"]);
+        assert.deepEqual(record.baseline.ids, ["ACC-harness-orca-29"]);
+      }
+    });
+  }
+});
+
+test("ACC-harness-orca-28：set 删除 changes 遇到 503 后，同一次放行可用于重试", async (t) => {
+  const issue = { ...queuedIssue(50), body: "ACC-harness-orca-28", labels: ["s:changes"] };
+  const pull = { number: 51, body: "Closes #50", head: { sha: verdictHead } };
+  const fail = (id) => ({ id, body: `verdict: FAIL\nhead_sha: ${verdictHead}\nfailed:\n  - id: ACC-harness-orca-28` });
+  let unavailable = true;
+  const writes = [];
+  const routes = new Map([
+    ["issues", [issue]], ["issues/50", issue], ["pulls", [pull]], ["issues/51/comments", [fail(101), fail(102)]],
+    ["DELETE issues/50/labels/s%3Achanges", (_, res) => {
+      writes.push("DELETE");
+      if (unavailable) {
+        res.statusCode = 503;
+        return { message: "临时不可用" };
+      }
+      issue.labels = [];
+      return issue.labels;
+    }],
+    ["POST issues/50/labels", ({ labels }) => {
+      writes.push("POST");
+      issue.labels.push(...labels);
+      return issue.labels;
+    }],
+  ]);
+  const env = await mockAgentctlEnv(t, routes);
+  const recordPath = join(env.FLOW_STATE_DIR, "issue-flow", "50.json");
+  const record = async () => JSON.parse(await readFile(recordPath, "utf8"));
+  const approaches = [{ key: JSON.stringify([pull.number, verdictHead, ["102", "101"]]) }];
+  await writeFile(recordPath, JSON.stringify({ ...await record(), approaches }));
+  const script = fileURLToPath(new URL("../../../bin/agentctl.mjs", import.meta.url));
+  const set = () => runChild(process.execPath, [script, "set", "--issue", "50", "--to", "doing"], { env, timeout: 10_000 });
+
+  await assert.rejects(set(), /503 DELETE.*s%3Achanges/);
+  assert.deepEqual(writes, ["DELETE"]);
+  assert.deepEqual(issue.labels, ["s:changes"]);
+  assert.deepEqual((await record()).approaches, approaches);
+  unavailable = false;
+  await set();
+  assert.deepEqual(writes, ["DELETE", "DELETE", "POST"]);
+  assert.deepEqual(issue.labels, ["s:doing"]);
+  assert.ok((await record()).approaches[0].usedAt);
 });

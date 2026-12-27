@@ -22,7 +22,7 @@ const {
   linkedIssueOf, cleanupCandidates, dirtyReason, isActiveIssue, reworkPlacement,
   codexExhaustion, codexCooldown, rerouteExhaustedCodex, chooseChannel,
 } = await import("../../../bin/orca-flow.mjs");
-const { parseVerdict } = await import("../../../bin/agentctl.mjs");
+const { issueAccIds, parseVerdict } = await import("../../../bin/agentctl.mjs");
 if (originalLog === undefined) delete process.env.FLOW_LOG;
 else process.env.FLOW_LOG = originalLog;
 
@@ -639,6 +639,10 @@ function fakeOrca() {
       break;
     }
     case "terminal show": {
+      if (arg("--terminal") === "term_coordinator") {
+        result = { terminal: { worktreePath: process.env.FIXTURE_COORDINATOR_PATH } };
+        break;
+      }
       const terminal = state.terminals.find((entry) => entry.handle === arg("--terminal"));
       if (!terminal) {
         process.stdout.write(JSON.stringify({ ok: false, error: { code: "terminal_handle_stale" } }));
@@ -663,15 +667,33 @@ function fakeOrca() {
   process.stdout.write(JSON.stringify({ ok: true, result }));
 }
 
+const requiredChecks = [
+  "test / npm test", "test / npm test (Windows)", "parity / 命令表 = 路由 = 卡片 = CLI",
+  "adapter-contract / 形状 + ready + dry-run 无副作用",
+  "no-backdoor / web 与 channel 不得直连数据库", "design / 任务书 · 导航 · 死链 · 检测器 · 触控",
+];
+
+const passedChecks = () => requiredChecks.map((name) => ({ name, status: "completed", conclusion: "success" }));
+
 async function offlineTick(t, {
   issues, pulls = [], prViews = {}, comments = {}, tasks = [], workers = [], worktrees = [],
   fail = {}, unknownStarts = {}, stopModes = {}, lanes = 2, acceptMax = 0, deepSeek = [], closedIssues = [], terminals = [], notePages = {},
+  checks = {}, ciRuns = {}, rerun, seedBaselines = true, rejectLabelDelete, rejectComment,
 }) {
   const dir = mkdtempSync(join(testState, "tick-"));
   const fixture = join(dir, "orca.json");
   const flowLog = join(dir, "orca-flow.log");
   writeFileSync(fixture, JSON.stringify({ tasks, workers, worktrees, terminals, fail, unknownStarts, stopModes, reason: REASON, starts: [], stops: [], shows: [], removed: [], taskCreateDeps: [] }));
   writeFileSync(join(dir, "run"), "offline-run");
+  const records = join(dir, "issue-flow");
+  mkdirSync(records);
+  const recordPath = (number) => join(records, `${number}.json`);
+  if (seedBaselines) {
+    for (const issue of issues) {
+      if (!issue.labels.some(({ name }) => ["s:doing", "s:review", "s:accept", "s:changes"].includes(name))) continue;
+      writeFileSync(recordPath(issue.number), JSON.stringify({ version: 1, baseline: { ids: issueAccIds(issue.body) } }));
+    }
+  }
   mkdirSync(join(dir, "home"));
   writeFileSync(join(dir, "orca"), `#!/usr/bin/env node\n(${fakeOrca})();\n`, { mode: 0o755 });
   writeFileSync(join(dir, "codex"), "#!/bin/sh\necho 'Logged in'\n", { mode: 0o755 });
@@ -726,25 +748,48 @@ case "$1 $2" in
 esac
 `, { mode: 0o755 });
   const labelChanges = [];
+  const retries = [];
   const server = createServer(async (req, res) => {
     const path = decodeURIComponent(new URL(req.url, "http://localhost").pathname).replace(/^\/repos\/example\/versekit\//, "");
     const [, number, label] = /^issues\/(\d+)(?:\/labels(?:\/(.*))?)?$/.exec(path) ?? [];
     const issue = issues.find((row) => row.number === Number(number));
     let data;
+    let status;
     if (req.method === "GET") {
       if (path === "issues") data = issues;
       else if (path === "pulls") data = pulls;
+      else if (/^pulls\/\d+$/.test(path)) {
+        const pull = pulls.find(({ number }) => number === Number(path.split("/")[1]));
+        if (pull) data = { state: "open", ...pull };
+      } else if (/^commits\/[a-f0-9]+\/check-runs$/.test(path)) {
+        data = { check_runs: checks[path.split("/")[1]] ?? passedChecks() };
+      } else if (/^actions\/runs\/\d+$/.test(path)) {
+        data = ciRuns[path.split("/")[2]];
+      }
       else if (/^issues\/\d+\/comments$/.test(path)) data = comments[path.split("/")[1]] ?? [{ body: `verdict: FAIL\nhead_sha: ${testHead}\n` }];
       else data = issue;
+    } else if (req.method === "POST" && /^actions\/runs\/\d+\/rerun-failed-jobs$/.test(path)) {
+      const id = path.split("/")[2];
+      retries.push(id);
+      status = rerun?.(id) ?? 201;
+    } else if (req.method === "POST" && /^issues\/\d+\/comments$/.test(path) && rejectComment?.()) {
+      res.statusCode = 422;
+      res.end(JSON.stringify({ message: "测试：评论发不出去" }));
+      return;
     } else if (req.method === "POST" && /^issues\/\d+\/comments$/.test(path)) {
       let input = "";
       for await (const chunk of req) input += chunk;
-      const thread = comments[path.split("/")[1]];
+      const thread = comments[path.split("/")[1]] ??= [];
       data = { id: 1000 + thread.length, created_at: new Date().toISOString(), body: JSON.parse(input).body };
       thread.push(data);
     } else if (req.method === "DELETE" && issue?.labels.some((l) => l.name === label)) {
-      issue.labels = issue.labels.filter((l) => l.name !== label);
-      data = issue.labels;
+      status = rejectLabelDelete?.(issue.number, label);
+      if (status) {
+        data = { message: "拒绝删除状态标签" };
+      } else {
+        issue.labels = issue.labels.filter((l) => l.name !== label);
+        data = issue.labels;
+      }
     } else if (req.method === "POST" && issue && path.endsWith("/labels")) {
       let input = "";
       for await (const chunk of req) input += chunk;
@@ -754,8 +799,8 @@ esac
       }
       data = issue.labels;
     }
-    res.writeHead(data === undefined ? 404 : 200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify(data ?? path));
+    res.writeHead(status ?? (data === undefined ? 404 : 200), { "Content-Type": "application/json" });
+    res.end(status === 201 ? "" : JSON.stringify(data ?? path));
   });
   await new Promise((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
@@ -764,7 +809,8 @@ esac
     ...process.env, PATH: `${dir}:${process.env.PATH}`, HOME: join(dir, "home"), FAKE_ORCA_STATE: fixture,
     FIXTURE_PATH: process.env.PATH, FIXTURE_PULLS: JSON.stringify([pulls]), FIXTURE_CLOSED_ISSUES: closedIssues.join(" "),
     FLOW_REPO_ID: "repo", FLOW_PROJECT: "versekit", FLOW_TASK_PREFIX: "vk", FLOW_LANES: String(lanes), FLOW_ACCEPT_MAX: String(acceptMax),
-    FLOW_STATE_DIR: dir, FLOW_LOG: flowLog, STATE_DIR: dir, RUN_FILE: join(dir, "run"),
+    FLOW_STATE_DIR: dir, FLOW_LOCK: join(dir, "orca-flow.lock"), FLOW_LOG: flowLog, STATE_DIR: dir, RUN_FILE: join(dir, "run"),
+    FIXTURE_COORDINATOR_PATH: fileURLToPath(new URL("../../../", import.meta.url)),
     GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "remote.origin.url", GIT_CONFIG_VALUE_0: "https://github.com/example/versekit.git",
     GIT_ALLOW_PROTOCOL: "file", GH_TOKEN: "fixture", AGENTCTL_API_BASE: `http://127.0.0.1:${server.address().port}`,
     CLAUDE_PROBE: "0", CODEX_BIN: "codex", AGY_BIN: "agy", IMPL_CHANNEL: "", IMPL_MODEL: "",
@@ -775,17 +821,27 @@ esac
   return {
     dir,
     labelChanges,
+    retries,
+    recordPath,
+    agentctl(args, options = {}) {
+      const { env: overrides, ...rest } = options;
+      return promisify(execFile)(process.execPath, [fileURLToPath(new URL("../../../bin/agentctl.mjs", import.meta.url)), ...args],
+        { env: { ...env, ...overrides }, timeout: 10_000, ...rest });
+    },
     updateOrca(update) {
       const state = JSON.parse(readFileSync(fixture, "utf8"));
       update(state);
       writeFileSync(fixture, JSON.stringify(state));
     },
     async voidFail(issue) {
-      return promisify(execFile)(process.execPath, ["bin/agentctl.mjs", "void", "--issue", String(issue), "--reason", "验收账号离线"], { env, timeout: 10_000 });
+      return this.agentctl(["void", "--issue", String(issue), "--reason", "验收账号离线"]);
     },
     async tick({ expectError } = {}) {
       let code = 0;
-      const tickEnv = { ...env, FIXTURE_PR_VIEWS: JSON.stringify(prViews), FIXTURE_NOTE_PAGES: JSON.stringify(notePages) };
+      const views = Object.fromEntries(pulls.map(({ number, head }) => [number, {
+        headRefName: head.ref, headRefOid: head.sha, ...prViews[number],
+      }]));
+      const tickEnv = { ...env, FIXTURE_PR_VIEWS: JSON.stringify(views), FIXTURE_NOTE_PAGES: JSON.stringify(notePages) };
       const { stdout, stderr } = await promisify(execFile)(process.execPath, [flowScript, "tick", "--json"], { env: tickEnv, timeout: 45_000 }).catch((err) => {
         code = err.code;
         return err;
@@ -869,6 +925,7 @@ export function latestVerdict() {}
 export function latestVoidedFailId() {}
 export function parseVerdict() {}
 export function voidedCommentIds() {}
+export function readFlowRecord() {}
 const [command, , role] = process.argv.slice(2);
 if (command === "claim" && role === "rework") {
   const { starts } = JSON.parse(readFileSync(process.env.FAKE_ORCA_STATE, "utf8"));
@@ -1092,10 +1149,11 @@ test("route-08(b)(d)：返工和验收按最近一次交活模型选路，包括
 });
 
 test("route-08(c)：Codex 在验收中耗尽时仍在原 head 改派，避开实际交活的 Neon", { skip: posixOnly }, async (t) => {
-  const spec = `原验收任务书\nhead_sha: ${testHead}`;
+  const spec = `目标：验收 issue #542 工单 的 PR #642（head ${testHead}）。\nhead_sha: ${testHead}`;
   const title = taskTitle("accept", 542, testHead.slice(0, 7));
   const runner = await offlineTick(t, {
     issues: [boardIssue(542, "review")], acceptMax: 1, deepSeek: ["volc"],
+    pulls: [{ number: 642, body: "Closes #542", head: { sha: testHead } }], comments: { 642: [] },
     tasks: [{ ...task("accept", title), spec }, task("impl", "vk#542 实现", "completed")],
     workers: [
       neonWorker("exhausted", "accept", 542, [LIMIT], "codex"),
@@ -1114,10 +1172,11 @@ test("route-08(c)：Codex 在验收中耗尽时仍在原 head 改派，避开实
 
 test("ACC-harness-route-09：12-08 火山额度报错按 +0800 写冷却，在原 head 改派独立验收", { skip: posixOnly }, async (t) => {
   const issue = 549;
-  const spec = `原验收任务书\nhead_sha: ${testHead}`;
+  const spec = `目标：验收 issue #549 工单 的 PR #649（head ${testHead}）。\nhead_sha: ${testHead}`;
   const title = taskTitle("accept", issue, testHead.slice(0, 7));
   const runner = await offlineTick(t, {
     issues: [boardIssue(issue, "review")], acceptMax: 1, deepSeek: ["volc", "qwen"],
+    pulls: [{ number: 649, body: "Closes #549", head: { sha: testHead } }], comments: { 649: [] },
     tasks: [{ ...task("accept", title), spec }, task("impl", taskTitle("impl", issue), "completed")],
     workers: [
       neonWorker("volc-limit", "accept", issue, [
@@ -1151,9 +1210,12 @@ test("ACC-harness-route-09：千问两种额度报错都改派，无法解析恢
   ];
   const runner = await offlineTick(t, {
     issues: cases.map(({ issue }) => boardIssue(issue, "review")), acceptMax: cases.length,
+    pulls: cases.map(({ issue }) => ({ number: issue + 100, body: `Closes #${issue}`, head: { sha: testHead } })),
+    comments: Object.fromEntries(cases.map(({ issue }) => [issue + 100, []])),
     tasks: cases.map(({ issue, id }) => ({
       ...task(id, taskTitle("accept", issue, testHead.slice(0, 7))),
-      display_name: `#${issue} 验收（opencode/deepseek-v4.1-flash-1017）`, spec: "原验收任务书",
+      display_name: `#${issue} 验收（opencode/deepseek-v4.1-flash-1017）`,
+      spec: `目标：验收 issue #${issue} 工单 的 PR #${issue + 100}（head ${testHead}）。`,
     })),
     workers: cases.map(({ issue, id, notice }) => neonWorker(id, id, issue, [notice, "❯"], "opencode")),
   });
@@ -1228,11 +1290,12 @@ test("route-08(c)：实现、返工、验收的 Neon 额度用完，同一轮在
   const original = [
     { ...task("impl", "vk#501 实现"), spec: "原实现任务书", deps: "[]" },
     { ...task("rework", "vk#502 返工 r1"), spec: "原返工任务书", deps: [] },
-    { ...task("accept", `vk#503 验收 ${testHead.slice(0, 7)}`), spec: `原验收任务书\nhead_sha: ${testHead}`, deps: ["task_x"] },
+    { ...task("accept", `vk#503 验收 ${testHead.slice(0, 7)}`), spec: `目标：验收 issue #503 工单 的 PR #603（head ${testHead}）。\nhead_sha: ${testHead}`, deps: ["task_x"] },
   ];
   const limit = ["Individual quota reached for this model.", "Resets in 91h36m40s"];
   const runner = await offlineTick(t, {
     issues: [boardIssue(501, "doing"), boardIssue(502, "doing"), boardIssue(503, "review"), boardIssue(504, "review")],
+    pulls: [{ number: 603, body: "Closes #503", head: { sha: testHead } }], comments: { 603: [] },
     tasks: [...original, task("task_x", "vk#503 实现", "completed"), task("healthy", "vk#504 验收 bbbbbbb")],
     workers: [
       neonWorker("d1", "impl", 501, limit), neonWorker("d2", "rework", 502, limit),
@@ -1728,6 +1791,12 @@ test("ACC-harness-orca-25：已有完成回执或当前 head 判定时交协调�
         } },
         stopModes: completed ? { "start-1": "completed" } : {}, unknownStarts: { 1280: ["state"] }, acceptMax: 1,
       });
+      if (voided) {
+        const path = runner.recordPath(1280);
+        const record = JSON.parse(readFileSync(path, "utf8"));
+        record.voids = [{ pull: 1316, comment: "1" }];
+        writeFileSync(path, JSON.stringify(record));
+      }
       const { starts, stops, report, tasks } = await runner.tick();
       assert.equal(starts.length, voided ? 2 : 1);
       assert.deepEqual(stops, ["start-1"]);
@@ -1857,4 +1926,289 @@ test("ACC-harness-orca-27：同轮认出已停下后仍先核对当前 head 的�
   assert.deepEqual(shows, ["start-1"]);
   assert.deepEqual(report.dispatched, []);
   assert.match(report.needsCoordinator[0].body, /已有完成回执或当前 head 的验收判定/);
+});
+
+test("ACC-harness-orca-28：重复失败挡住强制迁移和两种认领，新做法只用一次", { skip: posixOnly }, async (t) => {
+  const issue = boardIssue(1357, "changes");
+  const pull = { number: 1362, body: "Closes #1357", head: { ref: "issue-1357", sha: testHead } };
+  const result = (id, details) => ({
+    id, created_at: `2026-12-${id}T00:00:00Z`, html_url: `https://example.test/#issuecomment-${id}`,
+    body: `verdict: FAIL\nhead_sha: ${testHead}\n${details}`,
+  });
+  const comments = {
+    1357: [{ body: "## 协调器裁定\n根因：样本\n新做法：改输入" }],
+    1362: [
+      result(10, "failed:\n  - id: ACC-harness-route-06"),
+      result(11, "failed:\n  - id: ci-check"),
+      result(12, "failed:\n  - id: scope-check"),
+      { ...result(13, "failed:\n  - id: merge-conflict"), body: `<!-- agent-merge-conflict -->\n\`\`\`yaml\nverdict: FAIL\nhead_sha: ${testHead}\n\`\`\`` },
+      result(14, "acceptance:\n  ACC-harness-route-06: fail"),
+      { id: 15, body: "<!-- agent-verdict-void -->\nvoids: 10" },
+    ],
+  };
+  let deleteError;
+  const runner = await offlineTick(t, {
+    issues: [issue], pulls: [pull], comments, lanes: 1,
+    rejectLabelDelete: (number, label) => number === 1357 && label === "s:changes" ? deleteError : undefined,
+  });
+  const set = (to) => runner.agentctl(["set", "--issue", "1357", "--to", to, "--force"]);
+  for (const to of ["changes", "doing"]) await assert.rejects(set(to), /ACC-harness-route-06 连续两次/);
+  assert.deepEqual(issue.labels, [{ name: "s:changes" }]);
+  const stopped = await runner.tick();
+  assert.deepEqual(stopped.starts, []);
+  assert.deepEqual(issue.labels.map(({ name }) => name), ["s:blocked", "hold:human"]);
+  assert.match(comments[1357].at(-1).body, /ACC-harness-route-06.*issuecomment-14.*issuecomment-10/);
+
+  const register = ["new-approach", "--issue", "1357", "--cause", "原判断比较短引用", "--approach", "匹配完整编号"];
+  await assert.rejects(runner.agentctl(register, { cwd: runner.dir }), /只能在 Orca 协调器/);
+  await assert.rejects(runner.agentctl([...register.slice(0, -1), "   "]), /非空/);
+  await runner.agentctl(register);
+  const record = () => JSON.parse(readFileSync(runner.recordPath(1357), "utf8"));
+  assert.deepEqual(record().approaches[0].comments, ["14", "10"]);
+  assert.equal(record().approaches[0].head, testHead);
+  assert.match(comments[1357].at(-1).body, /根因：原判断比较短引用[\s\S]*新做法：匹配完整编号/);
+  issue.labels = [{ name: "s:blocked" }];
+  await set("changes");
+  assert.equal(record().approaches[0].usedAt, undefined);
+  // 非质量失败夹在两次口径失败中间，先作废一条验证旧评论可指定且轮次回落。
+  await runner.agentctl(["void", "--issue", "1357", "--comment", "11", "--reason", "CI 外部故障"]);
+  await runner.agentctl(["void", "--issue", "1357", "--comment", "12", "--reason", "范围检查结果过时"]);
+  assert.deepEqual(record().voids.map(({ comment }) => comment), ["11", "12"]);
+  await set("changes");
+  const writesBefore = runner.labelChanges.length;
+  for (const status of [403, 503]) {
+    deleteError = status;
+    for (const run of [() => set("doing"), () => runner.agentctl(["claim", "--role", "rework"])]) {
+      await assert.rejects(run(), new RegExp(`${status} DELETE.*s%3Achanges`));
+      assert.equal(runner.labelChanges.length, writesBefore);
+      assert.deepEqual(issue.labels, [{ name: "s:changes" }]);
+      assert.equal(record().approaches[0].usedAt, undefined);
+    }
+  }
+  deleteError = undefined;
+  const dispatched = await runner.tick();
+  assert.equal(dispatched.report.dispatched[0]?.kind, "rework");
+  assert.ok(record().approaches[0].usedAt);
+
+  issue.labels = [{ name: "s:ready" }];
+  const ready = JSON.parse((await runner.agentctl(["claim", "--role", "engineer", "--json"])).stdout);
+  assert.equal(ready.claimed, null);
+  assert.deepEqual(issue.labels.map(({ name }) => name), ["s:blocked", "hold:human"]);
+  await assert.rejects(runner.agentctl(register), /已用过同一个/);
+});
+
+test("ACC-harness-orca-29：冻结首次认领的编号，跨重启挡住认领、派验收和合并", { skip: posixOnly }, async (t) => {
+  const issue = boardIssue(1357, "ready");
+  const other = boardIssue(1358, "triage");
+  const pulls = [];
+  const comments = { 1362: [] };
+  const runner = await offlineTick(t, { issues: [issue, other], pulls, comments, lanes: 1, acceptMax: 1 });
+  const first = await runner.tick();
+  assert.equal(first.report.dispatched[0]?.kind, "impl");
+  const record = (number) => JSON.parse(readFileSync(runner.recordPath(number), "utf8"));
+  assert.deepEqual(record(1357).baseline.ids, ["ACC-harness-route-06"]);
+  await runner.agentctl(["set", "--issue", "1358", "--to", "doing", "--force"]);
+  assert.deepEqual(record(1358).baseline.ids, ["ACC-harness-route-06"]);
+  other.labels = [{ name: "s:triage" }];
+
+  const original = issue.body;
+  issue.labels = [{ name: "s:ready" }];
+  issue.body = original.replace("验收口径", "改写标题");
+  const preview = await runner.agentctl(["claim", "--role", "engineer", "--dry-run", "--json"]);
+  assert.equal(JSON.parse(preview.stdout).wouldClaim[0].number, 1357);
+  issue.body = original.replace("ACC-harness-route-06", "ACC-harness-orca-29");
+  const command = ["claim", "--role", "engineer", "--json"];
+  const drift = await runner.agentctl(command);
+  assert.equal(JSON.parse(drift.stdout).claimed, null);
+  assert.match(drift.stderr, /新增 ACC-harness-orca-29，删除 ACC-harness-route-06/);
+  assert.doesNotMatch((await runner.agentctl(command)).stderr, /口径基线/);
+  await assert.rejects(runner.agentctl(["set", "--issue", "1357", "--to", "doing", "--force"]), /口径基线有差异/);
+  pulls.push({ number: 1362, body: "Closes #1357", head: { ref: "issue-1357", sha: testHead } });
+
+  issue.labels = [{ name: "s:changes" }];
+  const rework = await runner.agentctl(["claim", "--role", "rework", "--json"]);
+  assert.match(JSON.parse(rework.stdout).skipped[0].why, /口径基线有差异/);
+  issue.labels = [{ name: "s:review" }];
+  assert.deepEqual((await runner.tick()).report.dispatched, []);
+  comments[1362].push({ id: 20, body: `verdict: PASS\nhead_sha: ${testHead}\nacceptance:\n  ACC-harness-orca-29: pass` });
+  const { stdout } = await runner.agentctl(["merge", "--pending", "--json"]);
+  assert.match(JSON.parse(stdout).results[0].problems[0], /口径基线有差异/);
+  assert.deepEqual(issue.labels, [{ name: "s:review" }]);
+  assert.deepEqual(record(1357).baseline.ids, ["ACC-harness-route-06"]);
+
+  await assert.rejects(runner.agentctl(["scope-accept", "--issue", "1357", "--reason", " "]), /非空/);
+  await runner.agentctl(["scope-accept", "--issue", "1357", "--reason", "修正引用编号"]);
+  assert.deepEqual(record(1357).scopeChanges.map(({ added, removed, reason }) => ({ added, removed, reason })),
+    [{ added: ["ACC-harness-orca-29"], removed: ["ACC-harness-route-06"], reason: "修正引用编号" }]);
+  assert.match(comments[1357].at(-1).body, /修正引用编号/);
+});
+
+test("ACC-harness-orca-29：升级时已冻结的单用 scope-accept 补记基线，不解冻也不消耗许可", { skip: posixOnly }, async (t) => {
+  const frozen = boardIssue(1332, "blocked");
+  frozen.labels.push({ name: "hold:human" });
+  const unreviewed = boardIssue(1333, "blocked");
+  unreviewed.labels.push({ name: "hold:human" });
+  const issues = [frozen, unreviewed];
+  const pulls = [{ number: 1348, body: "Closes #1332", head: { ref: "issue-1332", sha: testHead } }];
+  const comments = { 1348: [{ id: 20, body: `verdict: FAIL\nhead_sha: ${testHead}` }] };
+  let down = true;
+  const runner = await offlineTick(t, { issues, pulls, comments, seedBaselines: false, lanes: 0, acceptMax: 0, rejectComment: () => down });
+  const accept = (number) => runner.agentctl(["scope-accept", "--issue", String(number), "--reason", "升级时漏记"]);
+  const record = () => JSON.parse(readFileSync(runner.recordPath(1332), "utf8"));
+
+  const labels = frozen.labels;
+  for (const state of ["review", "changes", "blocked"]) {
+    frozen.labels = boardIssue(1332, state).labels;
+    await assert.rejects(accept(1332), /没有冻结/);
+    assert.equal(existsSync(runner.recordPath(1332)), false);
+  }
+  frozen.labels = labels;
+  await assert.rejects(accept(1333), /没有有效的验收结论/);
+  const verdict = comments[1348][0].body;
+  comments[1348][0].body = "verdict: FAIL";
+  await assert.rejects(accept(1332), /没有有效的验收结论/);
+  comments[1348][0].body = verdict;
+  const body = frozen.body;
+  frozen.body = "没有编号";
+  await assert.rejects(accept(1332), /没有口径编号/);
+  frozen.body = body;
+
+  await assert.rejects(accept(1332), /裁定评论没发出去/);
+  assert.deepEqual(record().baseline.ids, ["ACC-harness-route-06"]);
+  assert.equal(record().scopeChanges[0].previous, null);
+  down = false;
+  frozen.body += "\n- [ACC-harness-route-08]";
+  assert.match((await accept(1332)).stdout, /正文又有新差异/);
+  assert.deepEqual(record().baseline.ids, ["ACC-harness-route-06"]);
+  assert.doesNotMatch(comments[1332].at(-1).body, /route-08/);
+  frozen.body = body;
+  assert.equal(record().scopeChanges.length, 1);
+  assert.match(comments[1332].at(-1).body, /原来缺失.*ACC-harness-route-06[\s\S]*升级时漏记/);
+  await assert.rejects(accept(1332), /没有口径差异/);
+  assert.equal(comments[1332].length, 1);
+  assert.equal(record().approaches, undefined);
+  assert.deepEqual(frozen.labels.map(({ name }) => name), ["s:blocked", "hold:human"]);
+});
+
+test("ACC-harness-orca-28/29：scope-init 一次补记在途基线和历史作废", { skip: posixOnly }, async (t) => {
+  const issues = ["doing", "review", "accept", "changes", "ready", "blocked"].map((state, i) => boardIssue(i + 1, state));
+  const head = testHead;
+  const pulls = [{ number: 101, body: "Closes #2", head: { ref: "issue-2", sha: head } }];
+  const comments = { 101: [
+    { id: 20, body: `verdict: FAIL\nhead_sha: ${head}` },
+    { id: 21, body: "<!-- agent-verdict-void -->\nvoids: 20" },
+  ] };
+  const runner = await offlineTick(t, { issues, pulls, comments, seedBaselines: false, lanes: 0, acceptMax: 1 });
+  assert.deepEqual((await runner.tick()).report.dispatched, []);
+  writeFileSync(runner.recordPath(3), JSON.stringify({ version: 1, baseline: { ids: ["ACC-kept"], source: "首次开工" } }));
+  await runner.agentctl(["scope-init"]);
+  await assert.rejects(runner.agentctl(["scope-init"]), /已完成过一次/);
+  const record = (number) => JSON.parse(readFileSync(runner.recordPath(number), "utf8"));
+  for (const number of [1, 2, 4]) assert.equal(record(number).baseline.source, "升级前在途");
+  assert.deepEqual(record(3).baseline.ids, ["ACC-kept"]);
+  for (const number of [5, 6]) assert.equal(existsSync(runner.recordPath(number)), false);
+  assert.deepEqual(record(2).voids.map(({ comment }) => comment), ["20"]);
+  assert.equal((await runner.tick()).report.dispatched[0]?.issue, 2);
+});
+
+function failedCi(number, head = testHead, conclusion = "failure") {
+  const id = String(number + 1000);
+  const checks = passedChecks();
+  Object.assign(checks[1], { conclusion, app: { slug: "github-actions" }, details_url: `https://github.com/example/versekit/actions/runs/${id}/job/7` });
+  return { checks, id, run: {
+    id: Number(id), path: ".github/workflows/ci.yml", repository: { full_name: "example/versekit" },
+    head_sha: head, pull_requests: [{ number }], status: "completed", run_attempt: 1,
+  } };
+}
+
+test("ACC-harness-orca-30：检查未齐不占槽位，首轮红灯等待重跑，第二轮红灯才派验收", { skip: posixOnly }, async (t) => {
+  const issues = [1357, 1358].map((number) => boardIssue(number, "review"));
+  const secondHead = "b".repeat(40);
+  const pulls = issues.map(({ number }, i) => ({
+    number: number + 100, body: `Closes #${number}`, head: { ref: `issue-${number}`, sha: i ? secondHead : testHead },
+  }));
+  const ci = failedCi(1457, testHead, "cancelled");
+  const checks = { [testHead]: ci.checks.slice(0, -1), [secondHead]: passedChecks() };
+  const runner = await offlineTick(t, {
+    issues, pulls, comments: { 1457: [], 1458: [] }, checks, ciRuns: { [ci.id]: ci.run }, lanes: 0, acceptMax: 1,
+  });
+  const first = await runner.tick();
+  assert.deepEqual(first.report.dispatched.map(({ issue }) => issue), [1358]);
+  assert.deepEqual(runner.retries, []);
+  assert.match(first.log, /#1357.*design .*缺失/);
+  const path = runner.recordPath(1357);
+  const record = JSON.parse(readFileSync(path, "utf8"));
+  for (const wait of Object.values(record.ci.waits)) wait.since = Date.now() - 31 * 60 * 1000;
+  writeFileSync(path, JSON.stringify(record));
+  runner.updateOrca((state) => {
+    state.workers[0].dispatchStatus = "completed";
+    state.workers[0].terminalState = "released";
+    state.tasks[0].status = "completed";
+  });
+  const overdue = await runner.tick();
+  assert.equal(overdue.report.needsCoordinator.length, 1);
+  assert.match(overdue.report.needsCoordinator[0].body, /设计|design.*已等 30 分钟/);
+  assert.deepEqual((await runner.tick()).report.needsCoordinator, []);
+
+  checks[testHead] = ci.checks;
+  assert.deepEqual((await runner.tick()).report.dispatched, []);
+  assert.deepEqual(runner.retries, [ci.id]);
+  assert.deepEqual((await runner.tick()).report.dispatched, []);
+  assert.deepEqual(runner.retries, [ci.id], "GitHub 接受但 attempt 未更新不能重复重跑");
+  Object.assign(ci.run, { run_attempt: 2, status: "in_progress" });
+  assert.deepEqual((await runner.tick()).report.dispatched, []);
+  ci.run.status = "completed";
+  const final = await runner.tick();
+  assert.deepEqual(final.report.dispatched.map(({ issue }) => issue), [1357]);
+  assert.match(final.tasks.at(-1).spec, /round: 1/);
+  assert.deepEqual(runner.retries, [ci.id]);
+});
+
+test("ACC-harness-orca-30：请求失败确认 attempt 后下轮再试，三轮失败冻结", { skip: posixOnly }, async (t) => {
+  const issue = boardIssue(1357, "review");
+  const ci = failedCi(1457);
+  const runner = await offlineTick(t, {
+    issues: [issue],
+    pulls: [{ number: 1457, body: "Closes #1357", head: { ref: "issue-1357", sha: testHead } }],
+    comments: { 1457: [] }, checks: { [testHead]: ci.checks }, ciRuns: { [ci.id]: ci.run },
+    rerun: () => 503, lanes: 0, acceptMax: 1,
+  });
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const { report } = await runner.tick();
+    assert.equal(runner.retries.length, attempt);
+    assert.deepEqual(report.dispatched, []);
+    assert.equal(report.needsCoordinator.length, attempt === 3 ? 1 : 0);
+  }
+  assert.deepEqual(issue.labels.map(({ name }) => name), ["s:review", "hold:human"]);
+  assert.deepEqual((await runner.tick()).report.needsCoordinator, []);
+  assert.equal(runner.retries.length, 3);
+});
+
+test("ACC-harness-orca-30：重跑请求报错但 attempt 已增加时继续等，并排除不匹配的 run", { skip: posixOnly }, async (t) => {
+  const numbers = [1400, 1401, 1402, 1403];
+  const heads = ["a", "b", "c", "d"].map((char) => char.repeat(40));
+  const pulls = numbers.map((number, i) => ({
+    number: number + 100, body: `Closes #${number}`, head: { ref: `issue-${number}`, sha: heads[i] },
+  }));
+  const ci = pulls.map(({ number, head }) => failedCi(number, head.sha));
+  ci[1].run.repository.full_name = "example/other";
+  ci[2].run.pull_requests[0].number = 1;
+  ci[3].run.head_sha = heads[0];
+  const runner = await offlineTick(t, {
+    issues: numbers.map((number) => boardIssue(number, "review")), pulls,
+    comments: Object.fromEntries(pulls.map(({ number }) => [number, []])),
+    checks: Object.fromEntries(ci.map(({ checks }, i) => [heads[i], checks])),
+    ciRuns: Object.fromEntries(ci.map(({ id, run }) => [id, run])),
+    lanes: 0, acceptMax: 4,
+    rerun() {
+      Object.assign(ci[0].run, { run_attempt: 2, status: "queued" });
+      return 503;
+    },
+  });
+  assert.deepEqual((await runner.tick()).report.dispatched.map(({ issue }) => issue), numbers.slice(1));
+  assert.deepEqual(runner.retries, [ci[0].id]);
+  assert.deepEqual((await runner.tick()).report.dispatched, []);
+  ci[0].run.status = "completed";
+  assert.deepEqual((await runner.tick()).report.dispatched.map(({ issue }) => issue), [1400]);
+  assert.deepEqual(runner.retries, [ci[0].id]);
 });

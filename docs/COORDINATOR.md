@@ -100,6 +100,13 @@ orca orchestration worker-stop --dispatch <id> --json      # 有额度报错这�
 人做的决定必须落成 issue 评论或口径修改——worker 重新派工时只看得到 issue，看不到聊天。
 铁律：空等和超时是 checkpoint，不是失败；只有正证据（`exited`）才能 stop / abandon。
 
+控制返工（所有者 2026-12-27，由派工程序强制，见 ACC-harness-orca-28 到 30）：
+
+- 同一条口径连续两次没过就停。用 `node bin/agentctl.mjs new-approach --issue N --cause "根因" --approach "新做法"` 登记一次返工。若已经冻结，协调器核对后解除 `hold:human`，把工单拨回原派工状态。成功进入 `s:doing` 时用掉登记，原有三轮封顶继续生效。
+- 开工后冻结正文里的 ACC 编号。中途发现的问题另开单。确需调整时，编辑正文后用 `node bin/agentctl.mjs scope-accept --issue N --reason "理由"` 记录调整。已验收过但缺基线的单，也用它补记。差异出现时，认领、派验收和合并会停下。
+- CI 跑完再派验收。当前 PR 的 `ci.yml` 首轮失败或取消时，用协调器现有权限重跑失败部分。重跑后仍失败，照常派验收，由验收写明失败。请求连续三轮失败时加 `hold:human`，必需检查等过 30 分钟会提醒协调器。合并仍要求必需检查全绿。
+- 升级后在协调器 worktree 根目录运行一次 `node bin/agentctl.mjs scope-init`，补记在途工单的基线和已打开 PR 的历史作废。之后用 `node bin/agentctl.mjs void --issue N --reason "原因"` 作废最新 FAIL，或加 `--comment 编号` 指定早一条。上述四个裁定命令仅限协调器 worktree。记录在 `orca-flow.lock` 同目录的 `issue-flow/`，每单一个 JSON 文件，GitHub 评论用于展示。
+
 ## 4. 人说「不满意」——翻译成动作
 
 人说的话是模糊的，你的职责是**问到能落成下表某一行为止**，然后执行并复述。
@@ -107,7 +114,7 @@ orca orchestration worker-stop --dispatch <id> --json      # 有额度报错这�
 | 人的意思 | 动作 |
 |---|---|
 | 某个 PR 做得不对（有具体差距） | `node bin/agentctl.mjs reject --issue N --item ACC-xxx --expected … --observed … --repro …`；回原 PR 同一分支，3 轮封顶 |
-| 差距不在 ACC 里（口径没写到） | 先改 issue 口径（补 ACC id），再 reject；**条目外的"我觉得"不能阻塞合并** |
+| 差距不在本单 ACC 里（口径没写到） | 另开单；确需调整本单时，由协调器编辑正文并运行 `scope-accept` 后再处理 |
 | 方向错了、这个 issue 不该做 | 关 issue 并写明原因；必要时开新 issue |
 | 先停一下 | 加 `hold:human`；**不要手改 `s:*`**（会被下一轮覆盖） |
 | 想看现在做成什么样 | 告诉人在哪个 worktree、用 8787 端口起 `npm run serve`；不要替人审美 |

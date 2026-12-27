@@ -542,6 +542,16 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       `<div class="more-pop">${clean.join("")}</div></details>`;
   }
 
+  /** 平台行的发布时间（ACC-work-time-01）：暂停中照写；过了点的只写原定时间，不说还会在那时发。 */
+  function rowTime(p, stopped, prefix = "") {
+    const at = planAt(p);
+    const tail = stopped ? " · 暂停中" : "";
+    if (at == null) return `还没定时间${tail}`;
+    // 过点的待确认稿读出来时已经顺延，原定时间在 originalAt。
+    const past = stopped ? [p.originalAt, at].find((t) => t != null && t <= Date.now()) : null;
+    return past != null ? `原定 ${esc(when(past).text)}${tail}` : `${prefix}${esc(when(at).text)} 发${tail}`;
+  }
+
   /** 一行一个平台（方案 C）。 */
   function platformRowsSection(work, enTitle) {
     const entries = allEntries(work);
@@ -592,15 +602,14 @@ details.hist[open] summary::before{transform:rotate(90deg)}
         actsHtml = editBtn +
           moreMenu([openDetItem, `<button class="more-item" type="button" data-skip-pub="${esc(p.id)}">不发</button>`], `更多：${name}`);
       } else if (p.state === "pending_confirm") {
-        const w = when(planAt(p));
-        const late = p.shifted && !missed ? `（原定${esc(when(p.originalAt).text)}，已顺延）` : "";
+        // 暂停中原定时间已过时，时间格本身就是原定时间，不再带顺延说明。
+        const late = p.shifted && !missed && !(stopped && p.originalAt <= Date.now()) ? `（原定${esc(when(p.originalAt).text)}，已顺延）` : "";
         const vis = directPublicPlatform(p) ? " · 公开发布" : "";
-        const tm = stopped ? "暂停中" : planAt(p) != null ? `${esc(w.text)} 发` : "还没定时间";
-        statusHtml = `<span class="say wait"><i class="dot wait"></i>${tm}${late}${vis}</span>`;
+        statusHtml = `<span class="say wait"><i class="dot wait"></i>${rowTime(p, stopped)}${late}${vis}</span>`;
         actsHtml = editBtn +
           moreMenu([openDetItem, `<button class="more-item" type="button" data-skip-pub="${esc(p.id)}">不发</button>`], `更多：${name}`);
       } else if (p.state === "queued") {
-        const tm = sendingNow(p) ? "正在发" : stopped ? "暂停中" : `已确认 · ${esc(when(p.scheduledAt).text)} 发`;
+        const tm = !stopped && sendingNow(p) ? "正在发" : rowTime(p, stopped, "已确认 · ");
         statusHtml = `<span class="say">${tm}</span>`;
         actsHtml = (isEditable(p) ? editBtn : "") +
           moreMenu([openDetItem, `<button class="more-item" type="button" data-withdraw="${esc(p.id)}">不发了</button>`], `更多：${name}`);

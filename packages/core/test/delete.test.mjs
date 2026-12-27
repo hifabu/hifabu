@@ -869,6 +869,14 @@ test("ACC-delete-05 成片确认和先不发的各出口保留原结果，只附
   const skip = ({ cutId }, args) => handlers["publish.skip"]({ cutId, ...args });
   const unset = (f) => f.draft("xiaohongshu", { timeSource: "system", at });
   const marks = ({ cutId }) => store.confirmChoice({ cutId, now }).seen;
+  const approveSeen = (_fixture, args) => handlers["publish.approve"](args);
+  const tiktokDraft = (f) => { f.tiktokId = f.draft("tiktok-api", { mode: "draft" }); };
+  const tiktokSeen = (f) => store.confirmChoice({ publishId: f.tiktokId, now }).seen;
+  const tiktokRefusal = "TikTok 官方接口的平台稿要在该条填写设置并单独确认";
+  const checkTikTokRefusal = (e) => {
+    assert.equal(e.message, `${tiktokRefusal}。${e.deleted[0].reason}`);
+    assert.deepEqual(Object.keys(e), ["deleted"]);
+  };
   const cases = [
     { name: "确认", action: approve, setup: (f) => f.draft("xiaohongshu"), check: (r) => assert.equal(r.approved.length, 1) },
     { name: "按选定时间确认", action: approve, setup: unset, args: (f) => ({ seen: marks(f), at }), check: (r) => assert.equal(r.approved[0].scheduledAt, at) },
@@ -884,6 +892,17 @@ test("ACC-delete-05 成片确认和先不发的各出口保留原结果，只附
     { name: "缺平台设置", action: approve, setup: (f) => f.draft("tiktok-api"), error: undefined, check: (e) => assert.match(e.message, /先选隐私级别/) },
     { name: "只剩单独确认的稿", action: approve, setup: (f) => f.draft("tiktok-api", { mode: "draft" }), error: undefined,
       check: (e) => assert.match(e.hint, /--publish/) },
+    { name: "只传 seen 点名 TikTok 官方接口稿", action: approveSeen, setup: tiktokDraft,
+      args: (f) => ({ seen: tiktokSeen(f) }), error: undefined, check: checkTikTokRefusal },
+    { name: "同时传 cutId 和 TikTok 官方接口稿的 seen", action: approveSeen, setup: tiktokDraft,
+      args: (f) => ({ cutId: f.cutId, seen: tiktokSeen(f) }), error: undefined, check: checkTikTokRefusal },
+    { name: "seen 同时点名普通稿和 TikTok 官方接口稿", action: approveSeen, setup: (f) => {
+      tiktokDraft(f);
+      f.draft("xiaohongshu");
+    }, args: (f) => ({ seen: [...marks(f), ...tiktokSeen(f)] }), error: undefined, check: checkTikTokRefusal },
+    { name: "没有删除稿时 TikTok 官方接口稿的拒绝原样返回", action: approveSeen, setup: tiktokDraft,
+      args: (f) => ({ seen: tiktokSeen(f) }), error: undefined, include: false, noDeletion: true,
+      check: (e) => { assert.equal(e.message, tiktokRefusal); assert.deepEqual(Object.keys(e), []); } },
     { name: "没可确认的稿", action: approve, error: "publish_deleted", check: (e) => assert.match(e.message, /没有等确认/) },
     { name: "还没选时间", action: approve, setup: unset, error: "time_not_chosen", check: (e) => assert.ok(e.choice.at > now) },
     { name: "选了过去的时间", action: approve, setup: unset, args: (f) => ({ seen: marks(f), at: now - 1 }),
@@ -939,7 +958,7 @@ test("ACC-delete-05 成片确认和先不发的各出口保留原结果，只附
     f.id = f.draft("bilibili");
     const unrelated = f.draft("youtube", { cut: 2 });
     if (entry.whole) remove({ workId: f.workId });
-    else {
+    else if (!entry.noDeletion) {
       remove({ publishId: f.id });
       remove({ publishId: unrelated });
     }

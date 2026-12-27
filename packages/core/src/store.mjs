@@ -4687,7 +4687,7 @@ function approveBatchRows({ cut, all, scope, deleted, when, seen, at, missingClo
   const batch = seen ? ready.filter((r) => named.has(r.id) || r.state === "pending_confirm") : ready;
   let shown = new Map();
   if (seen) {
-    if (perItem.some((p) => named.has(p.publishId))) fail("TikTok 官方接口的平台稿要在该条填写设置并单独确认");
+    if (perItem.some((p) => named.has(p.publishId))) refuseBatch("TikTok 官方接口的平台稿要在该条填写设置并单独确认");
     // 看的时候能排、现在被占的，整批都不确认（ACC-user-time-02）。
     const taken = batch.filter((r) => heldNow(r, now)).map((row) => [row, approvalSlot(row, now, false).block]);
     pendingMarks.push(...taken);

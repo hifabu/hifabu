@@ -16,6 +16,7 @@ import { readStateFile, retryFile } from "./atomic-file.mjs";
 import { closeSync, createReadStream, createWriteStream, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { BlockList, isIP } from "node:net";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
 import { emit, open, paths } from "./index.mjs";
@@ -30,12 +31,14 @@ export const LINES = [
     key: "cn",
     label: "国内平台看到",
     // 请求里不带任何账号或个人信息：只是一个 GET，返回自己的出口 IP。
-    echo: "https://myip.ipip.net/json",
+    echo: "https://api.bilibili.com/x/web-interface/zone",
+    backups: ["https://myip.ipip.net/json", "https://ip.3322.net"],
   },
   {
     key: "intl",
     label: "海外平台看到",
-    echo: "https://api.ipify.org?format=json",
+    echo: "https://icanhazip.com",
+    backups: ["https://api.ipify.org?format=json", "https://checkip.amazonaws.com"],
   },
 ];
 
@@ -167,11 +170,16 @@ export function openMmdb(buf) {
 
 /** "1.2.3.4" / "2001:db8::1" → 字节；不合法返回 null。 */
 export function ipBytes(ip) {
-  const text = String(ip ?? "").trim();
+  let text = String(ip ?? "").trim();
   const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(text);
   if (v4) {
     const parts = v4.slice(1).map(Number);
     return parts.every((n) => n <= 255) ? Uint8Array.from(parts) : null;
+  }
+  if (isIP(text) === 6 && text.includes(".")) {
+    const tail = text.lastIndexOf(":") + 1;
+    const [a, b, c, d] = text.slice(tail).split(".").map(Number);
+    text = `${text.slice(0, tail)}${(a * 256 + b).toString(16)}:${(c * 256 + d).toString(16)}`;
   }
   if (!/^[0-9a-fA-F:.]+$/.test(text) || !text.includes(":")) return null;
   const [head, tail = null] = text.split("::");
@@ -263,24 +271,53 @@ export const placeText = (line) => (line?.country ? (line.city ? `${line.country
 
 // ---------------------------------------------------------------- 探测
 
-/** 从回显页的文字里取出第一个 IP（JSON 或纯文本都行）。 */
-export function ipFromEcho(text) {
-  const s = String(text ?? "");
-  const v4 = /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/.exec(s)?.[0];
-  if (v4) return v4;
-  return (s.match(/[0-9a-fA-F:]{3,45}/g) ?? []).find((t) => t.includes(":") && ipBytes(t)) ?? null;
+const specialIpv4 = new BlockList();
+for (const [address, prefix] of [
+  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16],
+  ["172.16.0.0", 12], ["192.0.0.0", 24], ["192.0.2.0", 24], ["192.88.99.0", 24], ["192.168.0.0", 16],
+  ["198.18.0.0", 15], ["198.51.100.0", 24], ["203.0.113.0", 24], ["224.0.0.0", 3],
+]) specialIpv4.addSubnet(address, prefix);
+const globalIpv6 = new BlockList();
+globalIpv6.addSubnet("2000::", 3, "ipv6");
+const specialIpv6 = new BlockList();
+for (const [address, prefix] of [["2001::", 23], ["2001:db8::", 32], ["2002::", 16], ["3fff::", 20]]) {
+  specialIpv6.addSubnet(address, prefix, "ipv6");
 }
 
-/** 默认的取页面文字：用探测专用的 Chrome 打开回显地址（和账号浏览器同一个系统代理设置）。 */
+const jsonEcho = new Map([
+  [LINES[0].echo, (body) => body?.code === 0 ? body.data?.addr : null],
+  [LINES[0].backups[0], (body) => body?.ret === "ok" ? body.data?.ip : null],
+  [LINES[1].backups[0], (body) => body?.ip],
+]);
+
+/** 回显必须是整个纯文本 IP 或各地址约定的 JSON 字段。 */
+export function ipFromEcho(text, url) {
+  const readIp = jsonEcho.get(url);
+  let value = text;
+  if (readIp) {
+    try {
+      value = readIp(JSON.parse(text));
+    } catch {
+      return null;
+    }
+  }
+  if (typeof value !== "string") return null;
+  const ip = value.trim();
+  if (ip.includes("%")) return null;
+  const family = isIP(ip);
+  if (family === 4 && !specialIpv4.check(ip)) return ip;
+  if (family === 6 && globalIpv6.check(ip, "ipv6") && !specialIpv6.check(ip, "ipv6")) return ip;
+  return null;
+}
+
+/** 用探测专用的 Chrome 读回显正文，继承账号浏览器默认的系统代理。 */
 export async function browserPageText(url) {
   const driver = await import("../../driver-browser/src/index.mjs");
-  const tab = await driver.openAccount({ accountId: "egress-probe", headless: true });
+  const browser = await driver.openProbeBrowser();
   try {
-    await tab.goto(url, { waitUntil: "domcontentloaded", timeout: 10e3 });
-    const { result } = await tab.send("Runtime.evaluate", { expression: "document.body?.innerText", returnByValue: true }, 5e3);
-    return result?.value;
+    return await browser.getText(url);
   } finally {
-    await tab.close();
+    await browser.close();
   }
 }
 
@@ -290,30 +327,114 @@ export const setPageText = (fn) => {
   pageText = fn ?? browserPageText;
 };
 
-/**
- * 两条线路各探测一次。一条失败不拖垮另一条：失败的那条带 error（人话）和 code。
- * 绝不用 Node 的 fetch 访问回显地址——Node 不走用户的代理，报出来的会是真实出口。
- */
-export async function probeEgress({ geo = loadGeoDb(), lines = LINES, getText = (url) => pageText(url), now = Date.now() } = {}) {
-  const out = [];
-  for (const line of lines) {
+const probeDiagnostics = new WeakMap();
+const probeErrors = new Map([
+  ["egress_browser_unavailable", "查位置用的浏览器暂时无法启动，请稍后再试。"],
+  ["egress_echo_unavailable", "无法从回显地址确认位置，请稍后再试。"],
+  ["egress_backup_disagrees", "两个备用查询得出了不同的国家，暂时无法确定位置。"],
+  ["egress_no_geo", "本机没有可用的位置库，暂时查不到出口位置。"],
+  ["egress_geo_unreadable", "本机的位置库暂时无法查询，请稍后再试。"],
+  ["egress_no_country", "本机的位置库里查不到这个出口的位置。"],
+]);
+const legacyProbeCodes = new Map([
+  ["browser_window_open", "egress_browser_unavailable"],
+  ["egress_echo_bad", "egress_echo_unavailable"],
+  ["network_unreachable", "egress_echo_unavailable"],
+]);
+const probeErrorText = (code) => probeErrors.get(legacyProbeCodes.get(code) ?? code) ?? "暂时查不到出口位置，请稍后再试。";
+const probeFailure = ({ key, label, echo }, code) => ({ key, label, echo, ip: null, error: probeErrorText(code), code });
+
+async function readEcho(getText, url, line, deadline) {
+  const timeout = Math.floor(Math.min(5000, deadline - performance.now()));
+  if (timeout <= 0) throw new Error("线路探测超时");
+  let timer;
+  try {
+    return await Promise.race([
+      getText(url, line, timeout),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("回显请求超时")), timeout); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function probeLine(line, geo, getText, roundDeadline, diagnostic) {
+  const deadline = Math.min(roundDeadline, performance.now() + 15e3);
+  const attempt = async (echo) => {
+    let ip;
     try {
-      const text = await getText(line.echo, line);
-      const ip = ipFromEcho(text);
-      if (!ip) throw Object.assign(new Error(`回显地址没有返回 IP：${String(text ?? "").slice(0, 80)}`), { code: "egress_echo_bad" });
-      out.push({ key: line.key, label: line.label, echo: line.echo, ...locate(ip, geo) });
+      ip = ipFromEcho(await readEcho(getText, echo, line, deadline), echo);
+      if (!ip) throw new Error("响应没有按约定返回公网 IP");
     } catch (err) {
-      out.push({
-        key: line.key,
-        label: line.label,
-        echo: line.echo,
-        ip: null,
-        error: `探测不到出口位置：${err.message}`,
-        code: err.code ?? "egress_probe_failed",
-      });
+      diagnostic(line.key, "echo", err, echo);
+      return null;
+    }
+    try {
+      const location = locate(ip, geo);
+      if (!location.countryCode) {
+        diagnostic(line.key, "geo_lookup", new Error("离线位置库没有返回国家"), echo);
+      }
+      return { key: line.key, label: line.label, echo, ...location };
+    } catch (err) {
+      diagnostic(line.key, "geo_lookup", err, echo);
+      return probeFailure(line, "egress_geo_unreadable");
+    }
+  };
+  const primary = await attempt(line.echo);
+  if (primary) {
+    if (primary.error || primary.countryCode) return primary;
+    return { ...primary, code: "egress_no_country", error: probeErrorText("egress_no_country") };
+  }
+  const backups = [];
+  for (const echo of line.backups ?? []) backups.push(await attempt(echo));
+  const [first, second] = backups;
+  // 即使两个备用回显的国家一致，实际发布的域名仍可能走另一条代理线路。
+  if (first?.countryCode && second?.countryCode === first.countryCode) return first;
+  if (first?.countryCode && second?.countryCode) {
+    diagnostic(line.key, "country_mismatch", new Error(`备用回显国家不一致：${first.countryCode} / ${second.countryCode}`));
+    return probeFailure(line, "egress_backup_disagrees");
+  }
+  return probeFailure(line, "egress_echo_unavailable");
+}
+
+/** 只让 Chrome 请求回显。每条线路 15 秒，整轮为浏览器启动和关闭各留一段时间。 */
+export async function probeEgress({ geo = loadGeoDb(), lines = LINES, getText, now = Date.now(), log = console.warn } = {}) {
+  const start = performance.now();
+  const result = { at: now, lines: [] };
+  const diagnostics = [];
+  probeDiagnostics.set(result, diagnostics);
+  const diagnostic = (line, stage, err, echo) => {
+    const detail = { line, stage, echo, code: err.code ?? err.name, detail: err.message };
+    diagnostics.push(detail);
+    log(`[egress] ${line ?? "probe"} ${stage}${echo ? ` ${echo}` : ""}: ${detail.code}: ${detail.detail}`);
+  };
+  if (!geo.city && !geo.asn) {
+    diagnostic(null, "geo", new Error(geo.errors?.join("；") || "本机没有可用的离线位置库文件"));
+    result.lines = lines.map((line) => probeFailure(line, "egress_no_geo"));
+    return result;
+  }
+  let browser;
+  if (!getText && pageText === browserPageText) {
+    try {
+      const driver = await import("../../driver-browser/src/index.mjs");
+      browser = await driver.openProbeBrowser({ startBy: start + 8000, closeBy: start + 45e3 });
+      getText = (url, _line, timeout) => browser.getText(url, timeout);
+    } catch (err) {
+      diagnostic(null, "browser_start", err);
+      result.lines = lines.map((line) => probeFailure(line, "egress_browser_unavailable"));
+      return result;
     }
   }
-  return { at: now, lines: out };
+  try {
+    for (const line of lines) result.lines.push(await probeLine(line, geo, getText ?? pageText, start + 38e3, diagnostic));
+  } finally {
+    try {
+      await browser?.close();
+    } catch (err) {
+      diagnostic(null, "browser_cleanup", err);
+    }
+  }
+  return result;
 }
 
 // ---------------------------------------------------------------- 判断
@@ -380,7 +501,7 @@ export function judge({ accounts, state, baselines, waits = {}, holds = {} }) {
       note = "还没有探测过出口位置";
     } else if (!line || line.error) {
       status = "unknown";
-      note = line?.error ?? "这条线路还没探测过";
+      note = line?.error ? probeErrorText(line.code) : "这条线路还没探测过";
     } else if (!now) {
       status = "unknown";
       note = "查不到出口国家";
@@ -489,12 +610,22 @@ function applyProbe(result, { holds, sequence, logins = new Map() }) {
       dedupeKey: `egress.restored:${r.accountId}:${result.at}:${probeKey}`,
     });
   }
+  const diagnostics = probeDiagnostics.get(result) ?? [];
   for (const line of result.lines.filter((l) => l.error)) {
     emit({
       type: "egress.probe_failed",
       severity: "warn",
-      payload: { line: line.key, code: line.code, message: line.error },
+      payload: { line: line.key, code: line.code, message: line.error, diagnostics: diagnostics.filter((d) => d.line === null || d.line === line.key) },
       dedupeKey: `egress.probe_failed:${line.key}:${line.code}:${Math.floor(result.at / 36e5)}`,
+    });
+  }
+  const remaining = diagnostics.filter((d) => d.stage === "browser_cleanup" || (d.line && result.lines.some((l) => l.key === d.line && !l.error)));
+  if (remaining.length) {
+    emit({
+      type: "egress.probe_failed",
+      severity: "warn",
+      payload: { code: "egress_probe_step_failed", message: "查位置时有查询或清理步骤需要检查。", diagnostics: remaining },
+      dedupeKey: `egress.probe_step_failed:${result.at}:${probeKey}`,
     });
   }
   return { paused: paused.map((r) => r.accountId), resumed: restored.map((r) => r.accountId), adopted, loginBaselines };
@@ -626,7 +757,11 @@ export function view({ groupId = null, accountId = null, line = null } = {}) {
   const accounts = judge({ accounts: activeAccounts(groupId), ...snapshot });
   const paused = accounts.filter((a) => a.paused);
   const confirmationTargets = pausedRows(paused, { accountId, line });
-  const lines = (state?.lines ?? []).map((l) => ({ ...l, place: placeText(l) }));
+  const lines = (state?.lines ?? []).map((l) => ({
+    ...l,
+    ...(l.error ? { error: probeErrorText(l.code) } : {}),
+    place: placeText(l),
+  }));
   const notes = paused.some((a) => a.locationUnknown) ? [HOLD_UNKNOWN_NOTE] : [];
   const geoNote = geoDbNote(geo, { paused: paused.length > 0 });
   if (geoNote) notes.push(geoNote);

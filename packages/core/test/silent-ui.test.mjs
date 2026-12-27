@@ -366,13 +366,14 @@ test("ACC-sysfix-09 / 06 手机确认后收起二维码，保存成功后账号�
 // ── ACC-layout-08：系统 · 这台发布机 ─────────────────────────────────────
 const FORBIDDEN = /线路类型|机房|家庭或办公室线路|位置库|拉取|提交号|组件|biliup|lark-cli|\+aaaaaaa|\+bbbbbbb/;
 /** 看得见的字：属性里的内部名字不算。 */
-const visible = (html) => html.replace(/<[^>]+>/g, " ");
+const visible = (html) => html.replace(/<div class="sub pub-geo">.*?<\/div>/g, (footer) => footer.replace("线路类型：IPinfo Lite", ""))
+  .replace(/<[^>]+>/g, " ");
 
 function publisherRoutes() {
   const { routes } = systemRoutes();
   const state = {
     update: { version: "0.9.1", display: "0.9.1+aaaaaaa", short: "aaaaaaa", auto: true, intervalHours: 6, lastCheckAt: clock(), lastCheck: { latestVersion: "0.9.1", up_to_date: true } },
-    egress: { paused: [], notes: ["位置库说明"], probedAt: clock(), geoDb: { hasCity: true, cityDate: clock() }, source: "线路类型：IPinfo Lite",
+    egress: { paused: [], notes: ["位置库说明"], probedAt: clock(), geoDb: { hasCity: true, cityDate: clock() }, source: "国家城市：DB-IP City Lite；线路类型：IPinfo Lite。都在本机离线查，IP 不会发给任何第三方。",
       lines: [{ label: "海外平台", place: "美国 洛杉矶", ip: "192.0.2.7", datacenter: true }] },
     cloud: { state: "ok", loggedIn: true, email: "demo@example.com", role: "executor", relayEnabled: true, reachable: true },
     relay: { configured: true, url: "http://127.0.0.1:1", intervalMinutes: 5, connection: "ok", lastPullAt: clock(), downloading: [], pending: 0, failures: [], recent: [{ state: "ingested", title: "演示成片", at: clock() }] },
@@ -502,13 +503,29 @@ test("ACC-layout-08 平时只有三行和收起的「详情」，页面上没有
   assert.equal([...html.matchAll(/class="pub-row"/g)].length, 3);
   assert.match(html, /这台发布机<\/div>.*demo@example\.com.*在线.*版本 0\.9\.1<\/div>.*已是最新.*检查更新.*自动更新.*有新版本时，在不发布的时候自己更新/s);
   assert.match(html, /<details class="pub-more"><summary[^>]*>详情<\/summary>/);
-  assert.match(html, /网络位置<\/dt>.*美国 洛杉矶.*192\.0\.2\.7.*城市数据：.*DB-IP.*接收成片<\/dt>.*正常 · 上次收到「演示成片」.*登录的账号<\/dt>.*demo@example\.com.*退出这台/s);
+  assert.match(html, /网络位置<\/dt>.*美国 洛杉矶.*192\.0\.2\.7.*接收成片<\/dt>.*正常 · 上次收到「演示成片」.*登录的账号<\/dt>.*demo@example\.com.*退出这台/s);
+  assert.match(html, /<\/details><div class="sub pub-geo"><span>数据来源：国家城市：<a [^>]+>DB-IP City Lite<\/a>；线路类型：IPinfo Lite。都在本机离线查，IP 不会发给任何第三方。<\/span><\/div><\/div>$/);
   assert.doesNotMatch(html, /接入中转|断开中转/, "用 Hifabu 账号收片的机器没有旧接法");
   assert.doesNotMatch(visible(html), FORBIDDEN);
   assert.doesNotMatch(html, /<table\b/);
   await ui.click({ details: "" });
   assert.match(ui.main.innerHTML, /<details class="pub-more" open>/);
   assert.doesNotMatch(visible(ui.main.innerHTML), FORBIDDEN);
+});
+
+test("ACC-v3-egress-01 仍用旧位置库时只在设备分段底部写明日期和来源", async (t) => {
+  const { state, open } = publisherRoutes();
+  state.egress.geoDb = {
+    hasCity: true, cityDate: Date.UTC(2026, 11, 1),
+    hasAsn: true, asnDate: Date.UTC(2026, 10, 28),
+    error: "更新失败",
+  };
+  const ui = await open(t);
+  const html = ui.main.innerHTML;
+  assert.equal(noticesOf(html).length, 0);
+  assert.match(html, /<\/details><div class="sub pub-geo"><span>位置库更新失败，继续使用本机位置库（城市数据 2026-12-01；线路数据 2026-11-28）。<\/span><span>数据来源：国家城市：<a [^>]+>DB-IP City Lite<\/a>；线路类型：IPinfo Lite[^<]*<\/span><\/div><\/div>$/);
+  assert.doesNotMatch(html.split("</details>")[0], /位置库更新失败|数据来源：/);
+  assert.ok(!buttonsOf(html).includes("重新下载"));
 });
 
 test("ACC-layout-08 有新版本：一条提示，「看更新了什么」「现在更新」", async (t) => {

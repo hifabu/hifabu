@@ -20,23 +20,23 @@ const { createRunner } = await import("../src/runner.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { buildToday } = await import("../src/overview.mjs");
 
-const LA = "203.0.113.24"; // 美国 洛杉矶（家庭宽带）
-const SJ = "198.51.100.61"; // 美国 圣何塞（机房）
-const TYO = "192.0.2.7"; // 日本 东京（机房）
-const BJ = "100.64.1.9"; // 中国 北京
+const LA = "11.0.113.24"; // 美国 洛杉矶（家庭宽带）
+const SJ = "12.51.100.61"; // 美国 圣何塞（机房）
+const TYO = "13.0.2.7"; // 日本 东京（机房）
+const BJ = "14.64.1.9"; // 中国 北京
 
 const cityDb = () =>
   buildMmdb([
-    { cidr: "203.0.113.0/24", data: city("US", "United States", "Los Angeles") },
-    { cidr: "198.51.100.0/24", data: city("US", "United States", "San Jose") },
-    { cidr: "192.0.2.0/24", data: city("JP", "Japan", "Tokyo") },
-    { cidr: "100.64.0.0/16", data: city("CN", "China") }, // 查不到城市：只写国家
+    { cidr: "11.0.113.0/24", data: city("US", "United States", "Los Angeles") },
+    { cidr: "12.51.100.0/24", data: city("US", "United States", "San Jose") },
+    { cidr: "13.0.2.0/24", data: city("JP", "Japan", "Tokyo") },
+    { cidr: "14.64.0.0/16", data: city("CN", "China") }, // 查不到城市：只写国家
   ]);
 const asnDb = () =>
   buildMmdb([
-    { cidr: "203.0.113.0/24", data: asn("US", "Comcast Cable Communications", "comcast.com") },
-    { cidr: "198.51.100.0/24", data: asn("US", "DigitalOcean, LLC", "digitalocean.com") },
-    { cidr: "192.0.2.0/24", data: asn("JP", "Vultr Holdings", "vultr.com") },
+    { cidr: "11.0.113.0/24", data: asn("US", "Comcast Cable Communications", "comcast.com") },
+    { cidr: "12.51.100.0/24", data: asn("US", "DigitalOcean, LLC", "digitalocean.com") },
+    { cidr: "13.0.2.0/24", data: asn("JP", "Vultr Holdings", "vultr.com") },
   ]);
 
 const GEO = join(HOME, ".local", "state", "versekit", "geo");
@@ -46,14 +46,22 @@ const installDbs = () => {
   writeFileSync(join(GEO, egress.GEO_FILES.asn), asnDb());
 };
 
+const [cnLine, intlLine] = egress.LINES;
+const echoBody = (url, ip) => {
+  if (url === cnLine.echo) return JSON.stringify({ code: 0, data: { addr: ip } });
+  if (url === cnLine.backups[0]) return JSON.stringify({ ret: "ok", data: { ip } });
+  if (url === intlLine.backups[0]) return JSON.stringify({ ip });
+  return ip;
+};
+
 /** 假浏览器：每条线路的回显地址对应一个出口 IP；调用记录下来。 */
 const fakeBrowser = (exit) => {
   const calls = [];
-  const getText = async (url) => {
+  const getText = async (url, line) => {
     calls.push(url);
-    const ip = exit[url.includes("ipip") ? "cn" : "intl"];
+    const ip = exit[line.key];
     if (ip instanceof Error) throw ip;
-    return url.includes("ipip") ? JSON.stringify({ ret: "ok", data: { ip } }) : JSON.stringify({ ip });
+    return echoBody(url, ip);
   };
   return { getText, calls };
 };
@@ -88,7 +96,7 @@ beforeEach(() => {
 test("ACC-v3-egress-01 MMDB 读取：IPv4 / IPv6 树、三种 record_size，库里没有的段查不到", () => {
   for (const ipVersion of [4, 6]) {
     for (const recordSize of [24, 28, 32]) {
-      const db = egress.openMmdb(buildMmdb([{ cidr: "203.0.113.0/24", data: city("US", "United States", "Los Angeles") }, { cidr: "192.0.2.0/24", data: city("JP", "Japan") }], { ipVersion, recordSize }));
+      const db = egress.openMmdb(buildMmdb([{ cidr: "11.0.113.0/24", data: city("US", "United States", "Los Angeles") }, { cidr: "13.0.2.0/24", data: city("JP", "Japan") }], { ipVersion, recordSize }));
       assert.equal(db.lookup(LA).city.names.en, "Los Angeles", `v${ipVersion}/${recordSize}`);
       assert.equal(db.lookup(TYO).country.iso_code, "JP");
       assert.equal(db.lookup("8.8.8.8"), null);
@@ -134,7 +142,7 @@ test("ACC-v3-egress-04 两条线路各自标明；一条探测失败不拖垮另
   const r = await egress.probeEgress({ getText: fakeBrowser({ cn: LA, intl: new Error("连不上回显地址") }).getText });
   assert.equal(r.lines[0].countryCode, "US");
   assert.equal(r.lines[0].label, "国内平台看到");
-  assert.match(r.lines[1].error, /连不上回显地址/);
+  assert.match(r.lines[1].error, /无法从回显地址确认位置/);
   assert.ok(r.lines[1].code);
   assert.equal(r.lines[1].label, "海外平台看到");
 });
@@ -152,6 +160,31 @@ test("ACC-v3-egress-04 两条线路出口不一样：系统页数据两条都有
   assert.match(v.source, /不会发给任何第三方/);
   await probe({ cn: LA, intl: LA });
   assert.equal(egress.view().split, false);
+});
+
+test("ACC-egress-probe-03 读取旧探测记录时按错误码显示人话，保留历史记录", () => {
+  const status = createCoreHandlers({ adapters: [], log() {} })["egress.status"];
+  const oldError = "探测不到出口位置：这个账号的浏览器窗口还开着，请关掉它再试（C:\\private\\profile，exit code 21）";
+  const cases = [
+    ["browser_window_open", "查位置用的浏览器暂时无法启动，请稍后再试。"],
+    ["egress_echo_bad", "无法从回显地址确认位置，请稍后再试。"],
+    ["future_error_code", "暂时查不到出口位置，请稍后再试。"],
+    [undefined, "暂时查不到出口位置，请稍后再试。"],
+  ];
+  core.emit({ type: "egress.probe_failed", payload: { message: oldError } });
+  for (const [code, expected] of cases) {
+    const failed = { key: "cn", label: "国内平台看到", ip: null, error: oldError, ...(code ? { code } : {}) };
+    store.setEgress({ at: Date.now(), lines: [failed] });
+    const view = status({ group: "g1" });
+    assert.equal(view.lines[0].error, expected);
+    assert.equal(view.lines[0].code, code);
+    assert.ok(view.notes.includes(`国内平台看到：${expected}`));
+    assert.equal(view.accounts.find((account) => account.accountId === "xhs").note, expected);
+    assert.doesNotMatch(JSON.stringify(view), /关掉它|private|exit code/);
+    assert.deepEqual(store.getEgress().lines, [failed]);
+  }
+  const event = core.open().prepare("SELECT payload_json FROM event WHERE type='egress.probe_failed'").get();
+  assert.equal(JSON.parse(event.payload_json).message, oldError);
 });
 
 test("ACC-v3-egress-01 IP 库下载：成功换新库；失败沿用旧库并写明原因，留事件", async () => {
@@ -398,11 +431,11 @@ test("ACC-v3-egress-01 没有 IP 库：不暂停，位置写查不到，并说�
   }
 });
 
-test("ACC-v3-egress-03 探测失败（浏览器起不来）：不暂停，原因留在事件和页面数据里", async () => {
+test("ACC-v3-egress-03 回显失败：不暂停，原因留在事件和页面数据里", async () => {
   await probe({ cn: BJ, intl: LA });
-  const r = await probe({ cn: new Error("Chrome 起不来"), intl: new Error("Chrome 起不来") });
+  const r = await probe({ cn: new Error("回显网络断开"), intl: new Error("回显网络断开") });
   assert.deepEqual(r.paused, []);
-  assert.ok(egress.view().notes.some((n) => /Chrome 起不来/.test(n)));
+  assert.ok(egress.view().notes.some((n) => /无法从回显地址确认位置/.test(n)));
   assert.ok(core.open().prepare("SELECT 1 FROM event WHERE type='egress.probe_failed'").get());
 });
 
@@ -457,18 +490,22 @@ test("ACC-v3-egress-06 「我去关掉代理」不改基线，等发布机复查
   assert.equal(store.getEgressBaselines().xhs.country, "CN");
 });
 
-test("ACC-v3-egress-06 手动复查命令：浏览器探测失败时报错留事件，不假装成功", async () => {
-  const h = createCoreHandlers({ adapters: [], log: () => {} });
-  egress.setPageText(async () => {
-    throw new Error("没有找到 Chrome");
+test("ACC-egress-probe-03 手动复查时 Chrome 启动失败：视图用人话，事件和日志保留技术原因", async (t) => {
+  const original = process.env.HIFABU_CHROME_BIN;
+  process.env.HIFABU_CHROME_BIN = join(HOME, "missing-chrome");
+  const warnings = [];
+  t.mock.method(console, "warn", (line) => warnings.push(line));
+  t.after(() => {
+    if (original === undefined) delete process.env.HIFABU_CHROME_BIN;
+    else process.env.HIFABU_CHROME_BIN = original;
   });
-  try {
-    // 线路级失败不抛（记在线路上），所以命令照常返回视图，但视图里写明了原因。
-    const v = await h["egress.recheck"]({ group: "g1" });
-    assert.ok(v.notes.some((n) => /没有找到 Chrome/.test(n)));
-  } finally {
-    egress.setPageText(null);
-  }
+  const h = createCoreHandlers({ adapters: [], log: () => {} });
+  const view = await h["egress.recheck"]({ group: "g1" });
+  assert.ok(view.notes.some((note) => /查位置用的浏览器暂时无法启动/.test(note)));
+  assert.ok(view.notes.every((note) => !/HIFABU_CHROME_BIN|missing-chrome|窗口/.test(note)));
+  const events = core.open().prepare("SELECT payload_json FROM event WHERE type='egress.probe_failed'").all();
+  assert.match(events[0].payload_json, /missing-chrome/);
+  assert.ok(warnings.some((line) => line.includes("missing-chrome")));
 });
 
 const fakeProbe = (now, cn, intl = LA, geo = egress.loadGeoDb()) =>
@@ -644,7 +681,7 @@ test("ACC-egress-hold-03 超时、丢库、重启和回到境外期间，所有�
   assert.equal(row.status, "paused");
   assert.equal(row.waiting, true);
   assert.equal(row.locationUnknown, true);
-  assert.equal(row.now.country, null);
+  assert.equal(row.now, null);
   assert.equal(row.lastKnown.country, "JP");
   assert.equal(row.baseline.country, "CN");
   assert.match(row.note, /这次没查到位置，先继续暂停/);
@@ -680,12 +717,122 @@ test("ACC-v3-egress-01 守护进程的时钟：离线模式不探测；启动后
   stop();
 });
 
-test("ACC-v3-egress 回显页解析：JSON 和纯文本都认；IPv6 也认；没有 IP 报错", () => {
-  assert.equal(egress.ipFromEcho('{"ret":"ok","data":{"ip":"203.0.113.24","location":["美国"]}}'), "203.0.113.24");
-  assert.equal(egress.ipFromEcho("198.51.100.61\n"), "198.51.100.61");
-  assert.equal(egress.ipFromEcho("your ip is 2001:db8::1"), "2001:db8::1");
-  assert.equal(egress.ipFromEcho("<html>blocked</html>"), null);
+test("ACC-egress-probe-02 六个地址只接受各自的字段或纯文本公网 IP", () => {
+  const urls = [cnLine.echo, ...cnLine.backups, intlLine.echo, ...intlLine.backups];
+  for (const url of urls) {
+    for (const ip of [LA, "2606:4700::1111"]) assert.equal(egress.ipFromEcho(echoBody(url, ip), url), ip);
+    for (const value of ["10.0.0.1", "100.64.1.9", "203.0.113.24", "192.168.0.1", "127.0.0.1", "fc00::10", "fe80::1", "2001:db8::1", "::ffff:8.8.8.8", "Chrome/131.0.1.1", `<html>blocked ${LA}</html>`, `your ip is ${LA}`]) {
+      assert.equal(egress.ipFromEcho(echoBody(url, value), url), null, `${url}: ${value}`);
+    }
+  }
+  assert.equal(egress.ipFromEcho(JSON.stringify({ code: -1, data: { addr: LA } }), cnLine.echo), null);
+  assert.equal(egress.ipFromEcho(JSON.stringify({ ret: "error", data: { ip: LA } }), cnLine.backups[0]), null);
+  assert.equal(egress.ipFromEcho(JSON.stringify({ ip: LA, data: { ip: LA } }), cnLine.echo), null);
+  assert.equal(egress.ipFromEcho(`	${SJ}
+`, intlLine.echo), SJ);
   assert.equal(existsSync(HOME), true);
+});
+
+test("ACC-egress-probe-02 首选即使在别国也优先，失效时两个备用必须查到同一个国家", async (t) => {
+  const scenarios = [
+    { values: [TYO], urls: [cnLine.echo], ip: TYO, country: "JP" },
+    { values: [null, LA, SJ], ip: LA, country: "US" },
+    { values: ["Chrome/131.0.1.1", LA, SJ], ip: LA, country: "US" },
+    { values: [null, LA, null], code: "egress_echo_unavailable" },
+    { values: [null, null, SJ], code: "egress_echo_unavailable" },
+    { values: [null, LA, TYO], code: "egress_backup_disagrees" },
+    { values: [null, null, null], code: "egress_echo_unavailable" },
+  ];
+  for (const { values, urls = [cnLine.echo, ...cnLine.backups], ip = null, country, code } of scenarios) {
+    await t.test(JSON.stringify(values), async () => {
+      const calls = [];
+      const result = await egress.probeEgress({ log: () => {}, getText(url, line, timeout) {
+        assert.ok(timeout > 0 && timeout <= 5000);
+        if (line.key === "intl") return echoBody(url, BJ);
+        calls.push(url);
+        const ip = values[calls.length - 1];
+        if (ip === null) throw new Error("ECONNRESET at C:/private/profile");
+        return echoBody(url, ip);
+      } });
+      assert.deepEqual(calls, urls);
+      assert.equal(result.lines[0].ip, ip);
+      assert.equal(result.lines[0].countryCode, country);
+      assert.equal(result.lines[0].code, code);
+      assert.doesNotMatch(result.lines[0].error ?? "", /ECONNRESET|C:\/|131\.0/);
+      assert.equal(result.lines[1].countryCode, "CN");
+    });
+  }
+});
+
+test("ACC-egress-probe-02 备用冲突不解暂停、不改平时位置，也不能确认新位置", async () => {
+  await probe({ cn: BJ, intl: LA });
+  await probe({ cn: TYO, intl: LA });
+  const before = store.getEgressBaselines();
+  const calls = [];
+  const notes = [];
+  const { result, paused, resumed } = await egress.probeNow({
+    log: (step) => notes.push(step),
+    getText(url, line) {
+      calls.push(url);
+      if (url === cnLine.echo) throw new Error("net::ERR_CONNECTION_RESET");
+      return echoBody(url, url === cnLine.backups[0] ? BJ : LA);
+    },
+  });
+  assert.deepEqual(calls, [cnLine.echo, ...cnLine.backups, intlLine.echo]);
+  assert.equal(result.lines[0].code, "egress_backup_disagrees");
+  assert.match(result.lines[0].error, /两个备用查询得出了不同的国家/);
+  assert.deepEqual(paused, ["xhs"]);
+  assert.deepEqual(resumed, []);
+  assert.deepEqual(store.getEgressBaselines(), before);
+  assert.equal(egress.view({ groupId: "g1" }).confirmation.code, null);
+  assert.ok(notes.some((note) => note.includes("ERR_CONNECTION_RESET")));
+  assert.ok(notes.some((note) => note.includes("CN / US")));
+  const failed = core.open().prepare("SELECT payload_json FROM event WHERE type='egress.probe_failed'").all();
+  assert.match(failed.at(-1).payload_json, /ERR_CONNECTION_RESET/);
+  assert.match(failed.at(-1).payload_json, /CN \/ US/);
+});
+
+test("ACC-egress-probe-02 单个地址挂起到五秒就换备用", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const calls = [];
+  const pending = egress.probeEgress({ lines: [intlLine], log: () => {}, getText(url, _line, timeout) {
+    calls.push(url);
+    assert.ok(timeout <= 5000);
+    if (url === intlLine.echo) return new Promise(() => {});
+    return echoBody(url, TYO);
+  } });
+  assert.deepEqual(calls, [intlLine.echo]);
+  t.mock.timers.tick(5000);
+  const { lines } = await pending;
+  assert.deepEqual(calls, [intlLine.echo, ...intlLine.backups]);
+  assert.equal(lines[0].countryCode, "JP");
+});
+
+test("ACC-egress-probe-02 首选已返回公网 IP、离线库查不到国家时不换地址", async () => {
+  const calls = [];
+  const { lines } = await egress.probeEgress({ lines: [intlLine], log: () => {}, getText(url) {
+    calls.push(url);
+    return "8.8.8.8";
+  } });
+  assert.deepEqual(calls, [intlLine.echo]);
+  assert.equal(lines[0].ip, "8.8.8.8");
+  assert.equal(lines[0].countryCode, null);
+  assert.equal(lines[0].code, "egress_no_country");
+  assert.match(lines[0].error, /位置库里查不到/);
+});
+
+test("ACC-egress-probe-03 没有位置库时不查任何回显，保留人话原因和技术明细", async () => {
+  let calls = 0;
+  const { result, paused } = await egress.probeNow({
+    geo: { city: null, asn: null, errors: ["EACCES: /private/dbip-city-lite.mmdb"] },
+    getText() { calls++; },
+    log: () => {},
+  });
+  assert.equal(calls, 0);
+  assert.deepEqual(paused, []);
+  assert.ok(result.lines.every((line) => /本机没有可用的位置库/.test(line.error) && !line.error.includes("/private")));
+  const failed = core.open().prepare("SELECT payload_json FROM event WHERE type='egress.probe_failed'").all();
+  assert.match(failed[0].payload_json, /EACCES/);
 });
 
 // ---------------------------------------------------------------- #333 IP 库在慢网络上也能下载（ACC-v3-egress-09）

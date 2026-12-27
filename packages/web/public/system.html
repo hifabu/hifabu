@@ -130,6 +130,8 @@
 .app .pub-kv dt{color:var(--ink2)}
 .app .pub-kv dd{margin:0;display:grid;gap:4px;justify-items:start;overflow-wrap:anywhere}
 .app .pub-kv .sub{margin:0}
+.app .pub-geo{padding:0 16px 12px;margin:0;overflow-wrap:anywhere}
+.app .pub-geo span{display:block}
 .app .plan-hd{margin:18px 0 12px;align-items:center}
 .app .plan-hd .sub{flex:1 1 260px;min-width:0}
 .app .plan-item{border-top:1px solid var(--line2)}
@@ -1303,7 +1305,19 @@
       return l.error ? `<span class="sub">${label}${esc(l.error)}</span>` : `<span>${label}${esc(l.place)}${l.ip ? ` · <span class="mono">${esc(l.ip)}</span>` : ""}</span>`;
     }).join("");
     const stale = e.probedAt && !ui.machine?.online ? `<span class="sub">发布机不在线，这是 ${esc(ago(Date.now() - e.probedAt))}查到的</span>` : "";
-    return `${rows || "<span>还没查过</span>"}${stale}<span class="sub">城市数据：<a class="link" href="https://db-ip.com" target="_blank" rel="noopener noreferrer">DB-IP</a></span>`;
+    return `${rows || "<span>还没查过</span>"}${stale}`;
+  }
+
+  function geoFooter() {
+    const e = ui.egress;
+    const geo = e?.geoDb;
+    const dates = geo?.error ? [
+      ["城市数据", geo.hasCity && geo.cityDate],
+      ["线路数据", geo.hasAsn && geo.asnDate],
+    ].filter(([, date]) => Number.isFinite(date)).map(([label, date]) => `${label} ${new Date(date).toISOString().slice(0, 10)}`) : [];
+    const old = dates.length ? `<span>位置库更新失败，继续使用本机位置库（${dates.join("；")}）。</span>` : "";
+    const source = e?.source ? `<span>数据来源：${esc(e.source).replace("DB-IP City Lite", '<a class="link" href="https://db-ip.com" target="_blank" rel="noopener noreferrer">DB-IP City Lite</a>')}</span>` : "";
+    return old || source ? `<div class="sub pub-geo">${old}${source}</div>` : "";
   }
 
   function detailsBlock() {
@@ -1325,7 +1339,7 @@
   function tabDevices() {
     const notices = egressNotice() + updateNotice() + cityDataNotice() + componentNotices() + receiveNotice() + cloudNotice() + `${relayFailureRows()}${relayWaitingRows()}`;
     return (notices ? `<div class="pub-notes">${notices}</div>` : "") +
-      `<div class="panel pub">${machineRow()}${versionRow()}${autoRow()}${detailsBlock()}</div>`;
+      `<div class="panel pub">${machineRow()}${versionRow()}${autoRow()}${detailsBlock()}${geoFooter()}</div>`;
   }
 
   // 最近 7 天的更新失败在上方出一条提示，并计入这个分段。

@@ -10,10 +10,10 @@ import { clearRefreshState, fingerprint, readLogoutMark, readRefreshState, withC
 import { AdapterError } from "../../core/src/errors.mjs";
 import { callApi, callToken } from "./api.mjs";
 import { codeChallenge, newCodeVerifier, newState } from "./pkce.mjs";
-import { SCOPES, SCOPE_MANAGE, SCOPE_UPLOAD, applicationCredentialError, authBase, builtinUnverified, clientFingerprint, credentialPath, credentialRefFor, legacyClientFingerprint, readTokens, readTokensAsync, requireClientCredentials, writeTokensAsync } from "./settings.mjs";
+import { SCOPES, SCOPE_MANAGE, SCOPE_UPLOAD, applicationCredentialError, authBase, builtinUnverified, clientFingerprint, credentialPath, credentialRefFor, legacyClientFingerprint, missingReadScope, MISSING_READ_SCOPE_HINT, readTokens, readTokensAsync, requireClientCredentials, writeTokensAsync } from "./settings.mjs";
 
 export const CALLBACK_PATH = "/callback/youtube/";
-export const MISSING_READ_SCOPE_HINT = "YouTube 授权里缺「查看你的 YouTube 账号」这一项：到系统页重新授权";
+export { MISSING_READ_SCOPE_HINT, missingReadScope };
 const SCOPE_READONLY = "https://www.googleapis.com/auth/youtube.readonly";
 const REFRESH_MARGIN_MS = 5 * 60e3;
 
@@ -160,7 +160,6 @@ const changedApp = () => applicationCredentialError("youtube_app_changed",
   "YouTube 应用凭证已更换：到系统页恢复原应用凭证，或使用新的应用凭证重新授权");
 const superseded = () => applicationCredentialError("youtube_login_changed",
   "YouTube 授权在请求期间已更新：请使用当前授权重新操作");
-export const missingReadScope = () => applicationCredentialError("youtube_read_scope_missing", MISSING_READ_SCOPE_HINT);
 
 function assertCurrentApp(app) {
   const credentials = requireClientCredentials({ includeSource: true });

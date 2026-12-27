@@ -151,6 +151,7 @@ export async function startMock(opts = {}) {
       return json(res, 200, { id: "cap_1" });
     }
     if (url.pathname === "/youtube/v3/channels") {
+      if (state.channelResponseFault) return state.channelResponseFault(res);
       if (url.searchParams.get("part")?.split(",").includes("contentDetails") && state.library) return json(res, 200, state.library.channels);
       return json(res, 200, { items: state.channel ? [{ id: state.channel.id, snippet: { title: state.channel.title, thumbnails: { default: { url: state.channel.avatar } } } }] : [] });
     }

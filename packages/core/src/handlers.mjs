@@ -1589,7 +1589,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         list.map((a) => {
           const conflict = store.getIdentityConflict(a.id);
           const clock = overview.loginClockOf(a);
-          const view = { ...withCheckStatus(a), quota: quotaToday(a), ...(clock ? { loginClock: clock } : {}), ...(conflict ? { identityConflict: conflict.message } : {}) };
+          const view = { ...withCheckStatus(a), hasLoginEvidence: store.hasAccountLoginEvidence(a), quota: quotaToday(a), ...(clock ? { loginClock: clock } : {}), ...(conflict ? { identityConflict: conflict.message } : {}) };
           const profile = store.accountProfile(a);
           return profile ? { ...view, avatar_url: profile.avatarUrl } : view;
         });
@@ -1607,7 +1607,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     "account.show": ({ accountId }) => {
       const account = store.getAccount(accountId);
       if (!account) fail(`没有这个账号：${accountId}`, "vk account list");
-      const view = { ...withCheckStatus(account), ...(overview.loginClockOf(account) ? { loginClock: overview.loginClockOf(account) } : {}) };
+      const view = { ...withCheckStatus(account), hasLoginEvidence: store.hasAccountLoginEvidence(account), ...(overview.loginClockOf(account) ? { loginClock: overview.loginClockOf(account) } : {}) };
       return { account: view, ...(view.loginClock ? { loginClock: view.loginClock } : {}) };
     },
 

@@ -1221,6 +1221,24 @@ test("ACC-ytapp-08 缺查看权限时，授权、登录检查和发布提示重�
   assert.equal(acct(a.accountId).state, "ok");
 });
 
+test("ACC-login-alert-05 Google 拒绝只读权限时，指出查看账号权限且保留登录状态", async (t) => {
+  reset();
+  const { accountId } = await connectedAccount();
+  mock.state.requests.length = 0;
+  mock.state.channelResponseFault = (res) => res.writeHead(403, { "Content-Type": "application/json" }).end(JSON.stringify({
+    error: { status: "PERMISSION_DENIED", details: [{ reason: "ACCESS_TOKEN_SCOPE_INSUFFICIENT" }] },
+  }));
+  t.after(() => { mock.state.channelResponseFault = null; });
+  await assert.rejects(checkAccount(adapters, accountId), {
+    code: "platform_reject", platformCode: "youtube_read_scope_missing",
+    message: "YouTube 授权里缺「查看你的 YouTube 账号」这一项：到系统页重新授权",
+  });
+  assert.equal(acct(accountId).state, "ok");
+  assert.equal(expiryAlerts(accountId).length, 0);
+  assert.equal(calls("/youtube/v3/channels").length, 1);
+  assert.equal(refreshCalls().length, 0);
+});
+
 test("文件被 YouTube 判为损坏（failureReason）：asset_invalid 终态 + 人话，不重试", async () => {
   reset({ uploadStatus: "failed", failureReason: "invalidFile" });
   const a = await connectedAccount();

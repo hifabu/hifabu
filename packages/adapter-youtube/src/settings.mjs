@@ -139,6 +139,9 @@ export function applicationCredentialError(platformCode, message) {
   return Object.assign(new AdapterError("platform_reject", message), { platformCode });
 }
 
+export const MISSING_READ_SCOPE_HINT = "YouTube 授权里缺「查看你的 YouTube 账号」这一项：到系统页重新授权";
+export const missingReadScope = () => applicationCredentialError("youtube_read_scope_missing", MISSING_READ_SCOPE_HINT);
+
 export function requireClientCredentials({ includeSource = false } = {}) {
   let credentials;
   try {

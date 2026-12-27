@@ -12,7 +12,7 @@
 import { readEnv } from "../../core/src/env.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { proxiedFetch } from "./proxy.mjs";
-import { apiBase, applicationCredentialError, tokenBase } from "./settings.mjs";
+import { apiBase, applicationCredentialError, missingReadScope, tokenBase } from "./settings.mjs";
 
 const REASON_HUMAN = {
   uploadLimitExceeded: "这个 YouTube 频道今天上传的视频数到上限了（uploadLimitExceeded）：这条没有发出去，也不会自动重试；过一天再发，或在 YouTube Studio 里手动传",
@@ -47,10 +47,11 @@ export function errorInfo(body) {
 }
 
 /** HTTP 状态 + 错误体 → AdapterError（QuotaExceededError 的 pause 由调用方补上，这里不知道账号与项目）。 */
-export function classifyError(status, body) {
+export function classifyError(status, body, { accountRead = true } = {}) {
   const { reason, message } = errorInfo(body);
   const detail = [reason, message].filter(Boolean).join("：").slice(0, 300);
   if (QUOTA_REASONS.has(reason)) return new QuotaExceededError(`YouTube 今天的接口配额用完了（${reason}）：已停下，不会重试；配额在太平洋时间每天零点重置，到点后再发`, null);
+  if (accountRead && [401, 403].includes(status) && reason === "insufficientPermissions") return missingReadScope();
   if (REASON_HUMAN[reason]) {
     const err = new AdapterError("platform_reject", REASON_HUMAN[reason]);
     err.platformCode = reason;
@@ -145,7 +146,7 @@ export async function callApi(path, { method = "GET", token, json, query, signal
     { signal, sleep, beforeRequest },
   );
   if (res.ok) return body;
-  throw classifyError(res.status, body);
+  throw classifyError(res.status, body, { accountRead: method === "GET" && path !== "/v2/reports" });
 }
 
 /** Google OAuth token 端点（表单提交；错误形状是 { error, error_description }）。 */
@@ -161,5 +162,5 @@ export async function callToken(form, { signal, sleep } = {}) {
       platformCode: "invalid_grant",
     });
   }
-  throw classifyError(res.status, body);
+  throw classifyError(res.status, body, { accountRead: false });
 }

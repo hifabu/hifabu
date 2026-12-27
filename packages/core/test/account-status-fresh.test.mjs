@@ -46,6 +46,22 @@ test("account.list 返回上次检查时间与展示状态", () => {
   assert.equal(row.displayState, "unconfirmed");
 });
 
+test("ACC-login-alert-01 账号列表和详情区分旧失败探测与成功登录证据", () => {
+  const handlers = createCoreHandlers({ adapters: [] });
+  const group = handlers["group.add"]({ name: "旧检查记录" });
+  const { id } = handlers["account.add"]({ platform: "douyin", name: "只有旧检查", group: group.name });
+  const stale = Date.now() - 2 * CHECK_STALE_AFTER_MS;
+  store.recordAccountHealth(id, { last_checked_at: stale });
+  const fromList = () => handlers["account.list"]({ group: group.name }).accounts.find((a) => a.id === id);
+  const fromDetail = () => handlers["account.show"]({ accountId: id }).account;
+  assert.equal(fromList().lastCheckedAt, stale);
+  assert.equal(fromList().hasLoginEvidence, false);
+  assert.equal(fromDetail().hasLoginEvidence, false);
+  store.recordPlatformUid(id, "previously-verified-id");
+  assert.equal(fromList().hasLoginEvidence, true);
+  assert.equal(fromDetail().hasLoginEvidence, true);
+});
+
 function adapterWith(check) {
   return { platform: "xiaohongshu", adapter: { platform: "xiaohongshu", check } };
 }

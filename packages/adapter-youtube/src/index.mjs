@@ -240,7 +240,7 @@ async function startSession({ token, resource, size, type, signal }) {
     },
     { signal },
   );
-  if (!res.ok) throw classifyError(res.status, body);
+  if (!res.ok) throw classifyError(res.status, body, { accountRead: false });
   const location = res.headers.get("location");
   if (!location) throw new AdapterError("unknown", "YouTube 没有返回上传地址（Location）：稍后重试");
   return location;
@@ -256,7 +256,7 @@ async function queryOffset({ session, token, size, signal }) {
   const body = await readJson(res);
   if (res.status === 200 || res.status === 201) return { video: body };
   if (res.status === 404) throw new AdapterError("unknown", "YouTube 上传会话已过期：重试会重新开始上传");
-  throw classifyError(res.status, body);
+  throw classifyError(res.status, body, { accountRead: false });
 }
 
 /**
@@ -291,7 +291,7 @@ async function uploadChunks({ file, session, token, size, type, plan, signal, on
       if (res.status >= 500 || res.status === 429) failure = new AdapterError("unknown", `上传时 HTTP ${res.status}`);
       else if (res.status === 404) throw new AdapterError("unknown", "YouTube 上传会话已过期：重试会重新开始上传");
       else {
-        const error = classifyError(res.status, json);
+        const error = classifyError(res.status, json, { accountRead: false });
         if ([400, 401, 403, 413, 415].includes(res.status) && json?.error?.code) {
           error.uploadRejected = true;
         }
@@ -561,7 +561,7 @@ async function setThumbnail({ token, id, file, signal, clientId }) {
   const type = IMAGE_TYPES[extname(file).toLowerCase()];
   if (!type) throw new Error("封面只收 png / jpg");
   const { res, body } = await requestJson(`${apiBase()}/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(id)}`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": type }, body: readFileSync(file) }, { signal });
-  if (!res.ok) throw classifyError(res.status, body);
+  if (!res.ok) throw classifyError(res.status, body, { accountRead: false });
   quota.spend(clientId, "thumbnail");
 }
 
@@ -574,7 +574,7 @@ async function addCaptions({ token, id, captions, signal, clientId }) {
     Buffer.from(`\r\n--${boundary}--`),
   ]);
   const r = await requestJson(`${apiBase()}/upload/youtube/v3/captions?uploadType=multipart&part=snippet`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": `multipart/related; boundary=${boundary}` }, body }, { signal });
-  if (!r.res.ok) throw classifyError(r.res.status, r.body);
+  if (!r.res.ok) throw classifyError(r.res.status, r.body, { accountRead: false });
   quota.spend(clientId, "captions");
 }
 

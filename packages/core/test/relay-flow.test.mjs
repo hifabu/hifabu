@@ -2315,9 +2315,9 @@ test("ACC-publish-at-08 旧发布机在线或尚未登记能力时仍可收件�
       const manifest = manifestFile(`old-times-${seen}.json`, doc);
       const h = seen ? online : background;
       const preview = await h["work.push"]({ manifest, dryRun: true });
-      assert.ok(preview.warnings.some(({ message }) => seen
-        ? message === "发布机版本旧，不会按你定的时间排"
-        : message === "暂时无法确认发布机是否支持指定时间"));
+      assert.deepEqual(preview.warnings.filter(({ code }) => /^publish_times_(unknown|unsupported)$/.test(code)), [seen
+        ? { code: "publish_times_unsupported", message: "发布机版本旧，不会按你定的时间排。到发布机的系统页点「现在更新」" }
+        : { code: "publish_times_unknown", message: "暂时无法确认发布机是否支持指定时间" }]);
       const { id } = await h["work.push"]({ manifest });
       assert.equal((await h["delivery.show"]({ id })).publishTimesUnapplied, undefined);
       if (!seen) {

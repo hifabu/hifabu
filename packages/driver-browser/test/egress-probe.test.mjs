@@ -47,6 +47,8 @@ test("ACC-egress-probe-01/02 一轮只启动一个浏览器，忽略残留窗口
   const marker = JSON.parse(readFileSync(join(accountProfile("acc_regular"), ".vk-driver.json"), "utf8"));
 
   const calls = [];
+  const hung = Symbol("回显不结束");
+  const disconnected = Promise.withResolvers();
   let replies;
   const respond = (route, path, req, res) => {
     calls.push([route, path]);
@@ -54,6 +56,10 @@ test("ACC-egress-probe-01/02 一轮只启动一个浏览器，忽略残留窗口
     assert.equal(req.headers.authorization, undefined);
     assert.ok(replies.has(path), path);
     const body = replies.get(path);
+    if (body === hung) {
+      res.once("close", disconnected.resolve);
+      return;
+    }
     res.statusCode = body === null ? 503 : 200;
     res.end(body);
   };
@@ -116,6 +122,18 @@ test("ACC-egress-probe-01/02 一轮只启动一个浏览器，忽略残留窗口
     assert.equal(readFileSync(lock, "utf8"), "legacy");
     assert.equal(account.closed, false);
   }
+  await t.test("回显超时会断开请求，下一地址仍用本轮浏览器", { timeout: 5000 }, async () => {
+    replies = new Map([[cn[0], hung], [cn[1], ipip("11.0.113.24")]]);
+    const browser = await openProbeBrowser();
+    try {
+      await assert.rejects(browser.getText(domestic.echo, 1000));
+      await disconnected.promise;
+      assert.equal(await browser.getText(domestic.backups[0]), ipip("11.0.113.24"));
+      assert.equal(launches().length, cases.length + 1);
+    } finally {
+      await browser.close();
+    }
+  });
 });
 
 test("ACC-egress-probe-01 临时目录被替换成账号目录的符号链接或联接时不清理", async (t) => {

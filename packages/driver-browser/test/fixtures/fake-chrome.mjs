@@ -13,10 +13,10 @@ const echoOrigin = process.env.FAKE_CHROME_ECHO_ORIGIN;
 const probeLog = process.env.FAKE_CHROME_PROBE_LOG;
 const probeProxy = probe && arg("proxy-server");
 const proxyBypass = (arg("proxy-bypass-list") ?? "").split(";");
-async function echoResponse(url) {
+async function echoResponse(url, signal) {
   if (probeProxy && !proxyBypass.includes(url.hostname)) {
     return new Promise((resolve, reject) => {
-      const req = request(probeProxy, { path: url.href }, async (res) => {
+      const req = request(probeProxy, { path: url.href, signal }, async (res) => {
         try {
           const chunks = [];
           for await (const data of res) chunks.push(data);
@@ -32,7 +32,7 @@ async function echoResponse(url) {
   const endpoint = new URL(echoOrigin);
   endpoint.pathname = `/${url.hostname}${url.pathname}`;
   endpoint.search = url.search;
-  const response = await fetch(endpoint, { redirect: "error" });
+  const response = await fetch(endpoint, { redirect: "error", signal });
   return { status: response.status, body: Buffer.from(await response.arrayBuffer()) };
 }
 // Chrome's second launch exits successfully when it hands off to the profile's live process.
@@ -84,7 +84,10 @@ server.on("upgrade", (req, socket) => {
   const accept = createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
   socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
   const browser = req.url.includes("/browser/");
+  const connection = new AbortController();
+  socket.once("close", () => connection.abort());
   const writeMessage = (message) => {
+    if (!socket.writable) return;
     const out = Buffer.from(JSON.stringify(message));
     const header = out.length < 126 ? Buffer.from([0x81, out.length]) : Buffer.from([0x81, 126, out.length >> 8, out.length & 0xff]);
     socket.write(Buffer.concat([header, out]));
@@ -116,7 +119,7 @@ server.on("upgrade", (req, socket) => {
         if (msg.params.options.includeCredentials !== false || msg.params.options.disableCache !== true || msg.params.frameId !== "frame") {
           throw new Error("probe did not disable credentials and cache");
         }
-        const { status, body } = await echoResponse(new URL(msg.params.url));
+        const { status, body } = await echoResponse(new URL(msg.params.url), connection.signal);
         const resource = { success: status >= 200 && status < 300, httpStatusCode: status };
         if (resource.success) {
           resource.stream = String(++streamId);
@@ -151,7 +154,13 @@ server.on("upgrade", (req, socket) => {
       const frame = pending.subarray(0, end);
       pending = pending.subarray(end);
       // 客户端帧一律带掩码。假 Chrome 的 CDP 消息都是单帧文本。
-      if ((frame[0] & 0x0f) !== 1) continue;
+      const opcode = frame[0] & 0x0f;
+      if (opcode === 8) {
+        connection.abort();
+        socket.end(Buffer.from([0x88, 0x00]));
+        return;
+      }
+      if (opcode !== 1) continue;
       const mask = frame.subarray(start, start + 4);
       const message = frame.subarray(start + 4).map((byte, index) => byte ^ mask[index % 4]);
       void handle(JSON.parse(message.toString("utf8"))).catch((err) => socket.destroy(err));

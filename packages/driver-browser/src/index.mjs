@@ -2028,31 +2028,51 @@ export async function openProbeBrowser({ startBy = performance.now() + 8000, clo
     // On Linux a launcher script can exec Chrome without changing its PID.
     // Take a fresh snapshot once the browser answers CDP, without delaying requests.
     readyIdentity = probeProcess(child.pid, profile, Math.min(2000, remaining(startBy))).catch(() => null);
-    tab = await newTab({ port, tabs: new Set(), network: "system" }, { probe: true, signal: AbortSignal.timeout(remaining(startBy)) });
+    const instance = { port, tabs: new Set(), network: "system" };
+    const openTab = (signal) => newTab(instance, { probe: true, signal });
+    tab = await openTab(AbortSignal.timeout(remaining(startBy)));
     if (closing) {
       tab.__dispose();
       throw new Error("服务正在关闭，不能启动 Chrome");
     }
     return {
       async getText(url, timeout = 5000) {
+        if (closing) throw new Error("探测浏览器已关闭");
         const until = performance.now() + timeout;
-        const send = (method, params) => {
-          if (performance.now() >= until) throw new Error("回显请求超时");
-          return tab.send(method, params, remaining(until));
+        const signal = AbortSignal.timeout(timeout);
+        const target = tab && !tab.closed ? tab : await openTab(signal);
+        if (closing || signal.aborted) {
+          target.__dispose();
+          throw signal.reason ?? new Error("探测浏览器已关闭");
+        }
+        tab = target;
+        const cancel = () => {
+          // A command timeout alone leaves the network loader running in Chrome.
+          // Detach this CDP session so the next echo gets a fresh target.
+          target.__dispose();
+          if (tab === target) tab = null;
         };
-        const { frameTree } = await send("Page.getFrameTree");
-        const { resource } = await send("Network.loadNetworkResource", {
-          frameId: frameTree.frame.id, url, options: { disableCache: true, includeCredentials: false },
-        });
+        signal.addEventListener("abort", cancel, { once: true });
+        const send = (method, params) => {
+          signal.throwIfAborted();
+          if (performance.now() >= until) throw new Error("回显请求超时");
+          return target.send(method, params, remaining(until));
+        };
+        let stream;
         try {
-          if (!resource.success || !(resource.httpStatusCode >= 200 && resource.httpStatusCode < 300) || !resource.stream) {
+          const { frameTree } = await send("Page.getFrameTree");
+          const { resource } = await send("Network.loadNetworkResource", {
+            frameId: frameTree.frame.id, url, options: { disableCache: true, includeCredentials: false },
+          });
+          stream = resource.stream;
+          if (!resource.success || !(resource.httpStatusCode >= 200 && resource.httpStatusCode < 300) || !stream) {
             throw new Error(`回显请求失败（${resource.netErrorName ?? resource.httpStatusCode ?? "无有效响应"}）`);
           }
           const limit = 16 * 1024;
           const chunks = [];
           let size = 0;
           while (size <= limit) {
-            const { data, base64Encoded, eof } = await send("IO.read", { handle: resource.stream, size: limit + 1 - size });
+            const { data, base64Encoded, eof } = await send("IO.read", { handle: stream, size: limit + 1 - size });
             const chunk = Buffer.from(data, base64Encoded ? "base64" : "utf8");
             size += chunk.length;
             if (size > limit) break;
@@ -2060,8 +2080,13 @@ export async function openProbeBrowser({ startBy = performance.now() + 8000, clo
             if (eof) return Buffer.concat(chunks).toString("utf8");
           }
           throw new Error("回显响应过长");
+        } catch (err) {
+          if (signal.aborted) throw new Error("回显请求超时", { cause: err });
+          throw err;
         } finally {
-          if (resource.stream) void tab.send("IO.close", { handle: resource.stream }, 500).catch(() => {});
+          signal.removeEventListener("abort", cancel);
+          if (performance.now() >= until - 1) cancel();
+          else if (stream) void target.send("IO.close", { handle: stream }, 500).catch(() => {});
         }
       },
       close,

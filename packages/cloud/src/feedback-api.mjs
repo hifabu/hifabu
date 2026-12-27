@@ -45,11 +45,11 @@ function evidenceText(value, field, label, { rejectLink = false } = {}) {
 function moveEvidence(status, evidence = {}) {
   switch (status) {
     case "scheduled":
-      return { basis: evidenceText(evidence.basis, "basis", "请填写工单号或排期依据。") };
+      return evidence.basis === undefined ? null : { basis: evidenceText(evidence.basis, "basis", "请填写有效的排期依据。") };
     case "in_progress":
       return null;
     case "declined":
-      return { reason: evidenceText(evidence.reason, "reason", "请填写对方可见的暂不做原因。") };
+      return evidence.reason === undefined ? null : { reason: evidenceText(evidence.reason, "reason", "请填写有效的不做原因。") };
     case "released": {
       const { components, confirmation } = evidence;
       const labels = { plugin: "插件", executor: "发布机", website: "网站" };
@@ -78,9 +78,12 @@ function checkedArgs(command, params, fields) {
   // parser's required-string behavior for all text-only replies.
   const imageOnly = command.name === "feedback.reply" && fields.expectedImages > 0 &&
     (fields.body === undefined || fields.body === "");
+  // Keep the registered legacy argument intact while accepting reasonless undo.
+  const reasonlessUndo = command.name === "feedback.admin.undo" && !Object.hasOwn(fields, "reason");
   let args;
   try {
-    args = parseArgs(command, { ...fields, ...(imageOnly && { body: " " }), ...params });
+    args = parseArgs(command, { ...fields, ...(imageOnly && { body: " " }), ...(reasonlessUndo && { reason: " " }), ...params });
+    if (reasonlessUndo) delete args.reason;
   } catch {
     throw invalid();
   }
@@ -147,7 +150,17 @@ const handlers = {
   "feedback.admin.move": (feedback, actor, { id, revision, status, evidence }) =>
     feedback.changeProgress(id, { revision, status, evidence: moveEvidence(status, evidence) }, actor),
   "feedback.admin.undo": (feedback, actor, { id, revision, reason }) =>
-    feedback.changeProgress(id, { revision, undo: true, evidence: { reason: evidenceText(reason, "reason", "请填写改回原因。") } }, actor),
+    feedback.changeProgress(id, { revision, undo: true,
+      evidence: reason === undefined ? null : { reason: evidenceText(reason, "reason", "请填写有效的撤销原因。") } }, actor),
+  "feedback.admin.return": (feedback, actor, { id, revision }) =>
+    feedback.changeProgress(id, { revision, returnToPending: true }, actor),
+  "feedback.admin.note"(feedback, actor, { id, revision, evidence }) {
+    const [key, ...extra] = Object.keys(evidence);
+    if (extra.length || !["basis", "reason"].includes(key)) throw invalid();
+    return feedback.note(id, { revision, evidence: {
+      [key]: evidenceText(evidence[key], key, "请填写有效的排期依据或不做原因。"),
+    } }, actor);
+  },
 };
 
 export function createFeedbackApi({ store, withFeedback, sessionFor, isOwner, isDeleting, configuredVersion, readSmallBody, json, log, clock, quotas }) {

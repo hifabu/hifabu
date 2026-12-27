@@ -16,7 +16,7 @@ test("ACC-userfb-privacy-01: both languages explain how feedback is handled", ()
     [/do not send feedback to AI models.*update this policy.*confirm again/, /不会把反馈交给 AI 模型.*更新隐私政策.*重新告知并得到你的确认/],
     [/servers in Asia.*private storage.*excluded from daily backups/, /位于亚洲的 Hifabu 服务器.*私有存储.*不进入每日备份/],
     [/earlier of 90 days.*one year after submission.*even if your feedback is still open/, /处理完 90 天后.*自提交起满 1 年.*以先到的时间为准.*尚未处理完/],
-    [/withdraw feedback before it is scheduled.*delete your text and screenshots.*immediately stops access/, /排期前你可以撤回反馈.*排期后你可以删除原文和截图.*立即停止访问/],
+    [/withdraw feedback before it is scheduled for work or when it is moved back to pending confirmation.*delete your text and screenshots.*immediately stops access/, /反馈还没排期，或被放回待确认时，你可以撤回反馈.*排期后你可以删除原文和截图.*立即停止访问/],
     [/delete your account, we delete your feedback material/, /删除账号时，我们会删除反馈材料/],
     [/public issue.*rewritten description.*feedback reference number.*original text, screenshots, email address, private links and credentials stay private/, /公开问题单.*重新表述的问题和反馈号.*原文、截图、邮箱、私有链接和凭据不会公开/],
   ];

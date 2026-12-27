@@ -356,11 +356,14 @@ export function projectRules(section, text = null) {
   return m[1].split("\n").filter((l) => /^- /.test(l)).map((l) => l + "\n").join("");
 }
 
-const commonConstraints = () => `- 只改本 worktree 内、工单「涉及」列出的文件；不碰 worktree 以外的任何路径；不改已有的 API 形状、数据库 schema 和 commands.mjs 里已有的命令定义；口径要求新增的命令、字段、表，可以向后兼容地加（只加不改不删）
+const commonConstraints = () => `- 只改本 worktree 内、工单「涉及」列出的文件（唯一例外见下一条）；不碰 worktree 以外的任何路径；不改已有的 API 形状、数据库 schema 和 commands.mjs 里已有的命令定义；口径要求新增的命令、字段、表，可以向后兼容地加（只加不改不删）
+- 测试例外：packages/*/test/ 下直接用于本单的测试和夹具，本单口径明确改变了原有预期、或要补本单用例时，可以直接改或新增，不用问；工单写明「不动」的文件不适用这条。产品代码、部署片段、脚本、文档越出「涉及」仍要先问
+- 改测试不得跳过测试、放宽时限、降低并发、缩小输入范围、删除无关断言，或改替身让测试绕过真实业务判断。鉴权、越权、隐私、凭证、发布确认、防重复发布、数据删除、升级回退的既有保护性断言，只有本单口径明确改变该项保护时才可调整，否则先问；新增和加强断言不受限
+- PR 正文逐项列出「涉及」以外改的测试文件、用例或夹具，每项写明原预期、新预期、对应口径编号；没有就写「无」
 - 不改用户全局配置（~/.claude、~/.codex 等）；临时文件放本 worktree 或 TMPDIR
 - 不改 issue 的 s:* label（状态由协调器迁移）；不合并 PR、不给自己发通行证
 - 完成后必须能通过 ${flowConfig().ci}
-- 需要协调器回答才能继续时（口径有歧义、要越出「涉及」范围、缺权限或账号），用任务书前言里给出的 ask 命令提问并等回答；不要自己猜，也不要用本地提问界面（协调器看不到）
+- 需要协调器回答才能继续时（口径有歧义、要越出上面允许的改动范围、缺权限或账号），用任务书前言里给出的 ask 命令提问并等回答；不要自己猜，也不要用本地提问界面（协调器看不到）
 - GitHub 交付物（本单要求，直接执行，不用先问）：推送本单分支；用 bin/ghx pr create 开 PR 或更新本单 PR。除此之外不在别的 issue/PR 上发评论；进度、提问、完成都走 orca orchestration
 ${projectRules("impl")}`;
 
@@ -464,7 +467,7 @@ export function acceptSpec({ number, title, pull, head, branch, acc, round, file
 ${notes ? `\n协调器裁定（原文，解释或收窄 docs/design/ACCEPTANCE.md 的对应条目，两者冲突时以裁定为准）：\n${notes}\n` : ""}
 
 约束：
-- 只按 docs/design/ACCEPTANCE.md 的条目判定（本单：${ids.join(", ")}），条目外的「我觉得」不阻塞 PR
+- 只按 docs/design/ACCEPTANCE.md 的条目判定（本单：${ids.join(", ")}），条目外的「我觉得」不阻塞 PR；第 3 步的范围检查是另外一项独立的流程检查，不改变产品口径，不通过同样判 FAIL
 - PR head 落后 main 时，如果某条口径只在 head 上失败、失败来自本 PR 没改过的文件、main 上已修好，且 PR 与 main 的合并状态为 CLEAN，按合并 main 后的结果判定，并在该条 note 里记录两边现象与复现命令；失败来自本 PR 改过的文件时按 head 判定
 - 不改实现代码、不合并 PR、不改 s:* label；不看实现方的思考过程，自己跑、留自己的证据
 - 需要协调器回答才能继续时，用任务书前言里给出的 ask 命令提问并等回答
@@ -477,7 +480,9 @@ ${projectRules("accept")}
 2. 用 bin/ghx pr checks ${pull} 看 GitHub 检查，查询前后用 bin/ghx pr view ${pull} --json headRefOid 确认 PR head 仍是 ${head}。检查全绿就是 CI 证据，还没跑完就等（bin/ghx pr checks ${pull} --watch），不在本地补跑全套 ${flowConfig().ci}
 3. 逐条比对 ${ids.join(", ")}${recheck}
    ${localChecks}
+   范围检查（每一轮都做，看完整差异，不受复验范围限制；只改 docs/ 的 PR 也做）：用 bin/ghx issue view ${number} 取工单的「涉及」和「不动」，git diff origin/main...${head} 看本 PR 的完整差异，独立核对它与「涉及」和 PR 正文里的「涉及」以外测试改动清单，不以清单代替看差异。允许的例外只有 packages/*/test/ 下直接用于本单的测试和夹具（本单口径明确改变了原有预期，或补本单用例；工单写明「不动」的文件不适用）。漏报、越界（含协调器没同意的其他文件改动），或削弱保护性断言，判 FAIL。削弱指：跳过测试、放宽时限、降低并发、缩小输入范围、删除无关断言、改替身绕过真实业务判断，或本单口径没有明确改变某项保护却调整了鉴权、越权、隐私、凭证、发布确认、防重复发布、数据删除、升级回退的既有保护性断言（协调器同意过的除外；新增和加强不算）
 4. 在 PR 留一条评论，按结论复制下面对应的一整块 YAML，acceptance 逐条填写 pass 或 fail；FAIL 时 failed 里为每条失败填写 id、expected、observed、repro
+   范围检查不通过时：verdict 写 FAIL，acceptance 仍按各条口径的实际结果填，failed 里加一条 id: scope-check，observed 写明文件、断言和依据
 
 PASS 样例
 

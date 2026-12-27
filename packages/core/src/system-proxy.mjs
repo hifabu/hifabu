@@ -6,10 +6,11 @@
 // 返回对象里没有代理地址、账号密码和 PAC 地址，打印和序列化都看不到。选路要用的原始值放在 WeakMap 里，
 // 只有 systemProxyConfig() 取得到，不要把它的返回写进日志、事件或响应。
 
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { win32 } from "node:path";
 
 export const SYSTEM_READ_TIMEOUT_MS = 5000;
+const PASS_READ_TIMEOUT_MS = 2000;
 
 const INTERNET_SETTINGS = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
 
@@ -66,7 +67,13 @@ export async function readSystemProxy({
     }, timeoutMs);
   });
   try {
-    return await Promise.race([read((file, args) => run(file, args, { signal: ctl.signal }), env), expired]);
+    const readCommands = async () => {
+      const commands = read(env);
+      let step = commands.next();
+      while (!step.done) step = commands.next(await run(...step.value, { signal: ctl.signal }));
+      return step.value;
+    };
+    return await Promise.race([readCommands(), expired]);
   } catch (err) {
     return result("failed", failureReason(err));
   } finally {
@@ -74,8 +81,36 @@ export async function readSystemProxy({
   }
 }
 
+/** Only for temporary publish passes, immediately before the synchronous submission guard. */
+export function readSystemProxySync({
+  platform = process.platform,
+  env = process.env,
+  run = execFileSync,
+  timeoutMs = PASS_READ_TIMEOUT_MS,
+} = {}) {
+  const read = { darwin: readMac, win32: readWindows }[platform];
+  if (!read) return result("failed", "unsupported_platform");
+  const deadline = performance.now() + Math.min(timeoutMs, PASS_READ_TIMEOUT_MS);
+  try {
+    const commands = read(env);
+    let step = commands.next();
+    while (!step.done) {
+      const timeout = Math.floor(deadline - performance.now());
+      if (timeout <= 0) throw new ReadProblem("timeout");
+      step = commands.next(run(...step.value, {
+        timeout, killSignal: "SIGKILL", windowsHide: true, encoding: "utf8", stdio: "pipe",
+      }));
+    }
+    if (performance.now() >= deadline) throw new ReadProblem("timeout");
+    return step.value;
+  } catch (err) {
+    return result("failed", failureReason(err));
+  }
+}
+
 function failureReason(err) {
   if (err instanceof ReadProblem) return err.reason;
+  if (err?.code === "ETIMEDOUT") return "timeout";
   if (err?.code === "EACCES" || err?.code === "EPERM") return "permission_denied";
   // reg.exe 没有权限和键不存在都是退出码 1，只能看文字；认不出来就是 command_failed，同样不可用。
   if (/access is denied|permission denied|not permitted|拒绝访问/i.test(String(err?.stderr ?? ""))) return "permission_denied";
@@ -90,8 +125,8 @@ function finish(config) {
 
 // ---------------------------------------------------------------- macOS：scutil --proxy
 
-async function readMac(run) {
-  const text = await run("/usr/sbin/scutil", ["--proxy"]);
+function* readMac() {
+  const text = yield ["/usr/sbin/scutil", ["--proxy"]];
   if (!String(text ?? "").trim()) return result("empty", "empty");
   const dict = parseScutil(String(text));
   // 断网时 scutil 给一个空字典：没有任何设置可看，不等于用户没配代理。
@@ -150,14 +185,14 @@ function parseScutil(text) {
 
 // ---------------------------------------------------------------- Windows：注册表
 
-async function readWindows(run, env) {
+function* readWindows(env) {
   const reg = win32.join(env.SystemRoot || env.SYSTEMROOT || "C:\\Windows", "System32", "reg.exe");
-  const main = await run(reg, ["query", INTERNET_SETTINGS]);
+  const main = yield [reg, ["query", INTERNET_SETTINGS]];
   if (!String(main ?? "").trim()) return result("empty", "empty");
   const values = parseReg(String(main));
 
   // 「自动检测」只记在这段二进制里：第 8 字节是标志位，2 = 静态代理，4 = PAC，8 = 自动检测。
-  const extra = await run(reg, ["query", `${INTERNET_SETTINGS}\\Connections`, "/v", "DefaultConnectionSettings"]);
+  const extra = yield [reg, ["query", `${INTERNET_SETTINGS}\\Connections`, "/v", "DefaultConnectionSettings"]];
   if (!String(extra ?? "").trim()) return result("empty", "empty");
   const blob = parseReg(String(extra)).get("defaultconnectionsettings");
   if (!/^(?:[0-9a-f]{2}){12,}$/i.test(blob ?? "")) throw malformed();

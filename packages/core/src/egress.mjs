@@ -22,6 +22,9 @@ import { createGunzip } from "node:zlib";
 import { emit, open, paths } from "./index.mjs";
 import * as store from "./store.mjs";
 import { readConfig } from "./config.mjs";
+import { publishRouteFingerprints } from "./network-route.mjs";
+import { loadRouteSalt } from "./route-salt.mjs";
+import * as systemProxy from "./system-proxy.mjs";
 
 // ---------------------------------------------------------------- 线路
 
@@ -572,10 +575,12 @@ let serviceRevision = randomUUID();
 const publishPasses = new Map();
 const passVersions = new Map();
 const passProbeFences = new Map();
+let passRouteSalt;
 let passRevision = 0;
 const blockedPassLine = (line) => ["route_unknown", "route_conflict", "proxy_unavailable"].includes(line?.code);
 const lineResult = (state, line) => state?.lines?.find((item) => item.key === line);
 const scopeVersion = (groupId, line) => JSON.stringify([groupId, line]);
+const unknownRoutes = { legacy: null, selected: null };
 export const egressStatusRevision = () => `${store.egressRevision()}:${serviceRevision}:${passRevision}`;
 
 function updatePasses(accounts, line, granted) {
@@ -590,7 +595,7 @@ function updatePasses(accounts, line, granted) {
 
 function passEvent(accounts, line, type, payload) {
   emit({ type: `egress.pass_${type}`, payload: {
-    line, accountIds: accounts.map(({ accountId }) => accountId), ...payload,
+    line, accountIds: accounts.map(({ accountId }) => accountId), accountCount: accounts.length, ...payload,
   } });
 }
 
@@ -602,6 +607,7 @@ export function resetEgressPasses() {
     publishPasses.clear();
     passVersions.clear();
     passProbeFences.clear();
+    passRouteSalt = undefined;
     serviceId = randomUUID();
     serviceRevision = randomUUID();
     passRevision++;
@@ -619,26 +625,75 @@ function invalidPassReason(snapshot, pass) {
   const current = passBinding(snapshot, accountId);
   if (knownCountry(latest)) return "location_known";
   if (!snapshot.holds[accountId]) return "hold_removed";
-  if (blockedPassLine(latest) || binding[1] !== current[1] || binding[2] !== current[2]) return "route_changed";
+  if (pass.routeChanged) return "route_changed";
+  if (pass.observedBlocked !== blockedPassLine(latest) || binding[1] !== current[1] || binding[2] !== current[2]) return "route_changed";
   if (binding[4] !== current[4]) return "login";
   return JSON.stringify(binding) === JSON.stringify(current) ? null : "hold_changed";
 }
 
-function prunePasses(snapshot) {
+function readPassRoutes(readSystem = systemProxy.readSystemProxySync) {
+  try {
+    if (!passRouteSalt && !open().isTransaction) passRouteSalt = loadRouteSalt();
+    if (!passRouteSalt) return null;
+    const env = { ...process.env };
+    return publishRouteFingerprints({ env, system: readSystem?.({ env }), salt: passRouteSalt, config: readConfig() });
+  } catch {
+    return null;
+  }
+}
+
+const routesFor = (routes, platform) => routes?.account(platform) ?? unknownRoutes;
+const routeChanged = (pass, before, after) =>
+  before.legacy !== after.legacy || (pass.selectedRouteChecked && before.selected !== after.selected);
+
+// Eligibility changes immediately. If the adapter guard is inside the submission write
+// transaction, the runner records the expiration after that transaction unwinds.
+export function refreshPublishPassRoutes({ accountIds, readSystem } = {}) {
+  const all = [...publishPasses.values()];
+  const scopes = accountIds && new Set([...accountIds].map((id) => publishPasses.get(id)).filter(Boolean)
+    .map(({ groupId, line }) => scopeVersion(groupId, line)));
+  const passes = scopes ? all.filter(({ groupId, line }) => scopes.has(scopeVersion(groupId, line))) : all;
+  if (!passes.length) return null;
+  const routes = readPassRoutes(readSystem);
+  for (const pass of passes) {
+    if (routeChanged(pass, pass.routes, routesFor(routes, pass.platform))) pass.routeChanged = true;
+  }
+  publishPassIds();
+  return routes;
+}
+
+/** Compare the route the adapter actually selected with the authorization snapshot. */
+export function checkSelectedPassRoute(accountId, passId, fingerprint) {
+  const pass = publishPasses.get(accountId);
+  if (!pass || pass.id !== passId) return false;
+  pass.selectedRouteChecked = true;
+  if (fingerprint !== pass.routes.selected) pass.routeChanged = true;
+  return publishPassIds().get(accountId) === passId;
+}
+
+function prunePasses(snapshot, { record = true } = {}) {
+  const checks = [...publishPasses.values()].map((pass) => ({
+    pass, reason: invalidPassReason(snapshot, pass), scope: scopeVersion(pass.groupId, pass.line),
+  }));
+  const changedRoutes = new Set(checks.filter(({ reason }) => reason === "route_changed").map(({ scope }) => scope));
   const expired = new Map();
-  for (const pass of publishPasses.values()) {
-    const { line } = pass;
-    const reason = invalidPassReason(snapshot, pass);
-    if (reason) {
-      const key = JSON.stringify([pass.id, line, reason]);
-      if (!expired.has(key)) expired.set(key, { passes: [], line, reason });
-      expired.get(key).passes.push(pass);
+  const valid = [];
+  for (const { pass, reason, scope } of checks) {
+    const changed = changedRoutes.has(scope);
+    if (!changed && !reason) {
+      valid.push(pass);
+    } else if (record) {
+      const batchKey = changed ? scope : JSON.stringify([pass.id, reason]);
+      if (!expired.has(batchKey)) expired.set(batchKey, { passes: [], line: pass.line, reason: changed ? "route_changed" : reason });
+      expired.get(batchKey).passes.push(pass);
     }
   }
   for (const { passes, line, reason } of expired.values()) {
-    passEvent(passes, line, "expired", { reason });
+    const message = reason === "route_changed" ? `发布线路已改变或查不到，${passes.length} 个账号的临时放行已失效。` : undefined;
+    passEvent(passes, line, "expired", { reason, ...(message && { message }) });
     updatePasses(passes, line, false);
   }
+  return valid;
 }
 
 /** The runner uses the grant ID again at the actual submission boundary. */
@@ -646,13 +701,12 @@ export function publishPassIds() {
   if (!publishPasses.size) return new Map();
   egressHolds();
   const snapshot = store.getEgressSnapshot();
-  if (!open().isTransaction) prunePasses(snapshot);
-  return new Map([...publishPasses.values()].filter((pass) => !invalidPassReason(snapshot, pass))
+  return new Map(prunePasses(snapshot, { record: !open().isTransaction })
     .map((pass) => [pass.accountId, pass.id]));
 }
 
 /** 在同一个写事务中记探测、基线、暂停和事件。 */
-function applyProbe(result, { holds, sequence, logins = new Map() }) {
+function applyProbe(result, { holds, sequence, logins = new Map(), changedLines = [] }) {
   const previous = store.getEgress();
   const stale = sequence != null && previous?.sequence != null
     ? sequence <= previous.sequence
@@ -662,14 +716,14 @@ function applyProbe(result, { holds, sequence, logins = new Map() }) {
     return { paused: [...before], resumed: [], adopted: [], loginBaselines: new Map(), stale: true };
   }
   const diagnostics = probeDiagnostics.get(result) ?? [];
-  const olderLines = sequence == null ? [] : [...passProbeFences]
-    .filter(([, fence]) => sequence <= fence).map(([line]) => line);
-  if (olderLines.length) {
-    // A probe already in flight when permission was granted cannot change that line's hold.
-    const keys = new Set([...result.lines.map((line) => line.key), ...olderLines]);
+  const staleLines = new Set(changedLines);
+  if (sequence != null) for (const [line, fence] of passProbeFences) if (sequence <= fence) staleLines.add(line);
+  if (staleLines.size) {
+    // Neither a previous route nor a probe started before the grant can change the hold.
+    const keys = new Set([...result.lines.map((line) => line.key), ...staleLines]);
     result = {
       ...result,
-      lines: [...keys].map((line) => lineResult(olderLines.includes(line) ? previous : result, line)).filter(Boolean),
+      lines: [...keys].map((line) => lineResult(staleLines.has(line) ? previous : result, line)).filter(Boolean),
     };
   }
   const accounts = activeAccounts();
@@ -736,8 +790,8 @@ function applyProbe(result, { holds, sequence, logins = new Map() }) {
 
 const probeListeners = new Set();
 
-function commitProbe(result, { sequence, logins } = {}) {
-  const outcome = store.withEgressWrite(() => applyProbe(result, { holds: egressHolds(), sequence, logins }));
+function commitProbe(result, { sequence, logins, changedLines } = {}) {
+  const outcome = store.withEgressWrite(() => applyProbe(result, { holds: egressHolds(), sequence, logins, changedLines }));
   if (!outcome.stale) {
     if (publishPasses.size) prunePasses(store.getEgressSnapshot());
     for (const listener of probeListeners) listener(result.at);
@@ -791,8 +845,8 @@ export async function recordLogin(accountId, { at = Date.now(), ...options } = {
 let deviceProbe = null;
 
 // Timer, login and manual commands share an in-progress device probe.
-function runProbe(options, login = null) {
-  const shared = Object.keys(options).length === 0;
+function runProbe({ readSystem, ...options }, login = null) {
+  const shared = !readSystem && Object.keys(options).length === 0;
   if (shared && deviceProbe) {
     if (login) deviceProbe.logins.set(...login);
     return deviceProbe.promise;
@@ -801,8 +855,25 @@ function runProbe(options, login = null) {
   const sequence = store.nextEgressProbeSequence();
   const logins = new Map(login ? [login] : []);
   const startedAt = Date.now();
+  const routes = refreshPublishPassRoutes({ readSystem });
+  const watched = [...publishPasses.values()];
   const promise = probeEgress({ now: startedAt, ...options })
-    .then((result) => ({ result, ...commitProbe(result, { sequence, logins }) }))
+    .then((result) => {
+      const changedLines = new Set();
+      if (watched.length) {
+        const current = readPassRoutes(readSystem);
+        for (const pass of watched) {
+          if (!routeChanged(pass, routesFor(routes, pass.platform), routesFor(current, pass.platform))) continue;
+          changedLines.add(pass.line);
+          if (publishPasses.get(pass.accountId)?.id === pass.id) pass.routeChanged = true;
+        }
+      }
+      const outcome = commitProbe(result, { sequence, logins, changedLines });
+      const lines = routes ? result.lines.map((item) => ({
+        ...item, routeFingerprint: routes.probe(item.echo ?? LINES.find((line) => line.key === item.key)?.echo),
+      })) : result.lines;
+      return { result: { ...result, lines }, ...outcome };
+    })
     .finally(() => { if (shared) deviceProbe = null; });
   if (shared) deviceProbe = { logins, promise, startedAt };
   return promise;
@@ -837,14 +908,12 @@ function pausedRows(rows, { accountId = null, line = null }) {
 
 function passConfirmation(snapshot, paused, { groupId, line, action }) {
   const unknown = pausedRows(paused, { line }).filter((row) => row.locationUnknown && snapshot.holds[row.accountId]);
-  const accounts = action === "revoke" ? unknown.filter((row) => publishPasses.has(row.accountId)) : unknown;
-  const eligible = accounts.length > 0 && (action === "revoke" ||
-    (!blockedPassLine(lineResult(snapshot.state, line)) && accounts.every((row) => !publishPasses.has(row.accountId))));
+  const accounts = unknown.filter((row) => publishPasses.has(row.accountId) === (action === "revoke"));
   const targets = unknown.map(({ accountId }) => [
     accountId, passBinding(snapshot, accountId), publishPasses.get(accountId)?.id,
   ]).sort(([a], [b]) => a.localeCompare(b));
   const version = passVersions.get(scopeVersion(groupId, line)) ?? 0;
-  const digest = eligible && createHmac("sha256", serviceId).update(JSON.stringify([
+  const digest = accounts.length && createHmac("sha256", serviceId).update(JSON.stringify([
     groupId, line, action, version, targets, scopedMembership(snapshot, groupId, line),
   ])).digest("base64url");
   return {
@@ -859,7 +928,7 @@ function withPassStatus(row) {
   return { ...row, publishPass: true, note: PASS_NOTE };
 }
 
-export function changePublishPass({ groupId = null, line, action, confirmationCode, preview = false }) {
+export function changePublishPass({ groupId = null, line, action, confirmationCode, preview = false, readSystem } = {}) {
   const result = store.withEgressWrite(() => {
     egressHolds();
     const snapshot = store.getEgressSnapshot();
@@ -874,14 +943,15 @@ export function changePublishPass({ groupId = null, line, action, confirmationCo
       return { code, message };
     }
     if (preview) return { confirmation: { ...confirmation, accounts: confirmation.accounts.map(withPassStatus) } };
-    const affected = confirmation.accounts.map(({ accountId }) => ({
-      accountId, groupId: store.getAccount(accountId).group_id,
+    const affected = confirmation.accounts.map(({ accountId, platform }) => ({
+      accountId, platform, groupId: store.getAccount(accountId).group_id,
     }));
     const grant = action === "grant";
     // Allocate the identifiers here. Install the grants only after the write commits.
     const id = grant ? randomUUID() : null;
     const records = affected.map((row) => ({
       ...row, line, id, binding: passBinding(snapshot, row.accountId),
+      observedBlocked: blockedPassLine(lineResult(snapshot.state, line)),
     }));
     const type = grant ? "granted" : "revoked";
     const fence = grant ? store.nextEgressProbeSequence() : null;
@@ -891,7 +961,11 @@ export function changePublishPass({ groupId = null, line, action, confirmationCo
   if (result.code) throw Object.assign(new Error(result.message), { code: result.code });
   if (preview) return result;
   const { records, type, fence } = result;
-  if (fence !== null) passProbeFences.set(line, fence);
+  if (fence !== null) {
+    const routes = readPassRoutes(readSystem);
+    for (const record of records) record.routes = routesFor(routes, record.platform);
+    passProbeFences.set(line, fence);
+  }
   updatePasses(records, line, type === "granted");
   return { [type]: records.map((row) => row.accountId) };
 }
@@ -904,7 +978,7 @@ function locationNotices(snapshot, paused, groupId) {
     const domestic = line === "cn";
     const unknown = rows.some((r) => r.locationUnknown);
     const passing = rows.filter((r) => r.publishPass).length;
-    const action = passing ? "revoke" : "grant";
+    const action = passing === rows.length ? "revoke" : "grant";
     const pass = unknown ? passConfirmation(snapshot, rows, { groupId, line, action }) : null;
     const last = rows.find((r) => r.lastKnown)?.lastKnown;
     const current = unknown
@@ -926,7 +1000,7 @@ function locationNotices(snapshot, paused, groupId) {
       ...(pass?.code && { publishPass: {
         action, code: pass.code,
         detail: `${passing && last ? `上次在${place(last)}。` : ""}涉及 ${pass.accounts.length} 个账号。${pass.effect}`,
-        label: passing ? "撤销放行" : "仍然接着发",
+        label: action === "revoke" ? "撤销放行" : "仍然接着发",
       } }),
     }];
   });

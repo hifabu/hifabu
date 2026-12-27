@@ -71,15 +71,16 @@ function validateSalt(salt, caller) {
  *   hosts    平台的已知主机：`host`、`host:port`、`[v6]:port`，不写端口就是 443
  *   salt     本机随机盐，由调用方保管
  *   autoDetectUnused  调用方已经查明当前执行方式没有用到自动发现的代理时才传 true
+ *   useSystem  只在观察明确只读代理变量的旧版传输时传 false
  */
-export function resolveRoute({ env, system, hosts, salt, autoDetectUnused = false }) {
+export function resolveRoute({ env, system, hosts, salt, autoDetectUnused = false, useSystem = true }) {
   if (!env || typeof env !== "object") throw new TypeError("resolveRoute 要传 env");
   validateSalt(salt, "resolveRoute");
   if (!Array.isArray(hosts) || hosts.length === 0) throw new TypeError("resolveRoute 要传平台的已知主机");
   const targets = hosts.map(parseTarget);
 
   const found = {};
-  for (const [source, read] of [["env", () => fromEnv(env)], ["system", () => fromSystem(system, autoDetectUnused)]]) {
+  for (const [source, read] of [["env", () => fromEnv(env)], ["system", () => useSystem ? fromSystem(system, autoDetectUnused) : null]]) {
     try {
       found[source] = read();
     } catch (err) {
@@ -102,6 +103,49 @@ export function resolveRoute({ env, system, hosts, salt, autoDetectUnused = fals
   return verdicts[0]
     ? usable({ kind: "direct", source, reason: "all_hosts_bypassed", proxy: null, rules, salt })
     : usable({ kind: "proxy", source, reason: "static_proxy", proxy: first.proxy, rules, salt });
+}
+
+const platformHosts = {
+  bilibili: ["member.bilibili.com", "passport.bilibili.com"],
+  douyin: ["creator.douyin.com"],
+  shipinhao: ["channels.weixin.qq.com"],
+  xiaohongshu: ["creator.xiaohongshu.com"],
+  tiktok: ["www.tiktok.com"],
+  "tiktok-api": ["open.tiktokapis.com"],
+  youtube: ["www.googleapis.com", "oauth2.googleapis.com"],
+};
+const domesticBrowsers = new Set(["douyin", "shipinhao", "xiaohongshu"]);
+const legacyEnv = new Set(["tiktok-api", "youtube"]);
+
+/** Describe the routes for a pass without changing the way an adapter publishes. */
+export function publishRouteFingerprints({ env, system, salt, config = {} }) {
+  const from = (hosts, useSystem, variables = env) =>
+    resolveRoute({ env: variables, system, hosts, salt, useSystem }).fingerprint;
+  const host = (value, fallback) => value ? new URL(value).host : fallback;
+  const domestic = () => resolveDomesticRoute({ env, salt }).fingerprint;
+  return {
+    probe: (url) => url ? from([new URL(url).host], true, {}) : null,
+    account(platform) {
+      if (!Object.hasOwn(platformHosts, platform)) return { legacy: null, selected: null };
+      const hosts = platformHosts[platform];
+      try {
+        const targets = platform === "tiktok-api"
+          ? [host(env.TIKTOK_API_BASE || config.tiktok?.api_base, hosts[0])]
+          : platform === "youtube" ? [
+            host(env.YOUTUBE_API_BASE || config.youtube?.api_base, hosts[0]),
+            host(env.GOOGLE_TOKEN_BASE || config.youtube?.token_base, hosts[1]),
+          ] : hosts;
+        const legacy = platform === "bilibili" ? from(targets, true)
+          : legacyEnv.has(platform) ? from(targets, false)
+          : domesticBrowsers.has(platform) && env.HIFABU_DOMESTIC_PROXY !== "system" ? domestic()
+          : from(targets, true, {});
+        const selected = domesticBrowsers.has(platform) || platform === "bilibili" ? domestic() : from(targets, true);
+        return { legacy, selected };
+      } catch {
+        return { legacy: null, selected: null };
+      }
+    },
+  };
 }
 
 /** 这个地址能不能用已固定的线路。平台中途返回的新主机要先过这一关。 */

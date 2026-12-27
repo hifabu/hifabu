@@ -10,7 +10,7 @@
 
 import { enqueue, emit, open, newId, transitionPublish, verifyEgressDeferral, EGRESS_PASS_ENDED, WAITING_FOR_QUOTA_RESET } from "./index.mjs";
 import { AdapterError, ERROR_CODES } from "./errors.mjs";
-import { pausedAccountIds, publishPassIds } from "./egress.mjs";
+import { checkSelectedPassRoute, pausedAccountIds, publishPassIds, refreshPublishPassRoutes } from "./egress.mjs";
 import { collectBudgetDay, collectUsage, getCollectBudget, matchesInternationalExecution, recordInternationalExecution, nextCollectBudgetWindow, pauseForPlatformError, postStorageReady, expireAccountLogin, getAccount, hasAccountLoginEvidence, recordCollectSession, reserveCollectDetail, reserveCollectPage, reserveListSession, refundCollectSession, releaseListPage } from "./store.mjs";
 import { collectQuotaBlock, collectWindow, dailyCollectDetails, dailyCollectPages, dailyListSessions, isListKind, isListRejection, isScheduledList, LIST_HEAD_INTERVAL_MS, LIST_MANUAL } from "./collect-plan.mjs";
 import { listCheckedToday } from "./scheduler.mjs";
@@ -36,6 +36,7 @@ export function createRunner({
   now = Date.now,
   // 出口位置变了的账号（#310）：它们的任务留在队列里，不烧重试次数。
   heldLanes = pausedAccountIds,
+  readPassSystem,
   heldCollectionLanes = () => [],
   // 正在登录的账号：不领它的采集任务，领到后访问列表前还要再问一次。发布不受影响。
   loginBusyLanes = () => [],
@@ -110,10 +111,28 @@ export function createRunner({
   /**
    * 领取和会话扣账一起提交。关机后即使要收回租约，已使用的预算仍然留在账本里。
    */
-  function claim() {
+  function duePasses() {
+    const passes = publishPassIds();
+    if (!passes.size) return new Map();
+    const at = now();
+    const due = db().prepare(`
+      SELECT DISTINCT p.account_id FROM run r JOIN publish p ON r.target_id=p.id
+      JOIN account a ON a.id=p.account_id
+      WHERE r.kind='publish' AND r.target_type='publish' AND r.state='queued'
+        AND (r.run_after IS NULL OR r.run_after <= ?) AND (p.scheduled_at IS NULL OR p.scheduled_at <= ?)
+        AND p.state='queued' AND p.error_code IS NOT 'result_unconfirmed' AND p.mode IN ('auto','draft')
+        AND a.removed_at IS NULL AND a.is_manual=0 AND a.state IN ('ok','expiring')
+        AND (a.paused_until IS NULL OR a.paused_until <= ?)
+        AND p.account_id IN (SELECT value FROM json_each(?))
+    `).all(at, at, at, JSON.stringify([...passes.keys()]));
+    return new Map(due.map(({ account_id }) => [account_id, passes.get(account_id)]));
+  }
+
+  function claim(verifiedRoutes = new Map()) {
     const conn = db();
     const at = now();
-    publishPassIds(); // Record any expirations outside the claim transaction.
+    const due = duePasses();
+    refreshPublishPassRoutes({ accountIds: due.keys(), readSystem: readPassSystem });
     conn.exec("BEGIN IMMEDIATE");
     try {
       conn.prepare("UPDATE account SET paused_until=NULL, pause_reason=NULL WHERE paused_until <= ?").run(at);
@@ -148,6 +167,12 @@ export function createRunner({
       );
       const held = new Set(heldLanes());
       const passes = publishPassIds();
+      for (const [accountId, passId] of passes) {
+        if (due.get(accountId) !== passId || (handlers.publishPassRouteFingerprint &&
+            usesSubmissionLedger(getAccount(accountId)?.platform) && verifiedRoutes.get(accountId) !== passId)) {
+          passes.delete(accountId);
+        }
+      }
       const args = [at, Number(canClaimPublish()), Number(canClaimInternationalPublish()),
         JSON.stringify(INTERNATIONAL_SUBMISSION_PLATFORMS), JSON.stringify([...held]), at,
         JSON.stringify([...passes.keys()]), JSON.stringify([...heldCollectionLanes(), ...loginBusyLanes()])];
@@ -435,10 +460,22 @@ export function createRunner({
     );
     active.set(run.id, { beat: beat(run, tracked, lease), collecting: isCollection(run.kind) });
     try {
-      const beforeSubmit = run.egressPassId && (() => {
+      let freshRouteCheck;
+      const beforeSubmit = run.egressPassId && ((route) => {
+        if (db().isTransaction) {
+          if (!freshRouteCheck) throw passEnded;
+        } else {
+          refreshPublishPassRoutes({ accountIds: [run.lane], readSystem: readPassSystem });
+          // A reservation may re-enter this guard synchronously. Never carry that
+          // route reading across an await or spawn a system command with a write lock.
+          const check = {};
+          freshRouteCheck = check;
+          queueMicrotask(() => { if (freshRouteCheck === check) freshRouteCheck = null; });
+        }
         const account = getAccount(run.lane);
         if (publishPassIds().get(run.lane) !== run.egressPassId || !account || account.is_manual ||
-            account.paused_until > now() || !["ok", "expiring"].includes(account.state)) {
+            account.paused_until > now() || !["ok", "expiring"].includes(account.state) ||
+            (route !== undefined && !checkSelectedPassRoute(run.lane, run.egressPassId, route?.fingerprint ?? null))) {
           throw passEnded;
         }
       });
@@ -478,6 +515,7 @@ export function createRunner({
       clearInterval(active.get(run.id)?.beat);
       active.delete(run.id);
       if (isCollection(run.kind)) onCollectionFinished?.();
+      if (passEnded) publishPassIds();
     }
   }
 
@@ -487,7 +525,17 @@ export function createRunner({
     await sweep();
     const started = [];
     while (active.size < concurrency) {
-      const run = claim();
+      const verifiedRoutes = new Map();
+      if (handlers.publishPassRouteFingerprint) {
+        for (const [accountId, passId] of duePasses()) {
+          const account = getAccount(accountId);
+          if (!usesSubmissionLedger(account?.platform)) continue;
+          const fingerprint = await handlers.publishPassRouteFingerprint(account);
+          if (checkSelectedPassRoute(accountId, passId, fingerprint)) verifiedRoutes.set(accountId, passId);
+        }
+        if (stopping) break;
+      }
+      const run = claim(verifiedRoutes);
       if (!run) break;
       started.push(execute(run));
       if (!handlers[run.kind]) break; // unknown kind: fail fast instead of spinning

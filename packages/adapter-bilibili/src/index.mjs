@@ -253,6 +253,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
   };
   if (signal?.aborted) throw new AdapterError("timeout", "B 站续期后已中止，尚未上传");
   // Write before spawning: a killed worker can leave the CLI running or lose its receipt.
+  beforeSubmit?.refreshPassRoute?.();
   const reservation = ledger.reserve(publishId, beforeSubmit, route);
   if (!reservation) throw unconfirmed();
   let out;

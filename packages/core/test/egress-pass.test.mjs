@@ -9,7 +9,9 @@ import * as egress from "../src/egress.mjs";
 import { buildHandlers } from "../src/adapters.mjs";
 import { createCoreHandlers } from "../src/handlers.mjs";
 import { createRunner, queuePublish } from "../src/runner.mjs";
-import { publishClickLedger } from "../src/publish-flow.mjs";
+import { publishClickLedger, publishSubmissionLedger } from "../src/publish-flow.mjs";
+import { resolveRoute } from "../src/network-route.mjs";
+import { readSystemProxy, readSystemProxySync } from "../src/system-proxy.mjs";
 import { ADAPTER_SAMPLE_REQUESTS } from "../../driver-browser/test/fixtures/sample-requests.mjs";
 
 let home, db, group, domestic, overseas, now;
@@ -141,7 +143,7 @@ test("ACC-egress-pass-01/ACC-egress-hold-02 新增、移除、重新登录、线
   change();
   probe(unknown("cn", { code: "route_conflict" }));
   assert.equal(egress.publishPassIds().size, 0);
-  assert.throws(() => change(), { code: "egress_pass_stale" });
+  assert.deepEqual(change().granted, [domestic], "线路无法确定时仍可以主动放行");
   assert.deepEqual(events("egress.pass_expired").map((event) => event.reason),
     ["login", "hold_removed", "route_changed", "service_stopped", "route_changed"]);
   assert.equal(events("egress.restored").length, 0);
@@ -334,3 +336,273 @@ for (const running of ["auto_running", "draft_running"]) {
     assert.equal(row.scheduled_at, now);
   });
 }
+
+function fakeProxySettings(t) {
+  // The system proxy is the only source for the fake TikTok browser and the
+  // injected auto selector. Keep the developer machine's proxy out of the test.
+  store.removeAccount(overseas);
+  const keys = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"].flatMap((key) => [key, key.toLowerCase()]);
+  const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  for (const key of keys) delete process.env[key];
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  let port = 54321;
+  let reads = 0;
+  const run = (command, args, options) => {
+    assert.equal(command, "/usr/sbin/scutil");
+    assert.deepEqual(args, ["--proxy"]);
+    assert.equal(db.isTransaction, false, "不得在投稿账本写事务内执行系统命令");
+    if (options.timeout != null) assert.ok(options.timeout > 0 && options.timeout <= 2000);
+    reads++;
+    if (port === null) throw Object.assign(new Error("read failed"), { code: "ETIMEDOUT" });
+    return `<dictionary> {\n  HTTPSEnable : 1\n  HTTPSPort : ${port}\n  HTTPSProxy : 127.0.0.1\n}\n`;
+  };
+  const readSystem = () => readSystemProxySync({ platform: "darwin", run });
+  return {
+    switchTo: (value) => { port = value; }, readSystem, reads: () => reads,
+    asyncRead: () => readSystemProxy({ platform: "darwin", run: async (...args) => run(...args) }),
+    select: ({ salt }) => resolveRoute({ env: {}, system: readSystem(), hosts: ["www.tiktok.com"], salt }),
+  };
+}
+
+const grantIntl = (readSystem) => egress.changePublishPass({
+  groupId: group, line: "intl", action: "grant", confirmationCode: notice("intl").publishPass.code, readSystem,
+});
+const probeIntl = (country, readSystem) => egress.probeNow({
+  now: ++now, readSystem, lines: [egress.LINES[1]], getText: async () => "8.8.8.8",
+  geo: { city: { lookup: () => country ? { country: { iso_code: country } } : null } },
+  log: () => {},
+});
+
+test("ACC-egress-pass-01 真实 probeNow 同一回显 IP 下识别不同代理端口，关闭原放行", async (t) => {
+  const proxy = fakeProxySettings(t);
+  const accountId = add("tiktok");
+  await probeIntl("US", proxy.readSystem);
+  await probeIntl("JP", proxy.readSystem);
+  await probeIntl(null, proxy.readSystem);
+  grantIntl(proxy.readSystem);
+  const before = (await probeIntl(null, proxy.readSystem)).result.lines[0];
+  const id = egress.publishPassIds().get(accountId);
+  assert.ok(id && before.routeFingerprint);
+  proxy.switchTo(54322);
+  const after = (await probeIntl(null, proxy.readSystem)).result.lines[0];
+  assert.equal(before.ip, "8.8.8.8");
+  assert.equal(after.ip, before.ip);
+  assert.notEqual(after.routeFingerprint, before.routeFingerprint);
+  assert.equal(egress.publishPassIds().has(accountId), false);
+  assert.ok(egress.pausedAccountIds().includes(accountId));
+  assert.equal(notice("intl").publishPass.label, "仍然接着发");
+  assert.equal(events("egress.pass_expired").length, 1);
+  assert.equal(events("egress.pass_expired")[0].reason, "route_changed");
+  assert.doesNotMatch(JSON.stringify(view()), /54321|54322|routeFingerprint/);
+});
+
+test("ACC-egress-pass-01 探测期间换路后，旧线路的已知国家不能解除暂停", async (t) => {
+  const proxy = fakeProxySettings(t);
+  const accountId = add("tiktok");
+  await probeIntl("US", proxy.readSystem);
+  await probeIntl("JP", proxy.readSystem);
+  await probeIntl(null, proxy.readSystem);
+  grantIntl(proxy.readSystem);
+  const response = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const pending = egress.probeNow({
+    now: ++now, readSystem: proxy.readSystem, lines: [egress.LINES[1]],
+    getText: () => { started.resolve(); return response.promise; },
+    geo: { city: { lookup: () => ({ country: { iso_code: "US" } }) } }, log: () => {},
+  });
+  await started.promise;
+  proxy.switchTo(54322);
+  response.resolve("8.8.8.8");
+  assert.deepEqual((await pending).resumed, []);
+  assert.equal(egress.publishPassIds().has(accountId), false);
+  assert.ok(egress.pausedAccountIds().includes(accountId));
+  assert.equal(events("egress.pass_expired").length, 1);
+  assert.deepEqual((await probeIntl("US", proxy.readSystem)).resumed, [accountId]);
+});
+
+test("ACC-egress-pass-02 无新探测时核对适配器所选线路，旧放行不能领取浏览器平台稿", async (t) => {
+  const proxy = fakeProxySettings(t);
+  const accountId = add("tiktok");
+  await probeIntl("US", proxy.readSystem);
+  await probeIntl("JP", proxy.readSystem);
+  await probeIntl(null, proxy.readSystem);
+  grantIntl(proxy.readSystem);
+  const row = queued(accountId);
+  let submissions = 0;
+  const handler = buildHandlers([{ platform: "tiktok", publish: "web", collect: "none", adapter: {
+    publish({ beforeSubmit }) { beforeSubmit(); submissions++; },
+  } }], { resolveSubmissionRoute: proxy.select });
+  const runner = createRunner({ handlers: handler, readPassSystem: proxy.readSystem, now: () => now });
+  proxy.switchTo(54322);
+  assert.equal(await runner.tick(), 0);
+  assert.equal(submissions, 0);
+  assert.equal(egress.publishPassIds().has(accountId), false);
+  assert.deepEqual({ ...db.prepare("SELECT state, attempts FROM run WHERE id=?").get(row.runId) }, { state: "queued", attempts: 0 });
+  assert.equal(events("egress.pass_expired").length, 1);
+});
+
+test("ACC-egress-pass-02 实际选路与授权不符时，即使系统代理未变也不能领取", async (t) => {
+  const proxy = fakeProxySettings(t);
+  const accountId = add("tiktok");
+  await probeIntl("US", proxy.readSystem);
+  await probeIntl("JP", proxy.readSystem);
+  await probeIntl(null, proxy.readSystem);
+  grantIntl(proxy.readSystem);
+  queued(accountId);
+  const alternate = readSystemProxySync({ platform: "darwin", run: () =>
+    "<dictionary> {\n  HTTPSEnable : 1\n  HTTPSPort : 54322\n  HTTPSProxy : 127.0.0.1\n}\n",
+  });
+  const handlers = buildHandlers([{ platform: "tiktok", publish: "web", collect: "none", adapter: {
+    publish() { assert.fail("选线不符时不能进适配器"); },
+  } }], {
+    resolveSubmissionRoute: ({ salt }) => resolveRoute({ env: {}, system: alternate, hosts: ["www.tiktok.com"], salt }),
+  });
+  assert.equal(await createRunner({ handlers, readPassSystem: proxy.readSystem, now: () => now }).tick(), 0);
+  assert.equal(events("egress.pass_expired").length, 1);
+});
+
+test("ACC-egress-pass-02 接口平台领取后、写账本前切换代理，提交为零且保留原队列", async (t) => {
+  const proxy = fakeProxySettings(t);
+  const accountId = add("tiktok-api");
+  await probeIntl("US", proxy.readSystem);
+  await probeIntl("JP", proxy.readSystem);
+  await probeIntl(null, proxy.readSystem);
+  grantIntl(proxy.readSystem);
+  const row = queued(accountId);
+  const ledger = publishSubmissionLedger("tiktok-api");
+  let submissions = 0;
+  let switched = false;
+  const handlers = buildHandlers([{ platform: "tiktok-api", publish: "api", collect: "none", adapter: {
+    publish({ route, beforeSubmit }) {
+      if (!switched) {
+        switched = true;
+        proxy.switchTo(54322);
+      }
+      beforeSubmit();
+      const reads = proxy.reads();
+      assert.ok(ledger.reserve(row.id, beforeSubmit, route));
+      assert.equal(proxy.reads(), reads, "事务内只比对最近一次读到的指纹");
+      submissions++;
+      return { id: "one", state: "published", visibility: "public", url: "https://example.test/one" };
+    },
+  } }], { resolveSubmissionRoute: proxy.select });
+  const runner = createRunner({ handlers, readPassSystem: proxy.readSystem, now: () => now });
+  assert.equal(await runner.tick(), 1);
+  assert.equal(submissions, 0);
+  assert.equal(ledger.read(row.id), null);
+  assert.deepEqual({ ...db.prepare("SELECT state, attempts FROM run WHERE id=?").get(row.runId) }, { state: "queued", attempts: 0 });
+  assert.equal(await runner.tick(), 0);
+  assert.equal(events("egress.pass_expired").length, 1);
+  grantIntl(proxy.readSystem);
+  assert.equal(await runner.tick(), 1);
+  assert.equal(submissions, 1);
+  assert.equal(store.getPublish(row.id).state, "published");
+});
+
+test("ACC-egress-pass-01/02 读不出线路会终止已知放行，未知可重授权，仍未知不失效", async (t) => {
+  const proxy = fakeProxySettings(t);
+  const accountId = add("tiktok");
+  await probeIntl("US", proxy.readSystem);
+  await probeIntl("JP", proxy.readSystem);
+  await probeIntl(null, proxy.readSystem);
+  grantIntl(proxy.readSystem);
+  const row = queued(accountId);
+  proxy.switchTo(null);
+  const runner = createRunner({ readPassSystem: proxy.readSystem, now: () => now, handlers: {
+    publish() { assert.fail("旧放行失效后不能提交"); },
+  } });
+  assert.equal(await runner.tick(), 0);
+  assert.equal(egress.publishPassIds().has(accountId), false);
+  grantIntl(proxy.readSystem);
+  const id = egress.publishPassIds().get(accountId);
+  await probeIntl(null, proxy.readSystem);
+  assert.equal(egress.publishPassIds().get(accountId), id);
+  proxy.switchTo(54322);
+  assert.equal(await runner.tick(), 0);
+  assert.equal(egress.publishPassIds().has(accountId), false);
+  assert.equal(events("egress.pass_expired").length, 2);
+  assert.equal(store.getPublish(row.id).state, "queued");
+});
+
+test("ACC-egress-pass-02 同一配置异步与同步指纹一致，普通队列不读放行线路", async (t) => {
+  const proxy = fakeProxySettings(t);
+  const lookup = { salt: "release-machine-test-salt", env: {}, hosts: ["www.tiktok.com"] };
+  const original = resolveRoute({ ...lookup, system: await proxy.asyncRead() }).fingerprint;
+  assert.ok(original);
+  assert.equal(resolveRoute({ ...lookup, system: proxy.readSystem() }).fingerprint, original);
+  probe(unknown("cn"), us);
+  change();
+  queued(add("youtube"));
+  const reads = proxy.reads();
+  const runner = createRunner({ handlers: { publish() {} }, readPassSystem: proxy.readSystem, now: () => now });
+  assert.equal(await runner.tick(), 1);
+  assert.equal(proxy.reads(), reads);
+});
+
+test("ACC-egress-pass-01/02 同组海外网页和接口共用一次放行，任一路线改变都一次失效", async (t) => {
+  const proxy = fakeProxySettings(t);
+  const browser = add("tiktok");
+  const api = add("youtube");
+  const otherGroup = store.addGroup({ name: "另一个演示组" }).id;
+  const otherApi = store.addAccount({ platform: "youtube", groupId: otherGroup }).id;
+  await probeIntl("US", proxy.readSystem);
+  await probeIntl("JP", proxy.readSystem);
+  await probeIntl(null, proxy.readSystem);
+  assert.deepEqual(grantIntl(proxy.readSystem).granted.sort(), [browser, api].sort());
+  egress.changePublishPass({
+    groupId: otherGroup, line: "intl", action: "grant", readSystem: proxy.readSystem,
+    confirmationCode: egress.view({ groupId: otherGroup }).notices[0].publishPass.code,
+  });
+  change();
+  const apiRow = queued(api);
+  queued(domestic);
+  queued(otherApi);
+  const submitted = [];
+  const runner = createRunner({ readPassSystem: proxy.readSystem, now: () => now, handlers: {
+    publish(run, _budget, { beforeSubmit }) {
+      beforeSubmit();
+      submitted.push(run.lane);
+    },
+  } });
+  proxy.switchTo(54322);
+  assert.equal(await runner.tick(), 2);
+  assert.deepEqual(submitted.sort(), [domestic, otherApi].sort());
+  const browserRow = queued(browser);
+  assert.equal(await runner.tick(), 0);
+  for (const { runId } of [apiRow, browserRow]) {
+    assert.deepEqual({ ...db.prepare("SELECT state, attempts FROM run WHERE id=?").get(runId) }, { state: "queued", attempts: 0 });
+  }
+  const expired = events("egress.pass_expired");
+  assert.equal(expired.length, 1);
+  assert.equal(expired[0].accountCount, 2);
+  assert.deepEqual(expired[0].accountIds.sort(), [browser, api].sort());
+  assert.equal(notice("intl").publishPass.label, "仍然接着发");
+  assert.equal(notice("cn").publishPass.label, "撤销放行");
+  grantIntl(proxy.readSystem);
+  assert.equal(await runner.tick(), 2);
+  assert.deepEqual(submitted.slice(2).sort(), [browser, api].sort());
+});
+
+test("ACC-egress-pass-01 同类一个账号登录后可再放行，另一个保留原放行", async (t) => {
+  const proxy = fakeProxySettings(t);
+  const browser = add("tiktok");
+  const api = add("youtube");
+  await probeIntl("US", proxy.readSystem);
+  await probeIntl("JP", proxy.readSystem);
+  await probeIntl(null, proxy.readSystem);
+  grantIntl(proxy.readSystem);
+  const id = egress.publishPassIds().get(api);
+  await egress.recordLogin(browser, { geo: {}, now: ++now, readSystem: proxy.readSystem, log: () => {} });
+  assert.equal(egress.publishPassIds().get(api), id);
+  assert.equal(egress.publishPassIds().has(browser), false);
+  assert.equal(notice("intl").publishPass.label, "仍然接着发");
+  assert.match(notice("intl").publishPass.detail, /涉及 1 个账号/);
+  assert.deepEqual(grantIntl(proxy.readSystem).granted, [browser]);
+  assert.equal(egress.publishPassIds().get(api), id);
+  assert.equal(notice("intl").publishPass.label, "撤销放行");
+});

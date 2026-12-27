@@ -304,6 +304,15 @@ export function buildHandlers(adapters, {
       throw new AdapterError("route_unknown", "无法确认投稿线路及其指纹");
     }
   });
+  if (autoRoute) {
+    handlers.publishPassRouteFingerprint = async (account) => {
+      try {
+        return (await autoRoute({ platform: account.platform, account_id: account.id })).fingerprint;
+      } catch {
+        return null;
+      }
+    };
+  }
 
   // The platform lives on the publish row, not on the run: the runner stays platform-agnostic.
   const platformOf = (publishId) =>
@@ -606,17 +615,28 @@ export function buildHandlers(adapters, {
       reportProgress();
       let input;
       const runAdapter = Promise.resolve().then(async () => {
-        const route = usesLedger && autoRoute ? await autoRoute(row) : undefined;
+        let route;
+        if (usesLedger && autoRoute) {
+          try {
+            route = await autoRoute(row);
+          } catch (err) {
+            passGuard?.(null);
+            throw err;
+          }
+        }
         controller.signal.throwIfAborted();
         if (!stillCurrent()) throw new AdapterError("timeout", "发布任务已被收回");
+        if (route) passGuard?.(route);
+        const beforeSubmit = () => {
+          if (!stillCurrent()) throw new AdapterError("timeout", "发布任务已被收回");
+          passGuard?.(route);
+        };
+        if (passGuard) beforeSubmit.refreshPassRoute = beforeSubmit;
         // 素材路径由 core 按平台稿的语言版本解析后传入（ACC-v2-confirm-07）。
         input = publishInputFor(publishId, {
           signal: controller.signal,
           ...(route && { route }),
-          ...(usesLedger || passGuard ? { beforeSubmit: () => {
-            if (!stillCurrent()) throw new AdapterError("timeout", "发布任务已被收回");
-            passGuard?.();
-          } } : {}),
+          ...(usesLedger || passGuard ? { beforeSubmit } : {}),
           ...(row.platform === "bilibili" && { queued: true }),
           onStep: (label) => {
             if (!label || finished) return;

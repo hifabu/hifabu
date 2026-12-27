@@ -354,8 +354,9 @@ export async function checkLatest(opts) {
   return (await inspectRelease(opts)).check;
 }
 
-/** 检查并记下时间与结果；检查失败由调用方处理。 */
-export async function recordCheck(opts = {}) {
+let pendingCheck = null;
+
+async function checkAndSave(opts) {
   try {
     const r = await checkLatest(opts);
     patchState({ last_check_at: Date.now(), last_check: { latest: r.latest, behind: r.behind, up_to_date: r.upToDate, message: r.message, commits: r.commits, latestVersion: r.latestVersion, notes: r.notes }, last_check_error: null });
@@ -364,6 +365,12 @@ export async function recordCheck(opts = {}) {
     patchState({ last_check_error: { at: Date.now(), message: err.message } });
     throw err;
   }
+}
+
+/** 共用守护进程正在进行的检查，检查失败由各调用方处理。 */
+export function recordCheck(opts = {}) {
+  pendingCheck ??= checkAndSave(opts).finally(() => { pendingCheck = null; });
+  return pendingCheck;
 }
 
 // ---------------------------------------------------------------- 空闲判断
@@ -531,6 +538,7 @@ export function statusView({ now = Date.now() } = {}) {
     lastCheckAgeMs: s.last_check_at ? Math.max(0, now - s.last_check_at) : null,
     lastCheck: s.last_check ?? null,
     lastCheckError: s.last_check_error ?? null,
+    checking: Boolean(pendingCheck),
     lastUpdate: s.last_update ?? null,
     lastFailure: s.last_failure ?? null,
     inProgress: Boolean(s.in_progress && now - (s.in_progress.since ?? 0) < 30 * 60e3),

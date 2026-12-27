@@ -5,9 +5,9 @@
 
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, normalize, parse, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, resolve, sep, win32 } from "node:path";
 import { types } from "node:util";
-import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit, MISSED_WHILE_LOGGED_OUT, SHIPINHAO_PUBLIC_RECONFIRM, RESTORED_BY_OPERATOR, RESTORED_BY_DELIVERY, TIKTOK_APP_RECONFIRM, PUBLISH_TRANSITIONS } from "./index.mjs";
+import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit, MISSED_WHILE_LOGGED_OUT, SHIPINHAO_PUBLIC_RECONFIRM, RESTORED_BY_OPERATOR, TIKTOK_APP_RECONFIRM, PUBLISH_TRANSITIONS } from "./index.mjs";
 import { queueCollect, queuePublish } from "./runner.mjs";
 import { INTERNATIONAL_SUBMISSION_PLATFORMS, publishClickLedger, publishSubmissionLedger } from "./publish-flow.mjs";
 import {
@@ -857,32 +857,6 @@ function refreshRelayDrafts(conn, cutId, versionId, { copy, latest, now, draftTa
   return { removed, changed, publishedChanged };
 }
 
-export function wasWithdrawnByDelivery(publishId) {
-  const conn = open();
-  const row = getPublish(publishId);
-  if (row?.state !== "canceled" || isPublishDeleted(publishId) || hasPublishedRecord(conn, row)) return false;
-  const cancellation = conn.prepare(`SELECT json_extract(payload_json, '$.from') AS prior,
-      json_extract(payload_json, '$.reason') AS reason FROM event
-      WHERE publish_id = ? AND type = 'publish.state_changed' AND json_extract(payload_json, '$.to') = 'canceled'
-      ORDER BY rowid DESC LIMIT 1`).get(publishId);
-  if (cancellation?.reason !== "delivery_targets_changed" || !CONFIRMABLE_STATES.includes(cancellation.prior)) return false;
-  try {
-    const history = submissionHistory(publishEvidenceEvents(conn).all(row.id), row);
-    return !history.draftSent && !history.doubt && submissionRecords(row).every((record) => record === null);
-  } catch {
-    return false;
-  }
-}
-
-export function restoreWithdrawnDeliveryDraft(publishId, { scheduledAt, requestedAt, overrides }) {
-  if (!wasWithdrawnByDelivery(publishId)) throw coded("publish_changed", "这条平台稿已变更，不能按清单恢复");
-  transitionPublish(publishId, "pending_confirm", { reason: RESTORED_BY_DELIVERY, patch: {
-    scheduled_at: scheduledAt, requested_at: requestedAt, time_source: requestedAt == null ? "system" : "delivery",
-    overrides_json: overrides ? JSON.stringify(overrides) : null,
-    error_code: null, error_message: null, skipped_individually: 0,
-  } });
-}
-
 /**
  * 入库一个作品（`hifabu work add`）：作品 → 成片 → 语言版本。
  *
@@ -899,7 +873,6 @@ export function upsertWork({ title, source = null, cuts, meta = null, ai_generat
 } = {}) {
   const deliveryV1 = deliveryKey != null;
   const { t, plan, sourceKey } = checkWorkPlan({ title, source, cuts, ai_generated }, { deliveryV1, allowCopyOverlimit: relay });
-  const legacyRoot = relay && !deliveryV1 ? legacyRootSource(source, sourceKey) : null;
 
   const conn = open();
   const now = Date.now();
@@ -912,7 +885,7 @@ export function upsertWork({ title, source = null, cuts, meta = null, ai_generat
     let work = deliveryV1
       ? conn.prepare("SELECT work_id AS id FROM relay_work_key WHERE scope = ? AND work_key = ?").get(relayScope, deliveryKey)
       : conn.prepare("SELECT id FROM work WHERE source = ? AND title = ?").get(sourceKey, t);
-    if (relay) assertDeliveryWorkKept({ deliveryKey, relayScope, sourceKey, title: t, source });
+    if (relay) assertDeliveryWorkKept({ deliveryKey, relayScope, sourceKey, title: t });
     if (relay && !deliveryV1 && !work) {
       const matches = conn.prepare("SELECT id FROM work WHERE source = ? LIMIT 2").all(sourceKey);
       if (matches.length > 1) fail(`同一来源有多个作品，无法确定要更新哪一个：请用已有作品的标题重新交付「${t}」`);
@@ -929,7 +902,12 @@ export function upsertWork({ title, source = null, cuts, meta = null, ai_generat
       if (deliveryV1) conn.prepare("INSERT INTO relay_work_key (scope, work_key, work_id) VALUES (?,?,?)").run(relayScope, deliveryKey, id);
       work = { id };
     }
-    if (legacyRoot != null) putMeta(`relay.legacy-root.${work.id}`, legacyRoot);
+    const pathTail = !deliveryV1 ? windowsPathTail(sourceKey) : null;
+    if (pathTail != null) {
+      const root = source == null ? "" : win32.parse(source.trim()).root;
+      if (relay && (root === "/" || root === "\\")) putMeta(legacyRootKey(work.id), pathTail);
+      else if (!existed) putMeta(legacyRootKey(work.id), false);
+    }
     // 交付通常只有一支成片。改了片名也沿用原成片和平台稿，多成片清单继续按片名匹配。
     const priorCuts = relay && existed && plan.length === 1
       ? conn.prepare("SELECT id FROM cut WHERE work_id = ? LIMIT 2").all(work.id)
@@ -3925,13 +3903,8 @@ export const isWorkDeleted = (workId) =>
   Boolean(open().prepare("SELECT 1 FROM work_deletion WHERE work_id = ?").get(workId));
 const deletedMessage = (row) => `${platformName(row.platform)}这条已经删除`;
 
-// Windows 会给 Unix 制作机交来的 / 开头路径补上发布进程的盘符。旧版重启在另一盘时，
-// 同一来源可能变成另一个绝对路径。记下不含盘符的部分，让 SQLite 也能拦住这种重交。
-function legacyRootSource(source, sourceKey) {
-  if (process.platform !== "win32" || source == null) return null;
-  const { root } = parse(source.trim());
-  return root === "/" || root === "\\" ? sourceKey.slice(2) : null;
-}
+const windowsPathTail = (source) => /^[a-z]:\\/i.test(source ?? "") ? source.slice(2) : null;
+const legacyRootKey = (workId) => `relay.legacy-root.${workId}`;
 
 export function assertPublishNotDeleted(row) {
   if (isPublishDeleted(row.id)) throw coded("publish_deleted", `${deletedMessage(row)}，不能再操作`);
@@ -3948,7 +3921,7 @@ export function assertWorkNotDeleted(workId, fromRelay = false) {
  * 这一期对上的作品删过就抛错，投递由拉取流程留住。v1 按期标识认；旧清单按来源认，
  * 改了标题又对上好几个作品时，只要其中有删过的也先留住，不当成失败丢掉。
  */
-export function assertDeliveryWorkKept({ deliveryKey, relayScope = "", sourceKey, title, source }) {
+export function assertDeliveryWorkKept({ deliveryKey, relayScope = "", sourceKey, title }) {
   const conn = open();
   let ids;
   if (deliveryKey != null) {
@@ -3956,7 +3929,7 @@ export function assertDeliveryWorkKept({ deliveryKey, relayScope = "", sourceKey
   } else {
     const exact = conn.prepare("SELECT id FROM work WHERE source = ? AND title = ?").all(sourceKey, title);
     ids = exact.length ? exact : conn.prepare("SELECT id FROM work WHERE source = ?").all(sourceKey);
-    const root = legacyRootSource(source, sourceKey);
+    const root = windowsPathTail(sourceKey);
     if (root != null) {
       ids.push(...conn.prepare(`SELECT d.work_id AS id FROM work_deletion d
         JOIN meta m ON m.key = 'relay.legacy-root.' || d.work_id WHERE m.value = ?`).all(JSON.stringify(root)));
@@ -4198,8 +4171,10 @@ function runDeletion(target, version, { repeated, apply }) {
     }, { immediate: true });
   } catch (err) {
     if (where) {
-      emit({ type: where.publishId ? "publish.delete_rejected" : "work.delete_rejected", severity: "warn",
-        payload: { ...where, version, error_code: err.code ?? "delete_failed", message: err.message } });
+      const type = where.publishId ? "publish.delete_rejected" : "work.delete_rejected";
+      const payload = { ...where, version, error_code: err.code ?? "delete_failed", message: err.message };
+      const mark = createHash("sha256").update(JSON.stringify([payload, err.current?.version])).digest("hex");
+      emit({ type, severity: "warn", payload, dedupeKey: `${type}:${mark}` });
     }
     throw err;
   }
@@ -4229,7 +4204,13 @@ export function deleteWork({ workId, version = null }) {
     },
     apply: (conn, list, now) => {
       for (const { publishId } of list.delete) deletePublishRow(conn, { publishId, workId, version, now });
-      if (list.removesWork) conn.prepare("INSERT INTO work_deletion (work_id, list_version, deleted_at) VALUES (?,?,?)").run(workId, version, now);
+      if (list.removesWork) {
+        // 旧库只存解析后的路径，原清单是否自带盘符已无法区分。遇到相同路径尾部先保留投递，交给人工确认。
+        const pathTail = windowsPathTail(getWork(workId).source);
+        if (pathTail != null) conn.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)")
+          .run(legacyRootKey(workId), JSON.stringify(pathTail));
+        conn.prepare("INSERT INTO work_deletion (work_id, list_version, deleted_at) VALUES (?,?,?)").run(workId, version, now);
+      }
       const n = list.delete.length;
       const result = {
         workId, title: list.title, version, workRemoved: list.removesWork,
@@ -4693,8 +4674,7 @@ function approveBatchIn({ cutId, when, seen, at, missingClock, now, pendingMarks
   if (new Set(all.map((r) => r.work_id)).size > 1) fail("一次只能确认同一个作品的平台稿");
   const what = cut ? `成片「${cut.title}」` : "这几条";
   const { removed, incomplete, blocked, batch: ready, perItem } = confirmBatch(all, preflightDraft);
-  const deleted = all.filter((r) => r.state === "canceled" && isPublishDeleted(r.id))
-    .map((r) => ({ publishId: r.id, platform: r.platform, handle: r.handle, reason: deletedMessage(r) }));
+  const deleted = deletedDrafts(all);
   const named = new Set((seen ?? []).map(markedId));
   // 带了标记就只确认看过的；整支先不发的稿没在看的那份里，不顺带确认。
   const batch = seen ? ready.filter((r) => named.has(r.id) || r.state === "pending_confirm") : ready;
@@ -4775,11 +4755,14 @@ export function publishManual({ publishId }) {
 export function skipCut({ cutId }) {
   const cut = requireCut(cutId);
   const all = confirmRows("p.cut_id = ?", cutId);
+  const deleted = deletedDrafts(all);
+  const details = deleted.length ? { deleted } : {};
   const rows = all.filter((r) => r.state === "pending_confirm");
   if (!rows.length) {
     if (all.some((r) => r.state === "skipped")) {
-      return { cutId, title: cut.title, skipped: [], already: true, message: "这支已经先不发了" };
+      return { cutId, title: cut.title, skipped: [], already: true, message: "这支已经先不发了", ...details };
     }
+    if (deleted.length) throw coded("publish_deleted", `成片「${cut.title}」没有等确认的平台稿：${deleted.map(({ reason }) => reason).join("；")}`, details);
     fail(`成片「${cut.title}」没有等确认的平台稿可以跳过`);
   }
   const skipped = inTransaction(() =>
@@ -4788,7 +4771,12 @@ export function skipCut({ cutId }) {
       return { publishId: r.id, platform: r.platform, handle: r.handle, state: "skipped" };
     }),
   );
-  return { cutId, title: cut.title, skipped, next: `以后想发：vk publish approve --cut ${cutId}` };
+  return { cutId, title: cut.title, skipped, next: `以后想发：vk publish approve --cut ${cutId}`, ...details };
+}
+
+function deletedDrafts(rows) {
+  return rows.filter((r) => r.state === "canceled" && isPublishDeleted(r.id))
+    .map((r) => ({ publishId: r.id, platform: r.platform, handle: r.handle, reason: deletedMessage(r) }));
 }
 
 export function skipPublish({ cutId = null, publishId = null }) {

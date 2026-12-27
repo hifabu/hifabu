@@ -144,6 +144,30 @@ test("ACC-delete-02 重复同一次删除得到同样的结果，不多记事件
   assert.deepEqual([dump(), counts()], before);
 });
 
+test("ACC-delete-02 重放被拒绝的删除返回相同清单，证据确有变化才另留拒绝事件", () => {
+  const f = fixture();
+  const publishId = f.draft("bilibili");
+  for (const [command, args] of [["publish.delete", { publishId }], ["work.delete", { workId: f.workId }]]) {
+    const rejected = `${command}_rejected`;
+    const baseline = events(rejected).length;
+    const submit = () => {
+      let current;
+      assert.throws(() => handlers[command]({ ...args, version: "stale" }), (err) => {
+        current = err.current;
+        return err.code === "delete_list_changed";
+      });
+      return current;
+    };
+    const first = submit();
+    assert.equal(events(rejected).length, baseline + 1);
+    assert.deepEqual(submit(), first);
+    assert.equal(events(rejected).length, baseline + 1);
+    db().prepare("UPDATE cut SET rev = rev + 1 WHERE id = ?").run(f.cutIds[0]);
+    assert.notEqual(submit().version, first.version);
+    assert.equal(events(rejected).length, baseline + 2);
+  }
+});
+
 test("ACC-delete-02 已有的点击记录变化时也要重新预览", () => {
   const f = fixture();
   const id = f.draft("douyin");
@@ -678,6 +702,25 @@ test("ACC-delete-05 领任务时跳过已删除的稿，别的任务照常领", 
   assert.ok(claimed.includes(live));
   assert.ok(!claimed.includes(stale));
   assert.deepEqual({ ...db().prepare("SELECT state, last_error FROM run WHERE id = ?").get(stale) }, { state: "canceled", last_error: "这条平台稿已经删除" });
+});
+
+test("ACC-delete-05 旧卡片按成片先不发时会说明被删除的平台稿", () => {
+  const f = fixture();
+  const id = f.draft("bilibili");
+  const [cutId] = f.cutIds;
+  remove({ publishId: id });
+  const before = row(id);
+  assert.throws(() => handlers["publish.skip"]({ cutId }),
+    (err) => err.code === "publish_deleted" && /已经删除/.test(err.message));
+  const other = f.draft("xiaohongshu");
+  const skipped = handlers["publish.skip"]({ cutId });
+  assert.deepEqual(skipped.skipped.map(({ publishId }) => publishId), [other]);
+  assert.match(skipped.deleted[0].reason, /已经删除/);
+  assert.equal(skipped.deleted[0].publishId, id);
+  const again = handlers["publish.skip"]({ cutId });
+  assert.equal(again.already, true);
+  assert.deepEqual(again.deleted, skipped.deleted);
+  assert.deepEqual(row(id), before);
 });
 
 test("ACC-delete-05 整个作品删掉后，成片和作品的入口也说已经删除", async () => {

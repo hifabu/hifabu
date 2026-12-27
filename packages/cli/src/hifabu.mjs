@@ -2391,6 +2391,7 @@ async function cmdPublish() {
       if (publishId) console.log(`${publishId} 先不发`);
       else if (data.already) console.log(`「${data.title}」已经是先不发`);
       else console.log(`先不发「${data.title}」：${data.skipped.map((x) => x.platform).join("、")}。${data.next}`);
+      for (const x of data.deleted ?? []) console.log(`跳过 ${x.publishId}：${x.reason}`);
     } else out(data);
     return data;
   }

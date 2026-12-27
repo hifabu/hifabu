@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import path, { join } from "node:path";
+import { syncBuiltinESMExports } from "node:module";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { extractOldRelease, runOld, useLegacyPublishTable } from "./old-release.mjs";
@@ -24,6 +25,7 @@ const DELETED = /已经(从发布机)?删除/;
 const REFUSED = store.WORK_DELETED_IN_DATABASE;
 const PUSH = "push-secret";
 const PULL = "pull-secret";
+const LEGACY_SOURCE = "/maker/ep1332";
 const adapters = ["bilibili", "xiaohongshu", "youtube"].map((platform) => ({ platform, adapter: { ready: () => null } }));
 const mk = () => createCoreHandlers({ adapters, log: () => {} });
 const old = (home, body, args) => {
@@ -187,7 +189,7 @@ const manifestV1 = (title, cuts) => ({
   schema: "hifabu.delivery/1", work: { key: "ep/1332", title, language: "zh" }, cuts, target: { group: "退回组" }, from: { client: "offline-fixture" },
 });
 const legacy = (title, cuts) => ({ manifest: {
-  title, source: "/maker/ep1332", cuts: cuts.map((c) => ({ title: c.title, copy: { bilibili: { title: c.title, body: "正文", tags: ["测试"] } },
+  title, source: LEGACY_SOURCE, cuts: cuts.map((c) => ({ title: c.title, copy: { bilibili: { title: c.title, body: "正文", tags: ["测试"] } },
     versions: [{ language: "zh", asset: `blob:${c.video.sha256}` }] })),
 }, files: cuts.map((c) => c.video) });
 
@@ -201,9 +203,10 @@ const REDELIVERIES = {
   "原样重交": () => ["第一期", first()],
 };
 
-for (const format of ["v1", "旧清单"]) {
-  test(`ACC-delete-07/13 整个作品删掉后退回旧版，再收到同一期不入库（${format}）；重新升级后投递留在等待处理`, async (t) => {
-    const home = useHome(format === "v1" ? "v1" : "legacy");
+for (const [format, firstOnOld] of [["v1", false], ["旧清单", false], ["旧清单", true]]) {
+  const variant = firstOnOld ? "旧清单由旧版首次入库，回退换盘" : format;
+  test(`ACC-delete-07/13 整个作品删掉后退回旧版，再收到同一期不入库（${variant}）；重新升级后投递留在等待处理`, async (t) => {
+    const home = useHome(firstOnOld ? "legacy-old-first" : format === "v1" ? "v1" : "legacy");
     const relay = createRelayServer({ dataDir: join(home, "cloud"), pushToken: PUSH, pullToken: PULL, freeBytes: () => 50 * 1024 ** 3 });
     const url = `http://127.0.0.1:${await relay.listen({ port: 0 })}`;
     t.after(() => relay.close());
@@ -216,11 +219,28 @@ for (const format of ["v1", "旧清单"]) {
         files: (files ?? deliveryFiles(manifest)).map((file) => ({ ...file, path: join(ROOT, "src", file.name) })) })).id;
     };
     const read = (id) => getDeliveryStatus({ url, token: PULL, id });
+    const pullOld = (drive) => old(home, `
+      if (args.drive) {
+        const { default: path } = await import("node:path");
+        const { syncBuiltinESMExports } = await import("node:module");
+        const resolve = path.resolve;
+        path.resolve = (...parts) => parts.length === 1 && parts[0] === args.source
+          ? path.win32.resolve(args.drive + ":/", args.source) : resolve(...parts);
+        syncBuiltinESMExports();
+      }
+      return handlers["relay.pull"]();
+    `, { source: LEGACY_SOURCE, drive });
 
     const handlers = mk();
     const firstId = await send("第一期", first());
-    assert.deepEqual((await handlers["relay.pull"]()).ingested, [firstId]);
+    const initial = firstOnOld ? await pullOld("C") : await handlers["relay.pull"]();
+    assert.deepEqual(initial.ingested, [firstId]);
+    if (firstOnOld) core.migrate();
     const { workId } = store.getRelayDelivery(firstId);
+    if (firstOnOld) {
+      assert.equal(store.getWork(workId).source, path.win32.resolve("C:/", LEGACY_SOURCE));
+      assert.equal(core.open().prepare("SELECT 1 FROM meta WHERE key = ?").get(`relay.legacy-root.${workId}`), undefined);
+    }
     const result = remove(handlers, "work.delete", { workId });
     assert.equal(result.workRemoved, true);
     const snapshot = () => ["work", "cut", "cut_version", "publish"].map((table) => core.open().prepare(`SELECT * FROM ${table} ORDER BY id`).all());
@@ -241,7 +261,7 @@ for (const format of ["v1", "旧清单"]) {
 
     const ids = [];
     for (const make of Object.values(REDELIVERIES)) ids.push(await send(...make()));
-    const pulled = await old(home, `return await handlers["relay.pull"]();`);
+    const pulled = await pullOld(firstOnOld ? "D" : undefined);
     assert.deepEqual(pulled.ingested, [], "旧版一期都不能入库");
     core.migrate();
     assert.deepEqual(snapshot(), before, "旧版没有改动作品、成片、版本和平台稿");
@@ -253,9 +273,17 @@ for (const format of ["v1", "旧清单"]) {
       assert.equal(upstream.state, "failed", name);
       assert.ok(upstream.manifest && upstream.blobs.length, `${name}：投递还在上游`);
     }
-    await old(home, `return await handlers["relay.pull"]();`); // 旧版再启动一次
+    await pullOld(firstOnOld ? "D" : undefined); // 旧版再启动一次
 
     core.migrate();
+    if (firstOnOld) {
+      // 只模拟清单来源在另一盘解析，素材路径仍访问测试的本地中转目录。
+      const resolve = path.resolve;
+      const shim = t.mock.method(path, "resolve", (...parts) => parts.length === 1 && parts[0] === LEGACY_SOURCE
+        ? path.win32.resolve("D:/", LEGACY_SOURCE) : resolve(...parts));
+      syncBuiltinESMExports();
+      t.after(() => { shim.mock.restore(); syncBuiltinESMExports(); });
+    }
     const upgraded = mk();
     assert.deepEqual((await upgraded["relay.pull"]()).ingested, []);
     const waiting = upgraded["relay.status"]().waiting;

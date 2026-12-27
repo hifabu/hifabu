@@ -1418,13 +1418,18 @@ test("ACC-plugin-fb-09/10 四支成片按指定平台入库，复交只增删未
   delete fallback.platforms;
   const third = await submit({ ...manifest, cuts: [fallback] });
   assert.deepEqual(store.showWork(first.workId).cuts[0].publishes
-    .filter(({ state }) => state === "pending_confirm").map(({ platform }) => platform), ["xiaohongshu"]);
-  assert.equal(store.getPublish(skipped.id).state, "pending_confirm", "重新选中时原稿回到待确认");
+    .filter(({ state }) => state === "pending_confirm").map(({ platform }) => platform), []);
+  assert.equal(store.getPublish(skipped.id).state, "canceled", "重交不能恢复取消稿");
+  assert.throws(() => core.transitionPublish(skipped.id, "pending_confirm", { reason: "delivery_target_restored" }), /非法状态迁移/);
   assert.deepEqual([capture(scheduled.id), capture(published.id)], kept);
   as(MAKER);
   const fallbackReport = await maker["delivery.show"]({ id: third.id });
   assert.deepEqual(fallbackReport.summary.cuts[0].platforms, ["xiaohongshu"]);
-  assert.deepEqual(fallbackReport.summary.cuts[0].pending, ["xiaohongshu"]);
+  assert.deepEqual(fallbackReport.summary.cuts[0].pending, []);
+  as(PUBLISHER);
+  assert.equal(receiver["publish.restore"]({ publishId: skipped.id }).state, "pending_confirm");
+  assert.deepEqual(store.showWork(first.workId).cuts[0].publishes
+    .filter(({ state }) => state === "pending_confirm").map(({ id }) => id), [skipped.id]);
 });
 
 test("ACC-plugin-fb-19 已确认及已发的成片保留清单去向，CLI 说明无须再确认", async () => {
@@ -2290,8 +2295,17 @@ test("ACC-publish-at-01/03/05/06/07/09/10 交片按账号排、过期顺延、�
   doc.cuts[0].platforms = ["tiktok", "xiaohongshu"];
   doc.cuts[0].publish_at = { tiktok: "2027-01-05T21:00:00+08:00" };
   const added = await deliver(doc);
-  assert.deepEqual(added.summary.updated.filter(({ cut }) => cut === "正常和撞车").map(({ publishId }) => publishId).sort(), [first, second].sort());
-  assert.equal(added.summary.schedule.find(({ cut, accountId }) => cut === "正常和撞车" && accountId === b1.id).result, "on_time");
+  assert.deepEqual(added.summary.kept.filter(({ cut, state }) => cut === "正常和撞车" && state === "canceled").map(({ publishId }) => publishId).sort(), [first, second].sort());
+  for (const [account, priorTime] of [[b1, manual], [b2, at]]) {
+    const slot = added.summary.schedule.find(({ cut, accountId }) => cut === "正常和撞车" && accountId === account.id);
+    assert.deepEqual([slot.result, slot.suggestedAt], ["kept", priorTime]);
+    assert.match(slot.reason, /取消.*恢复后再确认/);
+  }
+  as(PUBLISHER);
+  assert.equal(store.getPublish(first).scheduled_at, manual);
+  assert.equal(store.getPublish(second).scheduled_at, at);
+  assert.equal(publisher["publish.restore"]({ publishId: first }).state, "pending_confirm");
+  assert.equal(store.getPublish(second).state, "canceled");
 });
 
 test("ACC-publish-at-08 旧发布机在线或尚未登记能力时仍可收件，收到后才显示未采用", async () => {

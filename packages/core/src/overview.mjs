@@ -250,6 +250,9 @@ export function freshnessSummary(accounts) {
 
 // ------------------------------------------------------------------ 计数：作品 vs 平台发布
 
+/** 删掉的平台稿不再计数，也不出现在列表里。 */
+const NOT_DELETED = "NOT EXISTS (SELECT 1 FROM publish_deletion pd WHERE pd.publish_id = p.id)";
+
 function totalCounts(conn) {
   const row = conn
     .prepare(
@@ -257,7 +260,7 @@ function totalCounts(conn) {
               COUNT(*) AS publishes,
               SUM(CASE WHEN p.state IN ('published','published_limited') THEN 1 ELSE 0 END) AS publishedPublishes
          FROM publish p JOIN account a ON a.id = p.account_id
-        WHERE a.removed_at IS NULL`,
+        WHERE a.removed_at IS NULL AND ${NOT_DELETED}`,
     )
     .get();
   return {
@@ -276,7 +279,7 @@ function groupCountsMap(conn) {
               COUNT(*) AS publishes,
               SUM(CASE WHEN p.state IN ('published','published_limited') THEN 1 ELSE 0 END) AS publishedPublishes
          FROM publish p JOIN account a ON a.id = p.account_id
-        WHERE a.removed_at IS NULL AND a.group_id IS NOT NULL
+        WHERE a.removed_at IS NULL AND a.group_id IS NOT NULL AND ${NOT_DELETED}
         GROUP BY a.group_id`,
     )
     .all();
@@ -294,7 +297,7 @@ function stateCounts(conn, groupId = null) {
   const rows = conn.prepare(
     `SELECT p.state, COUNT(*) AS n
        FROM publish p JOIN account a ON a.id = p.account_id
-      WHERE a.removed_at IS NULL AND (? IS NULL OR a.group_id = ?)
+      WHERE a.removed_at IS NULL AND (? IS NULL OR a.group_id = ?) AND ${NOT_DELETED}
       GROUP BY p.state`,
   ).all(groupId, groupId);
   return Object.fromEntries(rows.sort((a, b) => a.state.localeCompare(b.state)).map((r) => [r.state, r.n]));
@@ -421,7 +424,7 @@ export function listWorksInScope(works, groupId) {
   const rows = open()
     .prepare(
       `SELECT p.id, p.work_id AS workId, p.account_id AS accountId, p.state, p.error_code, p.error_message, p.acked_at, p.cut_id AS cutId,
-              c.title AS cutTitle, a.platform, a.group_id AS groupId
+              c.title AS cutTitle, a.platform, a.group_id AS groupId, NOT (${NOT_DELETED}) AS deleted
          FROM publish p JOIN account a ON a.id = p.account_id LEFT JOIN cut c ON c.id = p.cut_id`,
     )
     .all();
@@ -432,9 +435,11 @@ export function listWorksInScope(works, groupId) {
   for (const r of rows) {
     everWithPublishes.add(r.workId);
     if (r.groupId !== groupId) continue;
+    // 稿都删光了的作品还在原来的组里，只是一条稿都没有。
     if (!mine.has(r.workId)) mine.set(r.workId, []);
-    mine.get(r.workId).push(statusState({ ...r, coveredBy: covered.get(r.id) }));
     if (!mineRows.has(r.workId)) mineRows.set(r.workId, []);
+    if (r.deleted) continue;
+    mine.get(r.workId).push(statusState({ ...r, coveredBy: covered.get(r.id) }));
     mineRows.get(r.workId).push({
       publishId: r.id,
       platform: r.platform,

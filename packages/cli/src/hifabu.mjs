@@ -62,6 +62,7 @@ VALUE_FLAGS.add("--hours");
 VALUE_FLAGS.add("--request-id");
 VALUE_FLAGS.add("--time-zone");
 VALUE_FLAGS.add("--seen"); // 确认发布的核对标记，只有完整版用，不进制作机插件
+VALUE_FLAGS.add("--confirm"); // publish delete / work delete 的清单版本
 const { flags, pos } = parseArgv(process.argv.slice(2));
 const has = (flag) => Boolean(flags[flag]);
 const val = (flag) => (typeof flags[flag] === "string" ? flags[flag] : undefined);
@@ -1783,10 +1784,36 @@ async function cmdToday() {
   return data;
 }
 
+/** publish delete / work delete：不带 --confirm 只看清单，带上清单版本才真正删。 */
+async function deleteCommand(name, args) {
+  const { usage } = findCommand(name).cli;
+  const version = val("--confirm");
+  if (!Object.values(args)[0] || (Object.hasOwn(flags, "--confirm") && !version)) throw new Error(`用法：${usage}`);
+  const show = (list) => {
+    console.log(`「${list.title}」${list.note}`);
+    for (const [label, rows] of [["要删的", list.delete], ["要留下的", list.keep], ["不能删的", list.blocked]]) {
+      if (rows.length) console.log(`${label}（${rows.length} 条）`);
+      for (const p of rows) console.log(`  ${p.publishId}  ${p.platform}  ${p.account}「${p.cutTitle ?? ""}」${p.reason ? `  ${p.reason}` : ""}${p.nextStep ? `。${p.nextStep}` : ""}`);
+    }
+    if (list.canDelete) console.log(`确认要删就运行：hifabu ${name.replace(".", " ")} ${Object.values(args)[0]} --confirm ${list.version}`);
+    else console.log("现在不能删");
+  };
+  try {
+    const data = await send(name, { ...args, ...(version ? { version } : {}) }, { log: (m) => human && console.log(m) });
+    if (!human) out(data);
+    else if (data.preview) show(data);
+    else console.log(data.message);
+    return data;
+  } catch (err) {
+    if (human && err.current?.version) show(err.current);
+    throw err;
+  }
+}
+
 async function cmdWork() {
   const sub = pos[1];
   const log = (m) => human && console.log(m);
-  const usage = "用法：hifabu work list [--group <组>] | show <workId> | settle <workId> | ai-generated <workId> <true|false> | add <视频文件或图片目录> [--title <标题>] | add <清单.json> | push <清单.json> [--group <组名>] [--dry-run]";
+  const usage = "用法：hifabu work list [--group <组>] | show <workId> | settle <workId> | delete <workId> [--confirm <清单版本>] | ai-generated <workId> <true|false> | add <视频文件或图片目录> [--title <标题>] | add <清单.json> | push <清单.json> [--group <组名>] [--dry-run]";
   if (sub === "push") {
     const target = pos[2];
     if (!target || (Object.hasOwn(flags, "--group") && !val("--group"))) throw new Error(usage);
@@ -1838,6 +1865,7 @@ async function cmdWork() {
     } else out(data);
     return data;
   }
+  if (sub === "delete") return deleteCommand("work.delete", { workId: pos[2] });
   if (sub === "ai-generated") {
     const [, , workId, value] = pos;
     if (!workId || !["true", "false"].includes(value)) throw new Error(usage);
@@ -2348,6 +2376,8 @@ async function cmdPublish() {
       for (const a of data.approved) console.log(`已确认 ${platformLabelOf(a.platform).padEnd(12)}${a.publishId}  ${a.scheduledAt ? fmtTime(a.scheduledAt) : "尽快"}${a.shifted ? `（原定 ${fmtTime(a.originalAt)}，已顺延）` : ""}`);
       for (const x of data.held ?? []) console.log(`没发 ${platformLabelOf(x.platform)} ${x.publishId}：${x.reason}`);
       for (const x of data.incomplete ?? []) console.log(`还不能确认 ${platformLabelOf(x.platform)} ${x.publishId}：${x.reason}`);
+      if (data.already) console.log(data.message);
+      for (const x of data.deleted ?? []) console.log(`跳过 ${x.publishId}：${x.reason}`);
     } else out(data);
     return data;
   }
@@ -2361,6 +2391,7 @@ async function cmdPublish() {
       if (publishId) console.log(`${publishId} 先不发`);
       else if (data.already) console.log(`「${data.title}」已经是先不发`);
       else console.log(`先不发「${data.title}」：${data.skipped.map((x) => x.platform).join("、")}。${data.next}`);
+      for (const x of data.deleted ?? []) console.log(`跳过 ${x.publishId}：${x.reason}`);
     } else out(data);
     return data;
   }
@@ -2402,6 +2433,8 @@ async function cmdPublish() {
     else out(data);
     return data;
   }
+
+  if (sub === "delete") return deleteCommand("publish.delete", { publishId: pos[2] });
 
   if (["now", "manual"].includes(sub)) {
     const publishId = pos[2];
@@ -2921,6 +2954,7 @@ function usage() {
       "  hifabu today [--group <组>] [--human]   # 现在要我做什么：等确认 / 出问题 / 等时间 / 满 24 小时的结果",
       "  hifabu work list [--group <组>] | show <workId> [--group <组>] | add <视频文件或图片目录> [--title <标题>] | add <清单.json>",
       `  ${findCommand("work.settle").cli.usage}`,
+      `  ${findCommand("work.delete").cli.usage}`,
       "  hifabu work push <清单.json> [--group <组名>] [--dry-run]   制作机：校验预览或把成片交给发布机",
       "  hifabu delivery list | show <投递号>                       查看交付进度和发布机回报",
       "  hifabu relay serve [--port 8790] [--data <目录>]            云端中转（只存文件和投递清单；只监听 127.0.0.1，HTTPS 由反代提供）",
@@ -2937,7 +2971,7 @@ function usage() {
       "  hifabu egress [recheck | geodb | accept [--yes --code <确认码>] | wait] [--group <组>]  发布机网络位置：查看、重新检查、下载位置库、确认新位置",
       "  hifabu publish <素材> --to tiktok,bilibili [--group <组>] [--title] [--schedule 2h] [--visibility] [--dry-run]",
       "  hifabu publish release|confirm <publishId>",
-      ...["retry", "approve", "skip", "unskip", "drop", "restore", "ack", "confirm"].map((name) => `  ${findCommand(`publish.${name}`).cli.usage}`),
+      ...["retry", "approve", "skip", "unskip", "drop", "restore", "delete", "ack", "confirm"].map((name) => `  ${findCommand(`publish.${name}`).cli.usage}`),
       "      单条确认可用 --when next_available，按当前能发的最近时间排上；没人定过时间的先给出具体时间，看过再确认",
       ...["publish.markEdited", "publish.discardEdit"].map((name) => `  ${findCommand(name).cli.usage}`),
       "  hifabu publish now|manual <publishId>                          现在发 / 我自己发",
@@ -3014,7 +3048,7 @@ try {
 } catch (err) {
   const message = err instanceof Error ? err.message : String(err);
   const details = {};
-  for (const key of ["hint", "conflicts", "suggestion", "suggestedAt", "choice", "current", "requestId"]) if (err[key] != null) details[key] = err[key];
+  for (const key of ["hint", "conflicts", "suggestion", "suggestedAt", "choice", "current", "blocked", "deleted", "requestId"]) if (err[key] != null) details[key] = err[key];
   if (human) {
     console.error(`出错：${message}${err.hint ? `\n下一步：${err.hint}` : ""}`);
     for (const c of err.conflicts ?? []) console.error(`  ${rescheduleLabel(c.platform)}  ${c.publishId}：${c.reason}`);

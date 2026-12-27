@@ -1178,10 +1178,10 @@
         delivery_group_empty: "去接入账号",
         delivery_plan_row_missing: "到发布方案加上",
       }[errorCode];
-      const actions = B(`data-relayfix="${esc(id)}"`, fix, "btn pri", disabled)
-        + B(`data-relayretry="${esc(id)}"`, "再收一次", "btn", disabled)
+      const actions = (fix ? B(`data-relayfix="${esc(id)}"`, fix, "btn pri", disabled)
+        + B(`data-relayretry="${esc(id)}"`, "再收一次", "btn", disabled) : "")
         + B(`data-relaydismiss="${esc(id)}"`, "不收了", "btn", disabled);
-      return notice("wait", `${heading}<p class="sub">${esc(reason)}。处理好后会自动收下。</p>`, actions);
+      return notice("wait", `${heading}<p class="sub">${esc(reason)}。${fix ? "处理好后会自动收下。" : ""}</p>`, actions);
     }).join("");
   }
 

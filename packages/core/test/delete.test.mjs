@@ -1,0 +1,1323 @@
+// 删除待发稿和整个作品（ACC-delete-01 至 05、07、13，ACC-problems-10，ACC-restore-01）。
+import { after, before, test } from "node:test";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { useLegacyPublishTable } from "./old-release.mjs";
+
+process.env.HIFABU_OFFLINE = "1";
+const home = mkdtempSync(join(tmpdir(), "vk-del-"));
+process.env.HIFABU_HOME = home;
+const cliFile = fileURLToPath(new URL("../../cli/src/hifabu.mjs", import.meta.url));
+const cli = (...args) => promisify(execFile)(process.execPath, [cliFile, ...args], { env: process.env });
+
+const core = await import("../src/index.mjs");
+const store = await import("../src/store.mjs");
+const { createCoreHandlers } = await import("../src/handlers.mjs");
+const { call } = await import("../../cli/src/client.mjs");
+const { createRunner } = await import("../src/runner.mjs");
+const { startDaemon } = await import("../src/daemon.mjs");
+const { cardCallbackValue, findCommand } = await import("../src/commands.mjs");
+const { handleCardEvent } = await import("../src/notify.mjs");
+const { ROUTES } = await import("../src/routes.mjs");
+const { applyApproval, signApproval } = await import("../src/approval.mjs");
+const { AdapterError } = await import("../src/errors.mjs");
+const { applyPublishError, publishClickLedger, publishSubmissionLedger } = await import("../src/publish-flow.mjs");
+
+const PLATFORMS = ["bilibili", "xiaohongshu", "douyin", "shipinhao", "youtube", "tiktok", "tiktok-api"];
+const handlers = createCoreHandlers({ adapters: PLATFORMS.map((platform) => ({ platform, adapter: { ready: () => null } })), log: () => {} });
+const db = () => core.open();
+const asset = join(home, "a.mp4");
+let seq = 0;
+
+before(() => {
+  writeFileSync(asset, "video");
+  core.migrate();
+});
+after(() => {
+  core.close();
+  rmSync(home, { recursive: true, force: true });
+});
+
+function fixture(cuts = ["长片"]) {
+  const n = ++seq;
+  const groupId = store.addGroup({ name: `删除组 ${n}` }).id;
+  const work = store.upsertWork({ title: `作品 ${n}`, source: join(home, `source-${n}`), cuts: cuts.map((title) => ({ title, versions: [{ language: "zh", asset }] })) });
+  const cutIds = store.showWork(work.id).cuts.map(({ id }) => id);
+  const accounts = {};
+  const draft = (platform, { cut = 0, mode = "auto", at = Date.now() + 5 * 3600e3, timeSource = "user" } = {}) => {
+    accounts[platform] ??= store.addAccount({ platform, handle: `@${platform}${n}`, groupId }).id;
+    return store.createPublish({ workId: work.id, cutId: cutIds[cut], accountId: accounts[platform], mode, timeSource, scheduledAt: at }).id;
+  };
+  return { groupId, workId: work.id, cutIds, draft, accounts, title: `作品 ${n}` };
+}
+const row = (id) => store.getPublish(id);
+const move = (id, ...states) => { for (const [to, reason = "test"] of states.map((s) => [].concat(s))) core.transitionPublish(id, to, { reason }); };
+const events = (type) => db().prepare("SELECT publish_id, payload_json FROM event WHERE type = ? ORDER BY rowid").all(type);
+const dump = () => JSON.stringify(["publish", "run", "publish_deletion", "work_deletion", "work", "cut"].map((t) => db().prepare(`SELECT * FROM ${t} ORDER BY rowid`).all()));
+const counts = () => Object.fromEntries(["publish", "run", "event"].map((t) => [t, db().prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n]));
+const previewOf = (publishId) => handlers["publish.delete"]({ publishId });
+const remove = (args) => {
+  const name = args.workId ? "work.delete" : "publish.delete";
+  return handlers[name]({ ...args, version: handlers[name](args).version });
+};
+const running = (publishId) => db().prepare("UPDATE run SET state = 'running', lease_until = ? WHERE target_id = ?").run(Date.now() + 1e6, publishId);
+
+test("ACC-delete-01 两条命令只在命令表登记一次，只能在本机执行，卡片和远端身份调不了", () => {
+  for (const [name, path] of [["publish.delete", "/api/publishes/:publishId/delete"], ["work.delete", "/api/works/:workId/delete"]]) {
+    const command = findCommand(name);
+    assert.deepEqual([command.remote, command.localOnly, command.permission, command.card, command.audit], [false, true, "local", null, "always"]);
+    assert.deepEqual(ROUTES.filter((route) => route.command === name).map(({ method, path }) => [method, path]), [["POST", path]]);
+  }
+});
+
+test("ACC-delete-01 预览列出要删的、要留下的、不能删的和清单版本，不改任何东西；真正删除留事件", () => {
+  const f = fixture(["长片", "短片"]);
+  const pending = f.draft("bilibili");
+  const sent = f.draft("youtube");
+  const boxed = f.draft("douyin", { cut: 1 });
+  move(sent, "queued", "auto_running", "published");
+  move(boxed, "queued", "draft_running", "draft_pending");
+  const before = [dump(), counts()];
+  const list = handlers["work.delete"]({ workId: f.workId });
+  assert.deepEqual([dump(), counts()], before);
+  assert.deepEqual([list.delete, list.keep, list.blocked].map((rows) => rows.map(({ publishId }) => publishId)), [[pending], [sent], [boxed]]);
+  assert.match(list.version, /^[0-9a-f]{64}$/);
+  assert.equal(list.canDelete, false);
+  assert.match(list.delete[0].reason, /没有提交/);
+  assert.match(previewOf(pending).delete[0].reason, /没有提交/);
+  assert.match(list.keep[0].reason, /已经发出去了/);
+  assert.match(list.blocked[0].reason, /草稿箱/);
+  assert.match(list.blocked[0].nextStep, /草稿箱/);
+  assert.match(list.note, /成片文件还在，平台上的内容不受影响/);
+
+  const result = remove({ publishId: pending });
+  assert.deepEqual([result.state, result.deleted], ["canceled", [pending]]);
+  assert.equal(events("publish.deleted").filter((e) => e.publish_id === pending).length, 1);
+  assert.equal(JSON.parse(events("publish.state_changed").findLast((e) => e.publish_id === pending).payload_json).to, "canceled");
+});
+
+test("ACC-delete-02 预览后加了新稿、改了状态、被领走、改了内容，都整次拒绝并返回新清单", () => {
+  const changes = {
+    "加了新稿": (f) => f.draft("xiaohongshu"),
+    "状态变了": (_, id) => move(id, "queued"),
+    "任务被领走": (_, id) => { move(id, "queued"); core.enqueue({ kind: "publish", targetType: "publish", targetId: id }); running(id); },
+    "内容改了": (f) => db().prepare("UPDATE cut SET rev = rev + 1 WHERE id = ?").run(f.cutIds[0]),
+    "多了提交记录": (_, id) => publishSubmissionLedger("bilibili").recordPublishClick(id, Date.now()),
+  };
+  for (const [name, change] of Object.entries(changes)) {
+    const f = fixture();
+    const id = f.draft("bilibili");
+    f.draft("youtube");
+    const { version } = handlers["work.delete"]({ workId: f.workId });
+    change(f, id);
+    const before = dump();
+    const rejected = events("work.delete_rejected").length;
+    assert.throws(() => handlers["work.delete"]({ workId: f.workId, version }), (err) => {
+      assert.equal(err.code, "delete_list_changed", name);
+      assert.notEqual(err.current.version, version, name);
+      assert.equal(err.current.version, handlers["work.delete"]({ workId: f.workId }).version, name);
+      return true;
+    });
+    assert.equal(dump(), before, `${name}：什么都没删`);
+    const trace = events("work.delete_rejected");
+    assert.equal(trace.length, rejected + 1);
+    assert.equal(JSON.parse(trace.at(-1).payload_json).error_code, "delete_list_changed");
+  }
+  assert.throws(() => handlers["publish.delete"]({ publishId: fixture().draft("bilibili"), version: "旧的" }), { code: "delete_list_changed" });
+});
+
+test("ACC-delete-02 重复同一次删除得到同样的结果，不多记事件", () => {
+  const f = fixture();
+  const one = f.draft("bilibili");
+  f.draft("youtube");
+  const single = handlers["publish.delete"]({ publishId: one }).version;
+  const first = handlers["publish.delete"]({ publishId: one, version: single });
+  const { version } = handlers["work.delete"]({ workId: f.workId });
+  const whole = handlers["work.delete"]({ workId: f.workId, version });
+  const before = [dump(), counts()];
+  assert.deepEqual(handlers["publish.delete"]({ publishId: one, version: single }), first);
+  assert.deepEqual(handlers["work.delete"]({ workId: f.workId, version }), whole);
+  assert.deepEqual(handlers["publish.delete"]({ publishId: one }), first, "删过的不再给新清单");
+  assert.deepEqual([dump(), counts()], before);
+});
+
+test("ACC-delete-02 重放被拒绝的删除返回相同清单，证据确有变化才另留拒绝事件", () => {
+  const f = fixture();
+  const publishId = f.draft("bilibili");
+  for (const [command, args] of [["publish.delete", { publishId }], ["work.delete", { workId: f.workId }]]) {
+    const rejected = `${command}_rejected`;
+    const baseline = events(rejected).length;
+    const submit = () => {
+      let current;
+      assert.throws(() => handlers[command]({ ...args, version: "stale" }), (err) => {
+        current = err.current;
+        return err.code === "delete_list_changed";
+      });
+      return current;
+    };
+    const first = submit();
+    assert.equal(events(rejected).length, baseline + 1);
+    assert.deepEqual(submit(), first);
+    assert.equal(events(rejected).length, baseline + 1);
+    db().prepare("UPDATE cut SET rev = rev + 1 WHERE id = ?").run(f.cutIds[0]);
+    assert.notEqual(submit().version, first.version);
+    assert.equal(events(rejected).length, baseline + 2);
+  }
+});
+
+test("ACC-delete-02 已有的点击记录变化时也要重新预览", () => {
+  const f = fixture();
+  const id = f.draft("douyin");
+  const safe = f.draft("bilibili");
+  const ledger = publishClickLedger("douyin", "抖音");
+  const args = { workId: f.workId };
+  ledger.recordPublishClick(id, 100);
+  const first = handlers["work.delete"](args);
+  ledger.clearPublishClick(id);
+  ledger.recordPublishClick(id, 200);
+  const next = handlers["work.delete"](args);
+  assert.deepEqual(first.blocked.map(({ publishId, code }) => [publishId, code]), [[id, "submitted"]]);
+  assert.deepEqual(next.blocked, first.blocked);
+  assert.notEqual(next.version, first.version);
+  const before = dump();
+  assert.throws(() => handlers["work.delete"]({ ...args, version: first.version }),
+    (err) => err.code === "delete_list_changed" && err.current.version === next.version);
+  assert.equal(dump(), before);
+  assert.equal(row(safe).state, "pending_confirm");
+});
+
+test("ACC-delete-02/07 状态、排队任务、删除记录、事件在一个事务里：中途失败全部退回", () => {
+  const f = fixture();
+  const ids = [f.draft("bilibili"), f.draft("youtube")];
+  move(ids[0], "queued");
+  core.enqueue({ kind: "publish", targetType: "publish", targetId: ids[0] });
+  const { version } = handlers["work.delete"]({ workId: f.workId });
+  const before = dump();
+  db().exec("CREATE TEMP TRIGGER fail_work BEFORE INSERT ON main.work_deletion BEGIN SELECT RAISE(ABORT, '磁盘满了'); END;");
+  try {
+    assert.throws(() => handlers["work.delete"]({ workId: f.workId, version }), /磁盘满了/);
+  } finally {
+    db().exec("DROP TRIGGER fail_work");
+  }
+  assert.equal(dump(), before);
+  assert.ok(handlers["work.delete"]({ workId: f.workId, version }).workRemoved);
+  assert.deepEqual(db().prepare("SELECT DISTINCT state FROM run WHERE target_id = ?").all(ids[0]).map(({ state }) => state), ["canceled"]);
+});
+
+/** 真的走一遍核对入口：先问一次，人看过平台再确认没发出去。 */
+async function checkedRetry(id, run = handlers) {
+  if (row(id).state === "pending_confirm") attempt(id);
+  if (row(id).state === "auto_running") applyPublishError(id, new AdapterError("result_unconfirmed", "没确认到结果"));
+  assert.equal((await run["publish.retry"]({ publishId: id })).requiresConfirmation, true);
+  const result = await run["publish.retry"]({ publishId: id, again: true });
+  assert.equal(result.state, "queued");
+}
+
+// 每一类不能删的：怎么造出来、应该给什么原因码。
+const attempt = (id, ...rest) => move(id, "queued", "auto_running", ...rest);
+const UNSAFE = {
+  "正在发布": ["bilibili", "publishing", (id) => attempt(id)],
+  "正在生成平台草稿": ["douyin", "drafting", (id) => move(id, "queued", "draft_running")],
+  "任务已被领走": ["bilibili", "claimed", (id) => { move(id, "queued"); core.enqueue({ kind: "publish", targetType: "publish", targetId: id }); running(id); }],
+  "已发布": ["bilibili", "published", (id) => attempt(id, "published")],
+  "已发布但受限": ["youtube", "published", (id) => attempt(id, "published_limited")],
+  "已送到平台草稿箱": ["douyin", "in_draft_box", (id) => move(id, "queued", "draft_running", "draft_pending")],
+  "草稿箱里的又收走了": ["douyin", "in_draft_box", (id) => move(id, "queued", "draft_running", "draft_pending", "canceled")],
+  "等人处理": ["bilibili", "awaiting_manual", (id) => attempt(id, ["notify_pending", "platform_reject"])],
+  "结果不明": ["xiaohongshu", "unconfirmed", (id) => attempt(id, ["notify_pending", "result_unconfirmed"])],
+  "结果不明后不发了": ["xiaohongshu", "unconfirmed", (id) => attempt(id, ["notify_pending", "result_unconfirmed"], "canceled")],
+  "结果不明后恢复成待确认": ["xiaohongshu", "unconfirmed", (id) => { attempt(id, ["notify_pending", "result_unconfirmed"], "canceled"); handlers["publish.restore"]({ publishId: id }); }],
+  "有平台编号": ["bilibili", "platform_receipt", (id) => db().prepare("UPDATE publish SET external_id = 'BV1' WHERE id = ?").run(id)],
+  "有平台链接": ["bilibili", "platform_receipt", (id) => db().prepare("UPDATE publish SET external_url = 'https://example.invalid/1' WHERE id = ?").run(id)],
+  "有发布时间": ["bilibili", "published", (id) => db().prepare("UPDATE publish SET published_at = 1 WHERE id = ?").run(id)],
+  "采集过数据": ["bilibili", "has_snapshot", (id) => db().prepare("INSERT INTO snapshot (id, publish_id, captured_at, source, status, metrics_json) VALUES (?, ?, 1, 'test', 'ok', '{}')").run(`s_${id}`, id)],
+  "对应到平台作品": ["bilibili", "linked_post", (id) => db().prepare("INSERT INTO post (id, account_id, external_id, publish_id, first_seen_at, last_seen_at, last_checked_at) VALUES (?, ?, ?, ?, 1, 1, 1)").run(`po_${id}`, row(id).account_id, `x_${id}`, id)],
+  "抖音点过发布": ["douyin", "submitted", (id) => publishClickLedger("douyin", "抖音").recordPublishClick(id, Date.now())],
+  "视频号点过发布": ["shipinhao", "submitted", (id) => publishClickLedger("shipinhao", "视频号").recordPublishClick(id, Date.now())],
+  "B 站提交过": ["bilibili", "submitted", (id) => publishSubmissionLedger("bilibili").recordPublishClick(id, Date.now())],
+  "YouTube 提交过": ["youtube", "submitted", (id) => publishSubmissionLedger("youtube").recordPublishClick(id, Date.now())],
+  "TikTok 提交过": ["tiktok", "submitted", (id) => publishSubmissionLedger("tiktok").recordPublishClick(id, Date.now())],
+  "TikTok 用另一个后端提交过": ["tiktok", "submitted", (id) => publishSubmissionLedger("tiktok-api").recordPublishClick(id, Date.now())],
+  "小红书发到一半中断": ["xiaohongshu", "attempted", (id) => {
+    attempt(id);
+    core.emit({ type: "run.interrupted", severity: "warn", payload: { kind: "publish", target: id } });
+    move(id, ["failed", "network_unreachable"]);
+  }],
+  "生成草稿时超时": ["douyin", "attempted", (id) => move(id, "queued", "draft_running", ["failed", "timeout"])],
+  // 错误码不是证据：同一个错误码可能发生在提交前，也可能在提交后。
+  "发过，只有素材错误码": ["xiaohongshu", "attempted", (id) => attempt(id, ["failed", "asset_invalid"])],
+  "发过，只有超时错误码": ["bilibili", "attempted", (id) => attempt(id, ["failed", "timeout"])],
+  "发过，只有登录失效错误码": ["douyin", "attempted", (id) => attempt(id, ["blocked", "auth"])],
+  // 平台收下后处理失败，适配器会清掉提交账本。
+  "提交账本清掉了": ["tiktok-api", "attempted", (id) => {
+    const ledger = publishSubmissionLedger("tiktok-api");
+    attempt(id);
+    ledger.reject(id, ledger.reserve(id));
+    applyPublishError(id, new AdapterError("asset_invalid", "TikTok 处理失败"));
+  }],
+  "失败后不发了又恢复": ["bilibili", "attempted", (id) => { attempt(id, ["failed", "timeout"], "canceled"); handlers["publish.restore"]({ publishId: id }); }],
+  "普通重试过": ["xiaohongshu", "attempted", async (id) => { attempt(id, ["failed", "timeout"]); await handlers["publish.retry"]({ publishId: id }); }],
+  "普通重试清掉了点击记录": ["douyin", "attempted", async (id) => {
+    const ledger = publishClickLedger("douyin", "抖音");
+    const adapter = { ready: () => null, clearPublishClick: ledger.clearPublishClick };
+    attempt(id);
+    ledger.recordPublishClick(id, Date.now());
+    move(id, ["failed", "timeout"]);
+    await createCoreHandlers({ adapters: [{ platform: "douyin", adapter }], log: () => {} })["publish.retry"]({ publishId: id });
+    assert.equal(ledger.hasPublishClick(id), false);
+    assert.equal(row(id).state, "queued");
+  }],
+  "仅核对了第二次，第一次点击后的超时仍有疑点": ["douyin", "attempted", async (id) => {
+    const ledger = publishClickLedger("douyin", "抖音");
+    const adapter = { ready: () => null, clearPublishClick: ledger.clearPublishClick };
+    const own = createCoreHandlers({ adapters: [{ platform: "douyin", adapter }], log: () => {} });
+    attempt(id);
+    ledger.recordPublishClick(id, 100);
+    applyPublishError(id, new AdapterError("timeout"));
+    await own["publish.retry"]({ publishId: id });
+    assert.equal(row(id).state, "queued");
+    assert.equal(ledger.hasPublishClick(id), false);
+    move(id, "auto_running");
+    await checkedRetry(id, own);
+  }],
+  "转给人处理后点了重试": ["bilibili", "awaiting_manual", async (id) => { attempt(id, ["notify_pending", "platform_reject"]); await handlers["publish.retry"]({ publishId: id }); }],
+  "链接批准重试过": ["bilibili", "attempted", (id) => { attempt(id, ["failed", "timeout"]); applyApproval(signApproval({ publishId: id }), "retry"); }],
+  "等配额重新排队": ["youtube", "attempted", (id) => {
+    attempt(id);
+    db().prepare("UPDATE publish SET error_code = 'quota' WHERE id = ?").run(id);
+    move(id, ["queued", core.WAITING_FOR_QUOTA_RESET]);
+  }],
+  "恢复后重新确认排队": ["xiaohongshu", "attempted", (id) => {
+    attempt(id, ["failed", "timeout"], "canceled");
+    handlers["publish.restore"]({ publishId: id });
+    handlers["publish.approve"]({ publishId: id });
+    assert.equal(row(id).state, "queued");
+  }],
+  "旧记录里的重发没有核对标记": ["xiaohongshu", "unconfirmed", (id) => { attempt(id, ["notify_pending", "result_unconfirmed"]); move(id, ["queued", "manual_retry"]); }],
+  "核对的是更早一次，后来又发过": ["xiaohongshu", "attempted", async (id) => { await checkedRetry(id); move(id, "auto_running", ["failed", "timeout"]); }],
+  "核对的是更早一次，后来又没确认到": ["xiaohongshu", "unconfirmed", async (id) => {
+    await checkedRetry(id);
+    move(id, "auto_running", ["notify_pending", "result_unconfirmed"], ["queued", "manual_retry"]);
+  }],
+  "核对标记指的不是最近一次": ["xiaohongshu", "unconfirmed", (id) => {
+    attempt(id);
+    const earlier = store.submissionEvidence(row(id)).attempt;
+    move(id, ["failed", "timeout"], "queued", "auto_running", ["notify_pending", "result_unconfirmed"]);
+    core.transitionPublish(id, "queued", { reason: "manual_retry", checkedAttempt: earlier });
+  }],
+  "状态和事件对不上": ["bilibili", "evidence_unreadable", (id) => db().prepare("UPDATE publish SET state = 'failed' WHERE id = ?").run(id)],
+  "历史事件读不懂": ["bilibili", "evidence_unreadable", (id) => db().prepare("UPDATE event SET payload_json = '{坏' WHERE rowid = (SELECT MAX(rowid) FROM event WHERE publish_id = ?)").run((move(id, "skipped"), id))],
+};
+for (const [name, [platform, code, setup]] of Object.entries(UNSAFE)) {
+  test(`ACC-delete-03 不能删：${name}`, async () => {
+    const f = fixture();
+    const id = f.draft(platform);
+    await setup(id);
+    const list = previewOf(id);
+    assert.deepEqual(list.blocked.map((b) => [b.publishId, b.code]), [[id, code]]);
+    assert.equal(list.canDelete, false);
+    const { reason, nextStep } = list.blocked[0];
+    assert.match(reason, /[一-龥]/);
+    assert.ok(nextStep);
+    assert.doesNotMatch(reason + nextStep, /notify_pending|draft_pending|result_unconfirmed|canceled|undefined|null/);
+    assert.doesNotMatch(nextStep, /重发|重试/, "点了会真的发出去");
+    const before = dump();
+    assert.throws(() => handlers["publish.delete"]({ publishId: id, version: list.version }), (err) => err.code === "delete_blocked" && err.message.includes(reason) && err.blocked.length === 1);
+    assert.equal(dump(), before);
+  });
+}
+
+test("ACC-delete-03 同一毫秒的两次开始也要分别留下证据", async (t) => {
+  const f = fixture();
+  const id = f.draft("xiaohongshu");
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  attempt(id, ["failed", "timeout"]);
+  await handlers["publish.retry"]({ publishId: id });
+  move(id, "auto_running");
+  await checkedRetry(id);
+  const history = events("publish.state_changed").filter((event) => event.publish_id === id);
+  assert.equal(history.filter(({ payload_json }) => JSON.parse(payload_json).to === "auto_running").length, 2);
+  assert.equal(previewOf(id).blocked[0].code, "attempted");
+});
+
+test("ACC-delete-03 本机发布记录读不出来就拒绝，修好后可以删", () => {
+  for (const platform of ["douyin", "shipinhao"]) {
+    const id = fixture().draft(platform);
+    const file = join(core.paths().credentials, platform, "_state.json");
+    mkdirSync(join(file, ".."), { recursive: true });
+    let saved = null;
+    try { saved = readFileSync(file); } catch { /* 还没有记账文件 */ }
+    writeFileSync(file, "{坏的");
+    assert.equal(previewOf(id).blocked[0].code, "evidence_unreadable");
+    if (saved) writeFileSync(file, saved); else rmSync(file);
+    assert.equal(previewOf(id).canDelete, true);
+  }
+});
+
+test("ACC-delete-03 能证明没提交过的都能删：没确认、先不发、排队、没开始就失败、普通不发了、核对过确认没发出去", async () => {
+  const safe = {
+    pending: ["bilibili", () => {}],
+    skipped: ["bilibili", (id) => move(id, "skipped")],
+    queued: ["youtube", (id) => move(id, "queued")],
+    // 没装投稿组件时，适配器还没被调用就失败了。
+    failedBeforeStart: ["bilibili", (id) => { move(id, "queued"); applyPublishError(id, new AdapterError("component_missing")); assert.equal(row(id).state, "failed"); }],
+    dropped: ["shipinhao", (id) => move(id, "canceled")],
+    rescheduled: ["bilibili", (id) => { move(id, "queued"); handlers["schedule.move"]({ workId: row(id).work_id, at: Date.now() + 9 * 3600e3, force: true }); }],
+    checked: ["xiaohongshu", (id) => checkedRetry(id)],
+    checkedWithLedger: ["youtube", (id) => { attempt(id); publishSubmissionLedger("youtube").recordPublishClick(id, Date.now()); return checkedRetry(id); }],
+  };
+  for (const [name, [platform, setup]] of Object.entries(safe)) {
+    const id = fixture().draft(platform);
+    await setup(id);
+    assert.deepEqual(previewOf(id).blocked, [], name);
+    assert.equal(remove({ publishId: id }).state, "canceled", name);
+  }
+});
+
+test("ACC-delete-03 问过之后又出现提交记录，旧的确认不算数，要重新核对", async () => {
+  const ledger = publishClickLedger("douyin", "抖音");
+  const own = createCoreHandlers({ adapters: [{ platform: "douyin", adapter: { ready: () => null, clearPublishClick: ledger.clearPublishClick } }], log: () => {} });
+  const id = fixture().draft("douyin");
+  attempt(id);
+  applyPublishError(id, new AdapterError("result_unconfirmed", "没确认到结果"));
+  await own["publish.retry"]({ publishId: id });
+  ledger.recordPublishClick(id, Date.now());
+  assert.equal((await own["publish.retry"]({ publishId: id, again: true })).requiresConfirmation, true);
+  assert.equal(row(id).state, "notify_pending");
+  assert.equal(ledger.hasPublishClick(id), true, "后来的记录还在");
+  assert.equal(previewOf(id).blocked[0].code, "submitted");
+  assert.equal((await own["publish.retry"]({ publishId: id, again: true })).state, "queued");
+  assert.equal(previewOf(id).canDelete, true);
+});
+
+/** 一条结果不明、已经问过一次的抖音稿，用真实的点击记录文件。 */
+async function askedDouyin({ click = true, onClear = () => {} } = {}) {
+  const ledger = publishClickLedger("douyin", "抖音");
+  const adapter = { ready: () => null, clearPublishClick: (...args) => { onClear(...args); ledger.clearPublishClick(...args); } };
+  const own = createCoreHandlers({ adapters: [{ platform: "douyin", adapter }], log: () => {} });
+  const id = fixture().draft("douyin");
+  attempt(id);
+  if (click) ledger.recordPublishClick(id, 1000);
+  applyPublishError(id, new AdapterError("result_unconfirmed", "没确认到结果"));
+  const retry = (again) => own["publish.retry"]({ publishId: id, again });
+  return { id, ledger, retry, file: join(core.paths().credentials, "douyin", "_state.json") };
+}
+
+test("ACC-delete-03 提交记录连续两次读不出来不算核对过：不排队、不清记录，修好后要重新核对", async () => {
+  const { id, retry, file } = await askedDouyin();
+  const saved = readFileSync(file);
+  const before = dump();
+  const refused = { code: "evidence_unreadable", message: /先修复记录，再重新核对/ };
+  writeFileSync(file, "{坏的");
+  await assert.rejects(async () => retry(false), refused);
+  for (let i = 0; i < 2; i++) await assert.rejects(async () => retry(true), refused);
+  assert.equal(dump(), before);
+  assert.equal(readFileSync(file, "utf8"), "{坏的");
+  writeFileSync(file, saved);
+  assert.equal((await retry(true)).requiresConfirmation, true, "读不出来的那几次不作数");
+  assert.equal(previewOf(id).canDelete, false);
+  assert.equal((await retry(true)).state, "queued");
+  assert.equal(previewOf(id).canDelete, true);
+});
+
+test("ACC-delete-03 问过之后提交记录才读不出来，或者历史事件坏了，也不算核对过", async () => {
+  const { id, retry, file } = await askedDouyin();
+  assert.equal((await retry(false)).requiresConfirmation, true);
+  const saved = readFileSync(file);
+  const before = dump();
+  writeFileSync(file, "{坏的");
+  await assert.rejects(async () => retry(true), { code: "evidence_unreadable" });
+  writeFileSync(file, saved);
+  db().prepare("UPDATE event SET payload_json = '{坏' WHERE rowid = (SELECT MAX(rowid) FROM event WHERE publish_id = ? AND type = 'publish.state_changed')").run(id);
+  await assert.rejects(async () => retry(true), { code: "evidence_unreadable" });
+  assert.equal(dump(), before);
+});
+
+/** 在取得写锁的那一刻先做一件事，模拟别的进程抢在事务前面写入。 */
+async function beforeWriteLock(change, run) {
+  const conn = db();
+  const exec = conn.exec;
+  conn.exec = function (sql) {
+    if (sql === "BEGIN IMMEDIATE") {
+      delete conn.exec;
+      change();
+    }
+    return exec.call(conn, sql);
+  };
+  try { return await run(); } finally { delete conn.exec; }
+}
+
+test("ACC-delete-03 核对后、取得写锁前证据变了：拒绝，什么都不改，要重新核对", async () => {
+  const ledger = publishSubmissionLedger("youtube");
+  const id = fixture().draft("youtube");
+  attempt(id);
+  applyPublishError(id, new AdapterError("result_unconfirmed", "没确认到结果"));
+  const retry = (again) => handlers["publish.retry"]({ publishId: id, again });
+  const changes = {
+    "多了提交记录": () => ledger.recordPublishClick(id, 1000),
+    "又开始过一次": () => core.emit({ type: "publish.state_changed", publishId: id, payload: { from: "queued", to: "auto_running" } }),
+  };
+  for (const [name, change] of Object.entries(changes)) {
+    assert.equal((await retry(false)).requiresConfirmation, true, name);
+    const before = dump();
+    let seen;
+    await assert.rejects(() => beforeWriteLock(() => { change(); seen = counts().event; }, async () => retry(true)), { code: "publish_changed" }, name);
+    assert.ok(seen, `${name}：确实走到了写事务`);
+    assert.equal(dump(), before, name);
+    assert.equal(counts().event, seen, `${name}：没写事件`);
+    assert.equal(ledger.hasPublishClick(id), true, `${name}：后来的记录还在`);
+    assert.equal(previewOf(id).canDelete, false, name);
+    assert.equal((await retry(true)).requiresConfirmation, true, `${name}：旧的确认作废`);
+  }
+});
+
+test("ACC-delete-03 核对后点击记录文件变了：不管在取得写锁前还是清除前，都不清新记录、不排队", async () => {
+  for (const click of [false, true]) {
+    for (const when of ["取得写锁前", "取得写锁前读不出来", "清除前"]) {
+      const name = `${click ? "原来有记录" : "原来没有记录"}，${when}`;
+      let change = () => {};
+      const { id, retry, file } = await askedDouyin({ click, onClear: () => { if (when === "清除前") change(); } });
+      assert.equal((await retry(false)).requiresConfirmation, true, name);
+      const original = readFileSync(file, "utf8");
+      const data = JSON.parse(original);
+      data.publishClicks[id] = 2000;
+      const newer = when === "取得写锁前读不出来" ? "{坏的" : JSON.stringify(data);
+      let changed = 0;
+      change = () => { changed++; writeFileSync(file, newer); };
+      const before = [dump(), counts()];
+      const code = when === "取得写锁前读不出来" ? "evidence_unreadable" : "publish_changed";
+      const run = async () => retry(true);
+      await assert.rejects(() => when === "清除前" ? run() : beforeWriteLock(change, run), { code }, name);
+      assert.equal(changed, 1, name);
+      assert.deepEqual([dump(), counts()], before, name);
+      assert.equal(readFileSync(file, "utf8"), newer, `${name}：新记录还在`);
+      writeFileSync(file, original);
+    }
+  }
+});
+
+test("ACC-delete-03 入队失败时整次退回，点击记录也不清", async () => {
+  const { id, ledger, retry } = await askedDouyin();
+  await retry(false);
+  const before = [dump(), counts()];
+  db().exec("CREATE TEMP TRIGGER fail_run BEFORE INSERT ON main.run BEGIN SELECT RAISE(ABORT, '磁盘满了'); END;");
+  try {
+    await assert.rejects(async () => retry(true), /磁盘满了/);
+  } finally {
+    db().exec("DROP TRIGGER fail_run");
+  }
+  assert.deepEqual([dump(), counts()], before);
+  assert.equal(ledger.hasPublishClick(id), true);
+});
+
+test("ACC-delete-03 点击记录清掉后数据库提交失败：重开后仍是结果待确认，没有排队，不能删，重发要重新核对", async () => {
+  let failCommit = true;
+  // 清除是提交前最后一步。在这里留一条推迟检查的外键错误，让 SQLite 真的在 COMMIT 时失败。
+  const { id, ledger, retry } = await askedDouyin({ onClear: () => {
+    if (!failCommit) return;
+    db().exec("PRAGMA defer_foreign_keys = ON");
+    db().prepare("UPDATE publish SET account_id = 'acc_missing' WHERE id = ?").run(id);
+  } });
+  assert.equal((await retry(false)).requiresConfirmation, true);
+  const before = [dump(), counts()];
+  const conn = db();
+  const exec = conn.exec;
+  const sqls = [];
+  conn.exec = (sql) => { sqls.push(sql); return exec.call(conn, sql); };
+  try {
+    await assert.rejects(async () => retry(true), /FOREIGN KEY constraint failed/);
+  } finally {
+    delete conn.exec;
+  }
+  assert.deepEqual(sqls.slice(-2), ["COMMIT", "ROLLBACK"], "失败发生在提交这一步");
+  assert.equal(ledger.hasPublishClick(id), false, "点击文件已经清掉，退不回来");
+
+  core.close();
+  assert.notEqual(db(), conn, "换了新的数据库连接");
+  assert.deepEqual([dump(), counts()], before);
+  assert.deepEqual([row(id).state, row(id).error_code], ["notify_pending", "result_unconfirmed"]);
+  assert.equal(db().prepare("SELECT COUNT(*) AS n FROM run WHERE target_id = ? AND state IN ('queued', 'running')").get(id).n, 0);
+  assert.ok(events("publish.state_changed").filter((e) => e.publish_id === id).every((e) => !Object.hasOwn(JSON.parse(e.payload_json), "checkedAttempt")));
+  const list = previewOf(id);
+  assert.equal(list.blocked[0].code, "unconfirmed");
+  assert.throws(() => handlers["publish.delete"]({ publishId: id, version: list.version }), { code: "delete_blocked" });
+
+  failCommit = false;
+  assert.equal((await retry(true)).requiresConfirmation, true, "上次的确认已经用掉，要重新核对");
+  assert.equal(row(id).state, "notify_pending");
+  assert.equal((await retry(true)).state, "queued");
+});
+
+test("ACC-delete-03 没有开始事件：可以人工确认重发，但不记成核对过，仍然不能删", async () => {
+  const id = fixture().draft("xiaohongshu");
+  move(id, "queued", ["notify_pending", "result_unconfirmed"]);
+  db().prepare("UPDATE publish SET error_code = 'result_unconfirmed' WHERE id = ?").run(id);
+  assert.equal(store.submissionEvidence(row(id)).attempt, null);
+  await checkedRetry(id);
+  const last = JSON.parse(events("publish.state_changed").findLast((e) => e.publish_id === id).payload_json);
+  assert.deepEqual([last.to, Object.hasOwn(last, "checkedAttempt")], ["queued", false]);
+  assert.equal(previewOf(id).blocked[0].code, "unconfirmed");
+  // 之前的版本可能已经写下 checkedAttempt: null，读到也不能当核对过。
+  db().prepare("UPDATE event SET payload_json = json_set(payload_json, '$.checkedAttempt', NULL) WHERE rowid = (SELECT MAX(rowid) FROM event WHERE publish_id = ?)").run(id);
+  assert.equal(previewOf(id).blocked[0].code, "unconfirmed");
+});
+
+test("ACC-delete-04 有已发布的：作品和已发布的留下，不清待改内容，采集照旧；其余删掉不能恢复", () => {
+  const f = fixture();
+  const sent = f.draft("bilibili");
+  const pending = f.draft("youtube");
+  attempt(sent, "published");
+  const overrides = JSON.stringify({ title: "原文案", pendingEdit: { title: "新文案", deliveryId: "d" } });
+  db().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(overrides, sent);
+  const list = handlers["work.delete"]({ workId: f.workId });
+  assert.deepEqual([list.canDelete, list.removesWork], [true, false]);
+  const result = handlers["work.delete"]({ workId: f.workId, version: list.version });
+  assert.deepEqual([result.workRemoved, result.deleted, result.kept], [false, [pending], [sent]]);
+  assert.deepEqual([row(sent).state, row(sent).overrides_json], ["published", overrides]);
+  assert.ok(core.enqueue({ kind: "collect", targetType: "publish", targetId: sent }), "采集任务照常能排");
+  const shown = handlers["work.show"]({ workId: f.workId, group: f.groupId }).work;
+  assert.deepEqual(shown.cuts.flatMap((c) => c.publishes.map(({ id }) => id)), [sent]);
+  assert.ok(handlers["work.list"]({ group: f.groupId }).works.some(({ id }) => id === f.workId));
+  assert.throws(() => handlers["publish.restore"]({ publishId: pending }), { code: "publish_deleted" });
+  assert.throws(() => remove({ workId: f.workId }), { code: "nothing_to_delete" });
+});
+
+test("ACC-delete-04 有一条不能删就整次不删，说清是哪条、怎么处理", () => {
+  const f = fixture();
+  f.draft("bilibili");
+  const boxed = f.draft("douyin");
+  move(boxed, "queued", "draft_running", "draft_pending");
+  const before = dump();
+  assert.throws(() => remove({ workId: f.workId }), (err) => err.code === "delete_blocked" && /抖音.*草稿箱/.test(err.message)
+    && err.blocked[0].publishId === boxed);
+  assert.equal(dump(), before);
+});
+
+test("ACC-delete-04 都没发过：作品从作品页、日历、今天、计数里消失，历史行都在", () => {
+  const f = fixture();
+  const at = Date.now() + 5 * 3600e3;
+  const ids = [f.draft("bilibili", { at }), f.draft("youtube", { at })];
+  move(ids[1], "queued");
+  const range = { from: at - 3600e3, to: at + 3600e3, group: f.groupId };
+  assert.ok(JSON.stringify(handlers.today({ group: f.groupId })).includes(f.workId));
+  assert.ok(JSON.stringify(handlers["publish.list"](range)).includes(ids[1]));
+  const before = counts();
+  assert.equal(remove({ workId: f.workId }).workRemoved, true);
+  for (const [name, args] of [["today", { group: f.groupId }], ["work.list", { group: f.groupId }], ["publish.list", range], ["publish.list", {}]]) {
+    const text = JSON.stringify(handlers[name](args));
+    assert.ok(!text.includes(f.workId) && !ids.some((id) => text.includes(id)), name);
+  }
+  assert.ok(!store.listDroppedPublishes(f.groupId).length);
+  assert.throws(() => handlers["work.show"]({ workId: f.workId }), { code: "work_deleted" });
+  for (const [table, n] of Object.entries(before)) assert.ok(counts()[table] >= n, `ACC-problems-10 ${table} 不能变少`);
+  assert.ok(ids.every((id) => row(id).state === "canceled"));
+});
+
+test("ACC-delete-04 有发布时间的历史取消稿在账本损坏时仍留下", () => {
+  const f = fixture();
+  const sent = f.draft("douyin");
+  const pending = f.draft("bilibili");
+  move(sent, "canceled");
+  db().prepare("UPDATE publish SET published_at = 1 WHERE id = ?").run(sent);
+  const file = join(core.paths().credentials, "douyin", "_state.json");
+  mkdirSync(join(file, ".."), { recursive: true });
+  const saved = readFileSync(file, { throwIfNoEntry: false });
+  try {
+    writeFileSync(file, "{坏的");
+    const list = handlers["work.delete"]({ workId: f.workId });
+    assert.deepEqual(list.keep.map(({ publishId }) => publishId), [sent]);
+    assert.deepEqual(list.blocked, []);
+    assert.equal(list.canDelete, true);
+    assert.deepEqual(remove({ workId: f.workId }).deleted, [pending]);
+    assert.equal(row(sent).published_at, 1);
+    assert.equal(store.isWorkDeleted(f.workId), false);
+  } finally {
+    if (saved) writeFileSync(file, saved); else rmSync(file);
+  }
+});
+
+test("ACC-delete-05 删掉的稿在每个入口都拒绝或跳过，并说已经删除", async () => {
+  const f = fixture();
+  const id = f.draft("bilibili");
+  const other = f.draft("xiaohongshu");
+  const token = signApproval({ publishId: id });
+  remove({ publishId: id });
+  const before = row(id);
+  const at = Date.now() + 9 * 3600e3;
+  const deletedRefusal = { code: "publish_deleted", message: /已经删除/ };
+  const entries = {
+    "恢复": () => handlers["publish.restore"]({ publishId: id }),
+    "重发": () => handlers["publish.retry"]({ publishId: id }),
+    "不发了": () => handlers["publish.drop"]({ publishId: id }),
+    "确认（旧卡片按钮）": () => handlers["publish.approve"]({ publishId: id }),
+    "先不发": () => handlers["publish.skip"]({ publishId: id }),
+    "改回来": () => handlers["publish.unskip"]({ publishId: id }),
+    "现在发": () => handlers["publish.now"]({ publishId: id }),
+    "我自己发": () => handlers["publish.manual"]({ publishId: id }),
+    "改内容": () => handlers["publish.edit"]({ publishId: id, title: "新标题" }),
+    "确认发出": () => handlers["publish.confirm"]({ publishId: id }),
+    "授权链接重试": () => applyApproval(token, "retry"),
+    "授权链接取消": () => applyApproval(token, "cancel"),
+    "生成授权链接": [() => handlers["approval.link"]({ publishId: id }), deletedRefusal],
+    "知道了": [() => handlers["publish.ack"]({ publishId: id }), deletedRefusal],
+    "确认已改": [() => handlers["publish.markEdited"]({ publishId: id }), deletedRefusal],
+    "放弃修改": [() => handlers["publish.discardEdit"]({ publishId: id }), deletedRefusal],
+    "单条立即采集": [() => handlers["collect.now"]({ publishId: id }), deletedRefusal],
+  };
+  for (const [name, entry] of Object.entries(entries)) {
+    const [run, expected = /已经删除/] = [].concat(entry);
+    const before = [dump(), counts()];
+    await assert.rejects(async () => run(), expected, name);
+    assert.deepEqual([dump(), counts()], before, name);
+  }
+  await assert.rejects(async () => handlers["publish.reschedule"]({ requestId: "deleted-1", items: [{ publishId: id, at: before.scheduled_at, state: "canceled", rev: 0, to: at }] }), (err) => /已经删除/.test(JSON.stringify([err.message, err.conflicts])));
+
+  const applied = handlers["plan.apply"]({ cutId: f.cutIds[0], group: f.groupId });
+  assert.ok(applied.skipped.some((s) => s.publishId === id && s.deleted && /已经删除/.test(s.reason)), "补平台不会重新生成");
+  assert.ok(!applied.created.some((c) => c.platform === "bilibili"));
+  assert.ok(!JSON.stringify(handlers.today({ group: f.groupId }).awaiting.flatMap((w) => w.cuts.flatMap((c) => c.missing))).includes(f.accounts.bilibili));
+
+  const approved = handlers["publish.approve"]({ cutId: f.cutIds[0], when: "now" });
+  assert.deepEqual(approved.deleted.map((d) => d.publishId), [id]);
+  assert.match(approved.deleted[0].reason, /已经删除/);
+  assert.equal(row(other).state, "queued");
+  const again = handlers["publish.approve"]({ cutId: f.cutIds[0], when: "now" });
+  assert.equal(again.already, true);
+  assert.deepEqual(again.deleted, approved.deleted);
+  const moved = handlers["schedule.move"]({ workId: f.workId, at, force: true });
+  assert.ok(moved.skipped.some((s) => s.publishId === id && s.reason === "这条已经删除"));
+  const canceled = handlers["schedule.cancel"]({ workId: f.workId });
+  assert.ok(canceled.skipped.some((s) => s.publishId === id && s.reason === "这条已经删除"));
+  assert.deepEqual(row(id), before, "哪个入口都没动它");
+});
+
+test("ACC-delete-05 单条采集在适配器不采集或账号已移除时仍说明已删除", () => {
+  const f = fixture();
+  const id = f.draft("tiktok-api");
+  remove({ publishId: id });
+  const noCollection = createCoreHandlers({
+    adapters: [{ platform: "tiktok-api", collect: "none", adapter: { ready: () => null } }], log: () => {},
+  });
+  const check = (run) => {
+    const before = [dump(), counts()];
+    assert.throws(() => run({ publishId: id }), { code: "publish_deleted", message: /已经删除/ });
+    assert.deepEqual([dump(), counts()], before);
+  };
+  check(noCollection["collect.now"]);
+  store.removeAccount(f.accounts["tiktok-api"]);
+  check(handlers["collect.now"]);
+});
+
+test("ACC-delete-05 改期和取消排期的业务拒绝保留原文案并列出已删除稿", async (t) => {
+  const at = Date.now() + 9 * 3600e3;
+  const cases = [
+    ["schedule.move", "E_SCHEDULE_NOTHING", "这个作品没有还在排队的发布，没有可以改期的"],
+    ["schedule.move", "E_SCHEDULE_RUNNING", "xiaohongshu 正在发布，等它结束再改期", "running"],
+    ["schedule.move", "E_SCHEDULE_RUNNING", "小红书 已经开始发布，这次修改没有保存", "claimed"],
+    ["schedule.cancel", "E_SCHEDULE_NOTHING", "这个作品没有可以取消的发布（已发出的不能取消）"],
+    ["schedule.cancel", "E_SCHEDULE_RUNNING", "xiaohongshu 正在发布，等它结束再取消", "running"],
+  ];
+  for (const [entry, code, message, phase] of cases) {
+    for (const deleted of [false, true]) await t.test(`${entry} ${code} ${phase ?? ""} 有删除稿=${deleted}`, () => {
+      const f = fixture();
+      const id = f.draft("bilibili");
+      if (deleted) remove({ publishId: id });
+      if (phase === "running") move(f.draft("xiaohongshu"), "queued", "auto_running");
+      if (phase === "claimed") {
+        const live = f.draft("xiaohongshu");
+        handlers["publish.approve"]({ publishId: live });
+        running(live);
+      }
+      if (entry === "schedule.cancel" && !phase) f.draft("xiaohongshu");
+
+      const before = [dump(), counts()];
+      const reason = "B站这条已经删除";
+      assert.throws(() => handlers[entry]({ workId: f.workId, at }), (err) => {
+        assert.equal(err.message, deleted ? `${message}。${reason}` : message);
+        assert.deepEqual({ ...err }, { code, ...(deleted ? {
+          deleted: [{ publishId: id, platform: "bilibili", handle: store.getAccount(f.accounts.bilibili).handle, reason }],
+        } : {}) });
+        return true;
+      });
+      assert.deepEqual([dump(), counts()], before);
+    });
+  }
+});
+
+test("ACC-delete-05 批量改时间优先说明已删除并原子拒绝整批", async (t) => {
+  for (const [name, state, mixed] of [
+    ["删除前状态", "pending_confirm", false],
+    ["删除后状态", "canceled", false],
+    ["同批还有正常稿", "pending_confirm", true],
+  ]) await t.test(name, () => {
+    const f = fixture();
+    const id = f.draft("bilibili");
+    const { rev } = db().prepare("SELECT rev FROM cut WHERE id = ?").get(f.cutIds[0]);
+    const item = (publishId, state) => {
+      const { scheduled_at: at } = row(publishId);
+      return { publishId, at, state, rev, to: at + 3600e3 };
+    };
+    const items = [item(id, state)];
+    if (mixed) items.unshift(item(f.draft("xiaohongshu"), "pending_confirm"));
+    remove({ publishId: id });
+    const before = [dump(), counts()];
+    assert.throws(() => handlers["publish.reschedule"]({ requestId: `deleted-reschedule-${seq}`, items }), (err) => {
+      assert.equal(err.code, "E_STALE");
+      assert.match(err.message, /已经删除.*一条都没改/);
+      assert.deepEqual(err.conflicts, [{ publishId: id, platform: "bilibili", code: "E_STALE", reason: "B站这条已经删除" }]);
+      return true;
+    });
+    assert.deepEqual([dump(), counts()], before);
+  });
+});
+
+test("ACC-delete-05 排期的参数、作品不存在和写库错误不附加删除清单", () => {
+  const f = fixture();
+  remove({ publishId: f.draft("bilibili") });
+  handlers["publish.approve"]({ publishId: f.draft("xiaohongshu") });
+  const at = Date.now() + 9 * 3600e3;
+  const cases = [
+    ["schedule.move", { workId: f.workId, at: "无效" }, "E_BAD_TIME"],
+    ["schedule.move", { workId: "missing", at }, "E_NOT_FOUND"],
+    ["schedule.cancel", { workId: "missing" }, "E_NOT_FOUND"],
+    ["schedule.move", { workId: f.workId, at }, "ERR_SQLITE_ERROR"],
+    ["schedule.cancel", { workId: f.workId }, "ERR_SQLITE_ERROR"],
+  ];
+  const before = [dump(), counts()];
+  db().exec("CREATE TEMP TRIGGER fail_schedule BEFORE UPDATE ON publish BEGIN SELECT RAISE(ABORT, '测试排期写库失败'); END");
+  try {
+    for (const [entry, args, code] of cases) {
+      assert.throws(() => handlers[entry](args), (err) => {
+        assert.equal(err.code, code);
+        assert.equal(err.deleted, undefined);
+        assert.doesNotMatch(err.message, /已经删除/);
+        return true;
+      });
+      assert.deepEqual([dump(), counts()], before);
+    }
+  } finally {
+    db().exec("DROP TRIGGER fail_schedule");
+  }
+});
+
+test("ACC-delete-05 领任务时跳过已删除的稿，别的任务照常领", () => {
+  const f = fixture();
+  const id = f.draft("bilibili");
+  const other = f.draft("xiaohongshu");
+  remove({ publishId: id });
+  // 模拟旧版留下的排队任务：删除记录落库前就在。
+  db().exec("DROP TRIGGER trg_deleted_publish_run");
+  const stale = core.enqueue({ kind: "publish", targetType: "publish", targetId: id, lane: f.accounts.bilibili });
+  core.migrate();
+  move(other, "queued");
+  const live = core.enqueue({ kind: "publish", targetType: "publish", targetId: other, lane: f.accounts.xiaohongshu });
+  const runner = createRunner({ handlers: {}, log: () => {} });
+  const claimed = [];
+  for (let run = runner.claim(); run; run = runner.claim()) claimed.push(run.id);
+  runner.stop();
+  assert.ok(claimed.includes(live));
+  assert.ok(!claimed.includes(stale));
+  assert.deepEqual({ ...db().prepare("SELECT state, last_error FROM run WHERE id = ?").get(stale) }, { state: "canceled", last_error: "这条平台稿已经删除" });
+});
+
+test("ACC-delete-05 旧卡片按成片先不发时会说明被删除的平台稿", () => {
+  const f = fixture();
+  const id = f.draft("bilibili");
+  const [cutId] = f.cutIds;
+  remove({ publishId: id });
+  const before = row(id);
+  assert.throws(() => handlers["publish.skip"]({ cutId }),
+    (err) => err.code === "publish_deleted" && /已经删除/.test(err.message));
+  const other = f.draft("xiaohongshu");
+  const skipped = handlers["publish.skip"]({ cutId });
+  assert.deepEqual(skipped.skipped.map(({ publishId }) => publishId), [other]);
+  assert.match(skipped.deleted[0].reason, /已经删除/);
+  assert.equal(skipped.deleted[0].publishId, id);
+  const again = handlers["publish.skip"]({ cutId });
+  assert.equal(again.already, true);
+  assert.deepEqual(again.deleted, skipped.deleted);
+  assert.deepEqual(row(id), before);
+});
+
+test("ACC-delete-05 旧飞书卡片对已删除的唯一平台稿说明删除原因", async () => {
+  const f = fixture();
+  const [cutId] = f.cutIds;
+  const publishId = f.draft("bilibili");
+  const now = Date.now();
+  const action = cardCallbackValue("publish.skip", { cutId }, { key: `old-skip:${cutId}`, now, ttlMs: 60e3 });
+  remove({ publishId });
+  const operator = "offline-delete-test";
+  const updates = [];
+  const result = await handleCardEvent({
+    evt: { action_value: action, operator_id: operator, message_id: "old-skip" },
+    channel: { channel: "feishu", updateCard: async ({ card }) => { updates.push(card); } },
+    binding: { external_user_id: operator },
+    handlers, now,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(updates.length, 1);
+  assert.match(JSON.stringify(updates[0]), /已经删除/);
+  assert.equal(row(publishId).state, "canceled");
+});
+
+test("ACC-delete-05 旧飞书成片卡片成功回执只在有删除稿时加说明", async (t) => {
+  for (const [command, expected, state] of [
+    ["publish.approve", "已确认 1 条，现在发：", "queued"],
+    ["publish.skip", "这支先不发。", "skipped"],
+  ]) {
+    for (const partial of [true, false]) await t.test(`${command} ${partial ? "部分删除" : "没有删除"}`, async () => {
+      const f = fixture();
+      const [cutId] = f.cutIds;
+      const live = f.draft("xiaohongshu");
+      const deleted = partial ? f.draft("bilibili") : null;
+      const now = Date.now();
+      const args = { cutId, ...(command === "publish.approve" ? { when: "now" } : {}) };
+      const action = cardCallbackValue(command, args, { key: `old-card:${cutId}`, now, ttlMs: 60e3 });
+      if (deleted) remove({ publishId: deleted });
+      const operator = "offline-delete-test";
+      const updates = [];
+      const result = await handleCardEvent({
+        evt: { action_value: action, operator_id: operator, message_id: "old-card" },
+        channel: { channel: "feishu", updateCard: async ({ card }) => { updates.push(card); } },
+        binding: { external_user_id: operator },
+        handlers, now,
+      });
+      assert.equal(result.ok, true);
+      assert.equal(updates.length, 1);
+      const lines = updates[0].body.elements.filter(({ tag }) => tag === "markdown").map(({ content }) => content).join("\n").split("\n");
+      const original = command === "publish.approve" ? [expected, "小红书　现在发"] : [expected];
+      assert.deepEqual(lines, partial ? [...original, "B站这条已经删除"] : original);
+      assert.equal(row(live).state, state);
+      if (deleted) assert.equal(row(deleted).state, "canceled");
+    });
+  }
+});
+
+test("ACC-delete-05 旧飞书卡片撤销跳过和保存表单说明被删除的稿", async (t) => {
+  for (const command of ["publish.unskip", "publish.edit"]) {
+    for (const kind of ["混有删除稿", "只有删除稿", "没有删除稿"]) await t.test(`${command} ${kind}`, async () => {
+      const f = fixture();
+      const [cutId] = f.cutIds;
+      const deleted = kind === "没有删除稿" ? null : f.draft("bilibili");
+      const live = kind === "只有删除稿" ? null : f.draft("xiaohongshu");
+      const unrelated = deleted ? f.draft("douyin") : null;
+      if (unrelated) remove({ publishId: unrelated });
+      const publishIds = [deleted, live].filter(Boolean);
+      const undo = command === "publish.unskip";
+      const legacyOnlyDeleted = !undo && !live;
+      if (undo) handlers["publish.skip"]({ cutId });
+      const now = Date.now();
+      const key = `old-${command}:${cutId}`;
+      const action = legacyOnlyDeleted
+        ? { cmd: "card.save_edit", args: { cutId }, key, exp: now + 60e3 }
+        : cardCallbackValue(command, undo ? { publishId: publishIds[0], publishIds } : { cutId, publishIds }, { key, now, ttlMs: 60e3 });
+      if (deleted) remove({ publishId: deleted });
+      const deletedBefore = deleted && row(deleted);
+      const before = legacyOnlyDeleted && [dump(), counts()];
+      const operator = "offline-delete-test";
+      const updates = [];
+      const form = { ...(deleted ? { title_bilibili: "不能保存" } : {}), ...(live ? { title_xiaohongshu: "只改正常稿" } : {}) };
+      const result = await handleCardEvent({
+        evt: { action_value: action, operator_id: operator, message_id: key, form_value: undo ? undefined : form },
+        channel: { channel: "feishu", updateCard: async ({ card }) => { updates.push(card); } },
+        binding: { external_user_id: operator },
+        handlers, now,
+      });
+      assert.equal(updates.length, 1);
+      const card = JSON.stringify(updates[0]);
+      if (live) {
+        assert.equal(result.ok, true);
+        assert.equal(row(live).state, "pending_confirm");
+        if (!undo) assert.equal(store.resolvePublishCopy(live).title, "只改正常稿");
+        assert.match(card, undo ? /已撤销，回到待确认。/ : /已改好 1 处，下面是现在的样子。/);
+      } else {
+        assert.equal(result.ok, false);
+        assert.doesNotMatch(card, /已经处理过|没有改动/);
+        if (legacyOnlyDeleted) {
+          assert.match(result.message, /B站这条已经删除；抖音这条已经删除，没有保存/);
+          assert.match(card, /没有保存/);
+          assert.deepEqual([dump(), counts()], before);
+        }
+      }
+      if (deleted) {
+        const expected = [{
+          publishId: deleted, platform: "bilibili", handle: store.getAccount(f.accounts.bilibili).handle, reason: "B站这条已经删除",
+        }];
+        if (legacyOnlyDeleted) expected.push({
+          publishId: unrelated,
+          platform: "douyin", handle: store.getAccount(f.accounts.douyin).handle, reason: "抖音这条已经删除",
+        });
+        assert.deepEqual(result.deleted, expected);
+        assert.equal(card.split("B站这条已经删除").length - 1, 1);
+        assert.equal(card.includes("抖音这条已经删除"), legacyOnlyDeleted);
+        assert.deepEqual(row(deleted), deletedBefore);
+      } else {
+        assert.doesNotMatch(card, /已经删除/);
+        assert.equal(result.message, undo ? "已撤销，回到待确认。" : "已处理。");
+      }
+    });
+  }
+});
+
+test("ACC-delete-05 不带稿件编号的旧表单有删除稿时整张不保存", async (t) => {
+  const { cardActions } = await import("../src/cards.mjs");
+  for (const scenario of ["同平台第一条已删除", "已删 B 站稿后补了小红书", "没有删除稿"]) await t.test(scenario, async () => {
+    const f = fixture();
+    const [cutId] = f.cutIds;
+    const first = f.draft("bilibili");
+    let second;
+    const form = { title_bilibili: "旧表单里的第一条标题" };
+    if (scenario === "同平台第一条已删除") {
+      const groupId = store.addGroup({ name: `同平台组 ${seq}` }).id;
+      const accountId = store.addAccount({ platform: "bilibili", handle: `@second${seq}`, groupId }).id;
+      second = store.createPublish({ workId: f.workId, cutId, accountId }).id;
+      form.title_bilibili_2 = "旧表单里的第二条标题";
+    }
+    const now = Date.now();
+    const key = `legacy-form:${cutId}`;
+    const action = { cmd: "card.save_edit", args: { cutId }, key, exp: now + 60e3 };
+    const deleted = scenario !== "没有删除稿";
+    if (deleted) remove({ publishId: first });
+    if (scenario === "已删 B 站稿后补了小红书") second = f.draft("xiaohongshu");
+    const before = [dump(), counts()];
+    const titles = [first, second].filter(Boolean).map((id) => store.resolvePublishCopy(id).title);
+    const operator = "offline-delete-test";
+    const updates = [];
+    const result = await handleCardEvent({
+      evt: { action_value: action, operator_id: operator, message_id: key, form_value: form },
+      channel: { channel: "feishu", updateCard: async ({ messageId, card }) => { updates.push({ messageId, card }); } },
+      binding: { external_user_id: operator },
+      handlers, now,
+    });
+    assert.equal(updates.length, 1);
+    assert.equal(updates[0].messageId, key);
+    if (deleted) {
+      assert.equal(result.ok, false);
+      assert.match(result.message, /B站这条已经删除；这张卡片是旧的，没有保存，请在下面重新修改/);
+      assert.deepEqual(result.deleted.map(({ publishId }) => publishId), [first]);
+      assert.deepEqual([dump(), counts()], before);
+      assert.deepEqual([first, second].map((id) => store.resolvePublishCopy(id).title), titles);
+      const save = cardActions(updates[0].card).find(({ cmd }) => cmd === "publish.edit");
+      assert.deepEqual(save?.args.publishIds, [second]);
+      assert.match(JSON.stringify(updates[0].card), /请在下面重新修改/);
+    } else {
+      assert.deepEqual(result, { ok: true, message: "已处理。" });
+      assert.equal(store.resolvePublishCopy(first).title, form.title_bilibili);
+      assert.match(JSON.stringify(updates[0].card), /已改好 1 处/);
+    }
+  });
+});
+
+test("ACC-delete-05 整个作品删掉后，成片和作品的入口也说已经删除", async () => {
+  const f = fixture();
+  f.draft("bilibili");
+  remove({ workId: f.workId });
+  const [cutId] = f.cutIds;
+  const entries = {
+    "生成平台稿": () => handlers["plan.apply"]({ cutId, group: f.groupId }),
+    "整支确认": () => handlers["publish.approve"]({ cutId }),
+    "整支先不发": () => handlers["publish.skip"]({ cutId }),
+    "改成片": () => handlers["cut.edit"]({ cutId, rev: 1, generic: { title: "新" } }),
+    "AI 标记": () => handlers["work.aiGenerated"]({ workId: f.workId, ai_generated: true }),
+    "都处理完了": () => handlers["work.settle"]({ workId: f.workId }),
+    "整组改时间": () => handlers["schedule.move"]({ workId: f.workId, at: Date.now() + 9e6 }),
+    "本机重新入库": () => handlers["work.add"]({ title: f.title, source: join(home, `source-${seq}`), cuts: [{ title: "长片", versions: [{ language: "zh", asset }] }] }),
+  };
+  const before = dump();
+  for (const [name, run] of Object.entries(entries)) await assert.rejects(async () => run(), /已经删除/, name);
+  assert.equal(dump(), before);
+});
+
+test("ACC-restore-01 普通「不发了」照常能恢复，只有删掉的不能", () => {
+  const f = fixture();
+  const [plain, deleted] = [f.draft("bilibili"), f.draft("youtube")];
+  move(plain, "canceled");
+  move(deleted, "canceled");
+  remove({ publishId: deleted });
+  assert.equal(handlers["publish.restore"]({ publishId: plain }).state, "pending_confirm");
+  assert.throws(() => handlers["publish.restore"]({ publishId: deleted }), { code: "publish_deleted" });
+  assert.throws(() => db().prepare("UPDATE publish SET state = 'pending_confirm' WHERE id IN (?, ?)").run(plain, deleted), /已经删除/);
+  assert.equal(row(deleted).state, "canceled");
+});
+
+test("ACC-delete-07 数据库只多了记录表、索引和触发器；旧库重建 publish 后保护还在；提示和代码里的一致", (t) => {
+  const schema = readFileSync(new URL("../src/schema.sql", import.meta.url), "utf8");
+  const [base] = schema.split("-- account posts migration v1");
+  assert.equal(base.split(`'${store.WORK_DELETED_IN_DATABASE}'`).length - 1, 7);
+  core.close();
+  process.env.HIFABU_HOME = join(home, "rebuild");
+  t.after(() => { core.close(); process.env.HIFABU_HOME = home; });
+  core.migrate();
+  const f = fixture();
+  const id = f.draft("bilibili");
+  remove({ publishId: id });
+  useLegacyPublishTable(db()); // 迁移会重建 publish 表
+  core.migrate();
+  assert.doesNotMatch(db().prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'publish'").get().sql, /UNIQUE \(work_id, account_id\)/);
+  const triggers = db().prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'trg_deleted_%'").all();
+  assert.equal(triggers.length, 10);
+  assert.throws(() => db().prepare("DELETE FROM publish_deletion WHERE publish_id = ?").run(id), /删除记录不能去掉/);
+  assert.throws(() => db().prepare("UPDATE publish SET state = 'queued' WHERE id = ?").run(id), /已经删除/);
+});
+
+test("ACC-delete-01/02 CLI、HTTP 结果一致：先看清单，带版本才删；拒绝时带回新清单", async () => {
+  const f = fixture();
+  const [one, two] = [f.draft("bilibili"), f.draft("youtube")];
+  const daemon = await startDaemon({ offline: true, port: 0, handlers });
+  const post = async (path, body) => (await fetch(`http://127.0.0.1:${daemon.port}${path}`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  })).json();
+  try {
+    const viaCli = JSON.parse((await cli("publish", "delete", one)).stdout);
+    const viaHttp = await post(`/api/publishes/${one}/delete`, {});
+    const direct = previewOf(one);
+    for (const [key, value] of Object.entries(direct)) {
+      assert.deepEqual(viaCli[key], JSON.parse(JSON.stringify(value)), key);
+      assert.deepEqual((viaHttp.data ?? viaHttp)[key], JSON.parse(JSON.stringify(value)), key);
+    }
+    assert.match((await cli("publish", "delete", one, "--human")).stdout, new RegExp(`--confirm ${direct.version}`));
+    const stale = await post(`/api/works/${f.workId}/delete`, { version: "旧的" });
+    assert.equal(stale.error.code, "delete_list_changed");
+    assert.equal(stale.error.current.version, handlers["work.delete"]({ workId: f.workId }).version);
+    assert.equal(JSON.parse((await cli("publish", "delete", one, "--confirm", direct.version)).stdout).state, "canceled");
+    assert.equal(row(two).state, "pending_confirm");
+    const { version } = handlers["work.delete"]({ workId: f.workId });
+    assert.match((await cli("work", "delete", f.workId, "--confirm", version, "--human")).stdout, /已经从发布机删除/);
+    await assert.rejects(cli("publish", "restore", one), (err) => /已经删除/.test(err.stdout + err.stderr));
+    assert.ok(db().prepare("SELECT COUNT(*) AS n FROM command_audit WHERE name = 'work.delete'").get().n >= 2);
+  } finally {
+    await daemon.close();
+  }
+});
+
+test("ACC-delete-05 成片确认和先不发的各出口保留原结果，只附加本成片的删除清单", async (t) => {
+  const now = Date.now();
+  const at = now + 5 * 3600e3;
+  const approve = ({ cutId }, args) => store.approvePublishes({ cutId, now, ...args });
+  const skip = ({ cutId }, args) => handlers["publish.skip"]({ cutId, ...args });
+  const unset = (f) => f.draft("xiaohongshu", { timeSource: "system", at });
+  const marks = ({ cutId }) => store.confirmChoice({ cutId, now }).seen;
+  const approveSeen = (_fixture, args) => handlers["publish.approve"](args);
+  const tiktokDraft = (f) => { f.tiktokId = f.draft("tiktok-api", { mode: "draft" }); };
+  const tiktokSeen = (f) => store.confirmChoice({ publishId: f.tiktokId, now }).seen;
+  const tiktokRefusal = "TikTok 官方接口的平台稿要在该条填写设置并单独确认";
+  const checkTikTokRefusal = (e) => {
+    assert.equal(e.message, `${tiktokRefusal}。${e.deleted[0].reason}`);
+    assert.deepEqual(Object.keys(e), ["deleted"]);
+  };
+  const cases = [
+    { name: "确认", action: approve, setup: (f) => f.draft("xiaohongshu"), check: (r) => assert.equal(r.approved.length, 1) },
+    { name: "按选定时间确认", action: approve, setup: unset, args: (f) => ({ seen: marks(f), at }), check: (r) => assert.equal(r.approved[0].scheduledAt, at) },
+    { name: "重复确认", action: approve, setup: (f) => move(f.draft("xiaohongshu"), "queued"), check: (r) => assert.equal(r.already, true) },
+    { name: "时段挡住", action: approve, setup: (f) => {
+      move(f.draft("xiaohongshu", { cut: 1, at: now }), "queued");
+      f.draft("xiaohongshu", { at });
+    }, args: () => ({ when: "now" }), check: (r) => assert.deepEqual([r.approved.length, r.held[0].code], [0, "plan_min_gap"]) },
+    { name: "全部被挡", action: approve, setup: (f) => {
+      f.draft("xiaohongshu");
+      store.setAccountState(f.accounts.xiaohongshu, "banned");
+    }, error: "publish_blocked", check: (e) => assert.equal(e.blocked[0].blockers[0].code, "account_banned") },
+    { name: "缺平台设置", action: approve, setup: (f) => f.draft("tiktok-api"), error: undefined, check: (e) => assert.match(e.message, /先选隐私级别/) },
+    { name: "只剩单独确认的稿", action: approve, setup: (f) => f.draft("tiktok-api", { mode: "draft" }), error: undefined,
+      check: (e) => assert.match(e.hint, /--publish/) },
+    { name: "只传 seen 点名 TikTok 官方接口稿", action: approveSeen, setup: tiktokDraft,
+      args: (f) => ({ seen: tiktokSeen(f) }), error: undefined, check: checkTikTokRefusal },
+    { name: "同时传 cutId 和 TikTok 官方接口稿的 seen", action: approveSeen, setup: tiktokDraft,
+      args: (f) => ({ cutId: f.cutId, seen: tiktokSeen(f) }), error: undefined, check: checkTikTokRefusal },
+    { name: "seen 同时点名普通稿和 TikTok 官方接口稿", action: approveSeen, setup: (f) => {
+      tiktokDraft(f);
+      f.draft("xiaohongshu");
+    }, args: (f) => ({ seen: [...marks(f), ...tiktokSeen(f)] }), error: undefined, check: checkTikTokRefusal },
+    { name: "没有删除稿时 TikTok 官方接口稿的拒绝原样返回", action: approveSeen, setup: tiktokDraft,
+      args: (f) => ({ seen: tiktokSeen(f) }), error: undefined, include: false, noDeletion: true,
+      check: (e) => { assert.equal(e.message, tiktokRefusal); assert.deepEqual(Object.keys(e), []); } },
+    { name: "没可确认的稿", action: approve, error: "publish_deleted", check: (e) => assert.match(e.message, /没有等确认/) },
+    { name: "还没选时间", action: approve, setup: unset, error: "time_not_chosen", check: (e) => assert.ok(e.choice.at > now) },
+    { name: "选了过去的时间", action: approve, setup: unset, args: (f) => ({ seen: marks(f), at: now - 1 }),
+      error: "E_TIME_PAST", check: (e) => assert.ok(e.choice.seen.length && e.conflicts[0].code === "E_TIME_PAST") },
+    { name: "选了不存在的钟点", action: approve, setup: unset, args: (f) => ({ seen: marks(f), at, missingClock: true }),
+      error: "E_TIME_NONEXISTENT", check: (e) => assert.ok(e.choice.seen.length && e.conflicts[0].code === "E_TIME_NONEXISTENT") },
+    { name: "所选时段与另一条稿太近", action: approve, setup: (f) => {
+      unset(f);
+      move(f.draft("xiaohongshu", { cut: 1, at }), "queued");
+    }, args: (f) => ({ seen: marks(f), at }), error: "plan_min_gap",
+      check: (e) => assert.ok(e.choice.seen.length && e.conflicts[0].code === "plan_min_gap") },
+    { name: "所选日期达到每日上限", action: approve, setup: (f) => {
+      unset(f);
+      f.cutIds.slice(3).forEach((_, i) => move(f.draft("xiaohongshu", { cut: i + 3, at }), "queued"));
+    }, args: (f) => ({ seen: marks(f), at }), error: "plan_daily_cap", extraCuts: 10,
+      check: (e) => assert.ok(e.choice.seen.length && e.conflicts[0].code === "plan_daily_cap") },
+    { name: "确认前时段被占", action: approve, setup: (f) => {
+      f.live = f.draft("xiaohongshu", { at });
+      f.seen = marks(f);
+      move(f.draft("xiaohongshu", { cut: 1, at }), "queued");
+    }, args: (f) => ({ seen: f.seen }), error: "confirm_stale",
+      check: (e, f) => assert.match(e.current.find(({ publishId }) => publishId === f.live).reason, /最早|可用时间/) },
+    { name: "同账号的两支片需分开选", action: approve, setup: (f) => {
+      unset(f);
+      f.draft("xiaohongshu", { cut: 1, timeSource: "system", at });
+    }, args: (f) => ({ cutId: null, seen: f.cutIds.slice(0, 2).flatMap((cutId) => marks({ cutId })) }),
+      error: "confirm_split", check: (e) => assert.equal(e.choice.split.length, 2) },
+    { name: "确认参数错误", action: approve, args: (f) => ({ publishId: f.id }), error: undefined, include: false,
+      check: (e) => assert.match(e.message, /二选一/) },
+    { name: "只传核对标记但跨作品", action: approve, setup: (f) => {
+      f.draft("xiaohongshu");
+      f.other = fixture();
+      f.other.draft("xiaohongshu");
+    }, args: (f) => ({ cutId: null, seen: [...marks(f), ...marks({ cutId: f.other.cutIds[0] })] }),
+      error: undefined, include: false, check: (e) => assert.match(e.message, /同一个作品/) },
+    { name: "批量操作写库失败", action: approve, setup: (f) => f.draft("xiaohongshu"), sqlFailure: true,
+      error: "ERR_SQLITE_ERROR", include: false, check: (e) => assert.match(e.message, /测试写库失败/) },
+    { name: "先不发", action: skip, setup: (f) => f.draft("xiaohongshu"), check: (r) => assert.equal(r.skipped.length, 1) },
+    { name: "已经先不发", action: skip, setup: (f) => move(f.draft("xiaohongshu"), "skipped"), check: (r) => assert.equal(r.already, true) },
+    { name: "没稿可先不发", action: skip, error: "publish_deleted", check: (e) => assert.match(e.message, /没有等确认.*可以跳过/) },
+    { name: "先不发参数错误", action: skip, args: (f) => ({ publishId: f.id }), error: "invalid_skip_target", include: false },
+    { name: "先不发写库失败", action: skip, setup: (f) => f.draft("xiaohongshu"), sqlFailure: true,
+      error: "ERR_SQLITE_ERROR", include: false, check: (e) => assert.match(e.message, /测试写库失败/) },
+    { name: "确认拿不到写锁", action: approve, lock: true, error: "publish_busy", include: false },
+    { name: "先不发拿不到写锁", action: skip, lock: true, error: "publish_busy", include: false },
+    { name: "确认整个已删作品的成片", action: approve, whole: true, error: "work_deleted" },
+    { name: "先不发整个已删作品的成片", action: skip, whole: true, error: "work_deleted" },
+  ];
+  for (const entry of cases) await t.test(entry.name, () => {
+    const f = fixture(["操作成片", "另一支成片", "这次不涉及的成片",
+      ...Array.from({ length: entry.extraCuts ?? 0 }, (_, i) => `其他排期成片 ${i + 1}`)]);
+    f.cutId = f.cutIds[0];
+    f.id = f.draft("bilibili");
+    const unrelated = f.draft("youtube", { cut: 2 });
+    if (entry.whole) remove({ workId: f.workId });
+    else if (!entry.noDeletion) {
+      remove({ publishId: f.id });
+      remove({ publishId: unrelated });
+    }
+    entry.setup?.(f);
+    const args = entry.args?.(f);
+    const run = () => entry.action(f, args);
+    const before = dump();
+    const blocker = entry.lock ? new DatabaseSync(core.paths().db) : null;
+    if (entry.sqlFailure) db().exec("CREATE TEMP TRIGGER fail_batch BEFORE UPDATE OF state ON publish BEGIN SELECT RAISE(ABORT, '测试写库失败'); END");
+    try {
+      blocker?.exec("BEGIN IMMEDIATE");
+      const check = (value) => {
+        if (entry.include === false) {
+          assert.equal(value.deleted, undefined);
+          assert.doesNotMatch(value.message, /B站这条已经删除/);
+        } else {
+          assert.deepEqual(value.deleted.map(({ publishId }) => publishId), [f.id]);
+          assert.match(value.deleted[0].reason, /已经删除/);
+          if (value instanceof Error) assert.ok(value.message.includes(value.deleted[0].reason));
+        }
+        entry.check?.(value, f);
+      };
+      if ("error" in entry) {
+        assert.throws(run, (err) => {
+          assert.equal(err.code, entry.error);
+          check(err);
+          return true;
+        });
+        assert.equal(dump(), before);
+      } else check(run());
+    } finally {
+      blocker?.close();
+      if (entry.sqlFailure) db().exec("DROP TRIGGER fail_batch");
+    }
+  });
+});
+
+test("ACC-delete-05 只传 seen 跨成片确认，附带每支相邻删除稿，其他成片不涉及", () => {
+  const f = fixture(["甲", "乙", "丙"]);
+  const live = [f.draft("xiaohongshu"), f.draft("douyin", { cut: 1 })];
+  const deleted = [f.draft("bilibili"), f.draft("youtube", { cut: 1 }), f.draft("tiktok", { cut: 2 })];
+  deleted.forEach((publishId) => remove({ publishId }));
+  const seen = f.cutIds.slice(0, 2).flatMap((cutId) => store.confirmChoice({ cutId }).seen);
+  const r = handlers["publish.approve"]({ seen });
+  assert.deepEqual(new Set(r.approved.map(({ publishId }) => publishId)), new Set(live));
+  assert.deepEqual(new Set(r.deleted.map(({ publishId }) => publishId)), new Set(deleted.slice(0, 2)));
+});
+
+test("ACC-delete-05 删除稿已在 current 里，原字段保留，HTTP 和 CLI 客户端只报告一次", async () => {
+  const f = fixture();
+  const [cutId] = f.cutIds;
+  const publishId = f.draft("bilibili");
+  const args = { cutId, seen: store.confirmChoice({ cutId }).seen };
+  remove({ publishId });
+  const daemon = await startDaemon({ offline: true, port: 0, handlers });
+  try {
+    const res = await fetch(`http://127.0.0.1:${daemon.port}/api/publishes/approve`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(args),
+    });
+    const { error } = await res.json();
+    assert.equal(error.code, "confirm_stale");
+    assert.equal(error.current[0].publishId, publishId);
+    assert.equal(error.current[0].state, "canceled");
+    assert.equal(error.current[0].reason, error.deleted[0].reason);
+    assert.equal(error.message.split(error.deleted[0].reason).length, 2);
+    await assert.rejects(call("publish.approve", args), (err) => {
+      assert.deepEqual([err.code, err.message, err.current, err.deleted], [error.code, error.message, error.current, error.deleted]);
+      return true;
+    });
+    await assert.rejects(cli("publish", "approve", "--cut", cutId, "--seen", args.seen.join(",")), (err) => {
+      const viaCli = JSON.parse(err.stdout).error;
+      assert.deepEqual([viaCli.code, viaCli.message, viaCli.current, viaCli.deleted],
+        [error.code, error.message, error.current, error.deleted]);
+      return true;
+    });
+  } finally {
+    await daemon.close();
+  }
+});
+
+test("ACC-delete-05 提交结果未知，确认和跳过都不附带删除清单", (t) => {
+  const f = fixture();
+  const [cutId] = f.cutIds;
+  remove({ publishId: f.draft("bilibili") });
+  f.draft("xiaohongshu");
+  const before = dump();
+  const conn = db();
+  const exec = conn.exec.bind(conn);
+  t.mock.method(conn, "exec", (sql) => {
+    if (sql === "COMMIT") throw new Error("测试提交异常");
+    exec(sql);
+    if (sql === "ROLLBACK") throw new Error("测试回滚回执丢失");
+  });
+  for (const name of ["publish.approve", "publish.skip"]) {
+    assert.throws(() => handlers[name]({ cutId }), (err) => err.code === "publish_outcome_unknown"
+      && err.deleted === undefined && !err.message.includes("已经删除"));
+    assert.equal(dump(), before);
+  }
+});
+
+for (const platform of ["youtube", "tiktok", "tiktok-api"]) {
+  for (const hasSubmission of [true, false]) {
+    test(`ACC-restore-01 ${platform} 结果不明且${hasSubmission ? "有" : "没有"}提交记录，恢复后再确认不创建发布任务`, () => {
+      const publishId = fixture().draft(platform, { mode: platform === "tiktok-api" ? "draft" : "auto" });
+      const ledger = publishSubmissionLedger(platform);
+      attempt(publishId);
+      if (hasSubmission) ledger.recordPublishClick(publishId, Date.now());
+      applyPublishError(publishId, new AdapterError("result_unconfirmed", "上次没确认到结果"));
+      const runs = () => db().prepare("SELECT * FROM run WHERE kind = 'publish' AND target_id = ?").all(publishId);
+      const before = runs();
+      handlers["publish.drop"]({ publishId });
+      assert.equal(row(publishId).state, "canceled");
+      assert.equal(row(publishId).error_code, "result_unconfirmed");
+      const message = row(publishId).error_message;
+      const restored = handlers["publish.restore"]({ publishId });
+      assert.equal(restored.state, "pending_confirm");
+      assert.match(restored.reconfirmReason, /先到.*看一眼/);
+      assert.deepEqual([row(publishId).error_code, row(publishId).error_message], ["result_unconfirmed", message]);
+      assert.deepEqual(runs(), before);
+      assert.equal(ledger.hasPublishClick(publishId), hasSubmission);
+      const { approved } = handlers["publish.approve"]({ publishId });
+      assert.deepEqual([approved[0].state, approved[0].runId], ["notify_pending", null]);
+      assert.deepEqual([row(publishId).state, row(publishId).error_code], ["notify_pending", "result_unconfirmed"]);
+      assert.deepEqual(runs(), before);
+    });
+  }
+}

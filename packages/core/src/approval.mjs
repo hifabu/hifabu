@@ -11,7 +11,7 @@ import { open, enqueue, newId } from "./index.mjs";
 import { readConfig, updateConfig } from "./config.mjs";
 import { transitionPublish } from "./index.mjs";
 import { getPublishRow } from "./publish-flow.mjs";
-import { resultUnconfirmed } from "./store.mjs";
+import { assertPublishNotDeleted, resultUnconfirmed } from "./store.mjs";
 
 export const APPROVAL_TTL_MS = 24 * 3600e3;
 const RETRYABLE = new Set(["failed", "blocked", "expired", "notify_pending", "draft_pending"]);
@@ -90,6 +90,7 @@ export function applyApproval(token, decision, { actor = "link", now = Date.now(
   if (!["retry", "cancel"].includes(decision)) throw new Error(`未知决定：${decision}`);
   const row = getPublishRow(data.p);
   if (!row) throw new Error(`没有这条发布：${data.p}`);
+  assertPublishNotDeleted(row);
 
   const conn = open();
   const key = `approval:${data.p}:${decision}`;

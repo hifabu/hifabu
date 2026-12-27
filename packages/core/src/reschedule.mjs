@@ -2,7 +2,7 @@
 // （ACC-reschedule-01 至 05）。能不能改只在 blockReason() 判一次，日历读数和命令共用。
 
 import { emit, newId, open, sha256 } from "./index.mjs";
-import { markPublishTimeChosen, publishStateMessage, violationText, whenLabel, withPublishWriteLock } from "./store.mjs";
+import { deletedMessage, isPublishDeleted, markPublishTimeChosen, publishStateMessage, violationText, whenLabel, withPublishWriteLock } from "./store.mjs";
 import { atWall, groupViolations, planRules, suggestGroup, takenSlots, wallOf } from "./schedule-rules.mjs";
 import { pausedAccountIds } from "./egress.mjs";
 import { timeSourceOf, timeUnset } from "./time-source.mjs";
@@ -48,10 +48,11 @@ const queuedReason = (publishId) =>
 /** 这条稿现在为什么不能改时间；能改返回 null。 */
 function blockReason(facts, row, now) {
   const no = (reason, code = "E_NOT_RESCHEDULABLE") => ({ code, reason });
+  const account = facts.accounts.get(row.account_id);
+  if (row.state === "canceled" && isPublishDeleted(row.id)) return no(deletedMessage({ platform: account?.platform }), "E_STALE");
   const runs = facts.runs.get(row.id) ?? [];
   if (runs.some((r) => r.state === "running")) return no("已经开始发布", "publish_started");
   if (row.state === "pending_confirm") return null;
-  const account = facts.accounts.get(row.account_id);
   if (row.state !== "queued") return no(publishStateMessage({ ...row, platform: account?.platform }));
   if (row.scheduled_at == null || row.scheduled_at <= now) return no("已经到发布时间了");
   if (account?.removed_at != null) return no("账号已经移除");
@@ -250,7 +251,7 @@ function apply({ requestId, content }, { origin, now }) {
       revOf(facts, row) !== item.rev && "内容版本",
     ].filter(Boolean);
     const block = blockReason(facts, row, now);
-    const problem = block?.code === "publish_started" ? block
+    const problem = block?.code === "publish_started" || block?.code === "E_STALE" ? block
       : changed.length ? { code: "E_STALE", reason: `${changed.join("、")}在你打开之后变了` }
       : block;
     if (problem) rejected.push({ publishId: row.id, platform: facts.accounts.get(row.account_id)?.platform, code: problem.code, reason: problem.reason });

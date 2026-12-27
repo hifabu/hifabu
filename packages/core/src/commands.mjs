@@ -1712,6 +1712,22 @@ export const CLOUD_COMMANDS = [
     http: { method: "POST", path: "/api/admin/feedback/:id/undo" },
     cli: { usage: "hifabu-cloud feedback admin undo（从 stdin 读取 JSON）", bodyFromStdin: true },
   },
+  {
+    name: "feedback.admin.return",
+    summary: "由服务端判断并放回待确认",
+    permission: "owner",
+    args: { id: "string", revision: "number" },
+    http: { method: "POST", path: "/api/admin/feedback/:id/return" },
+    cli: { usage: "hifabu-cloud feedback admin return（从 stdin 读取 JSON）", bodyFromStdin: true },
+  },
+  {
+    name: "feedback.admin.note",
+    summary: "补写当前进度的排期依据或不做原因",
+    permission: "owner",
+    args: { id: "string", revision: "number", evidence: "object" },
+    http: { method: "POST", path: "/api/admin/feedback/:id/note" },
+    cli: { usage: "hifabu-cloud feedback admin note（从 stdin 读取 JSON）", bodyFromStdin: true },
+  },
 ];
 
 // Database maintenance is authorized by host filesystem access and has no HTTP projection.

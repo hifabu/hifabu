@@ -16,6 +16,8 @@ const policyIdentifier = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$/;
 const imageFilename = /^[0-9a-f-]{36}\.img$/;
 const imageSlotId = (round, position) => `slot-${round}-${position}`;
 const mediaTypes = new Set(["image/png", "image/jpeg", "image/webp"]);
+const pendingStatuses = new Set(["received", "needs_info"]);
+const doneStatus = (status) => status === "released" || status === "declined";
 const nextStatuses = {
   received: ["needs_info", "scheduled", "declined"],
   needs_info: ["received", "scheduled", "declined"],
@@ -174,12 +176,6 @@ export function openFeedbackStore(dataDir, {
       UPDATE feedback SET status = ?, revision = ?, evidence_json = ?, expires_at = ?
       WHERE id = ? AND status = ? AND revision = ?
     `);
-    const previousProgress = db.prepare(`
-      SELECT e.id, e.from_status, e.to_status FROM feedback_event e
-      WHERE e.feedback_id = ? AND e.kind = 'progress'
-        AND NOT EXISTS (SELECT 1 FROM feedback_event undo WHERE undo.undoes_event_id = e.id)
-      ORDER BY e.id DESC LIMIT 1
-    `);
     const history = db.prepare(`
       SELECT id, at, kind, actor, from_status AS fromStatus, to_status AS toStatus, revision,
         evidence_json, undoes_event_id AS undoesEventId
@@ -222,6 +218,10 @@ export function openFeedbackStore(dataDir, {
     const replyImages = db.prepare("SELECT * FROM feedback_reply_images WHERE feedback_id = ? ORDER BY round");
     const replyImagesAt = db.prepare("SELECT * FROM feedback_reply_images WHERE feedback_id = ? AND round = ?");
     const replyImagesByRequest = db.prepare("SELECT * FROM feedback_reply_images WHERE feedback_id = ? AND client_id = ?");
+    const canceledReply = db.prepare(`
+      SELECT 1 FROM feedback_event
+      WHERE feedback_id = ? AND json_extract(evidence_json, '$.canceledRequest') = ? LIMIT 1
+    `);
     const addReplyImages = db.prepare("INSERT INTO feedback_reply_images VALUES (?, ?, ?, ?, ?, ?)");
     const removeReplyImagesAt = db.prepare("DELETE FROM feedback_reply_images WHERE feedback_id = ? AND round = ?");
     const imageSlot = db.prepare("SELECT error_code, source_hash FROM feedback_image_slot WHERE feedback_id = ? AND client_id = ?");
@@ -237,6 +237,7 @@ export function openFeedbackStore(dataDir, {
     const addReservation = db.prepare("INSERT INTO feedback_image_reservation VALUES (?, ?, ?, ?)");
     const reservation = db.prepare("SELECT * FROM feedback_image_reservation WHERE id = ? AND feedback_id = ?");
     const removeReservation = db.prepare("DELETE FROM feedback_image_reservation WHERE id = ?");
+    const cancelReservations = db.prepare("DELETE FROM feedback_image_reservation WHERE feedback_id = ? AND id GLOB ?");
     const expireReservations = db.prepare("DELETE FROM feedback_image_reservation WHERE expires_at <= ?");
     const accountReserved = db.prepare(`
       SELECT coalesce(sum(r.bytes), 0) AS n FROM feedback_image_reservation r
@@ -376,30 +377,105 @@ export function openFeedbackStore(dataDir, {
           userId: row.user_id,
           evidence,
           supplemented: row.status === "received" && thread.some(({ sender }) => sender === "submitter"),
-          events: history.all(row.id).map(({ evidence_json, ...entry }) => ({ ...entry, evidence: JSON.parse(evidence_json) })),
+          events: feedbackHistory(row.id).filter(({ kind }) => kind !== "reply_canceled")
+            .map(({ before, after, canceledRequest, ...entry }) =>
+              entry.kind === "note" ? { ...entry, evidence: after.evidence, previousEvidence: before.evidence } : entry),
         } : {
-          declineReason: row.status === "declined" ? evidence?.reason ?? null : null,
+          declineReason: row.status === "declined" ? evidence?.reason ?? `这次先不做，谢谢你提出来。以后情况有变，在 Claude 里再提一条，写上 ${row.id}。` : null,
           releasedComponents: row.status === "released" ? evidence?.components ?? null : null,
         }),
       };
     }
 
-    function transition(row, { revision, status, evidence = null, undo = false, actor = "owner", kind = "progress" }, now) {
-      const previous = undo ? previousProgress.get(row.id) : null;
-      const target = status ?? previous?.from_status;
-      const allowed = undo
-        ? previous?.from_status === target && previous?.to_status === row.status
-        : nextStatuses[row.status].includes(target);
-      if (row.revision !== revision || !allowed) reject("feedback_progress_conflict");
+    function feedbackHistory(id) {
+      return history.all(id).map(({ evidence_json, ...entry }) => {
+        const data = JSON.parse(evidence_json);
+        if (data === null) return { ...entry, evidence: null };
+        const { before, after, canceledRequest, ...fields } = data;
+        return { ...entry, before, after, canceledRequest, evidence: Object.keys(fields).length ? fields : null };
+      });
+    }
 
-      const done = target === "released" || target === "declined";
-      const expiresAt = done ? Math.min(row.expires_at, now + afterCompletionMs) : row.expires_at;
+    function activeMigrations(events) {
+      const undone = new Set(events.map(({ undoesEventId }) => undoesEventId));
+      return events.filter(({ kind, id }) => (kind === "progress" || kind === "returned") && !undone.has(id));
+    }
+
+    function stateBefore(row, events, previous) {
+      if (previous.before) return previous.before;
+      // Old audit events recorded only the destination. Replay the old deadline
+      // rules up to the transition and use the last persisted status evidence.
+      let expiresAt = oneYearAfter(row.submitted_at);
+      let evidence = null;
+      for (const entry of events) {
+        if (entry.id === previous.id) break;
+        if (entry.kind === "progress" || entry.kind === "progress_undone" || entry.kind === "replied") {
+          evidence = entry.kind === "progress_undone" ? null : entry.evidence;
+          if (doneStatus(entry.toStatus)) expiresAt = Math.min(expiresAt, entry.at + afterCompletionMs);
+        }
+        if (entry.after) ({ evidence, expiresAt } = entry.after);
+      }
+      return { evidence, expiresAt };
+    }
+
+    const reservationPrefix = ({ round, revision, client_id }) => `reply:${round}:${revision}:${client_id}:`;
+
+    function cancelReplyImages(id, request) {
+      removeReplyImagesAt.run(id, request.round);
+      for (let position = 1; position <= request.expected_images; position++) {
+        clearImageFailure.run(id, imageSlotId(request.round, position));
+      }
+      cancelReservations.run(id, reservationPrefix(request) + "*");
+    }
+
+    function cancelPendingReply(row) {
+      const request = replyImagesAt.get(row.id, latestQuestion.get(row.id)?.round ?? 0);
+      if (!request || priorReply.get(row.id, request.client_id)) return null;
+      cancelReplyImages(row.id, request);
+      return request.client_id;
+    }
+
+    function transition(row, { revision, status, evidence = null, undo = false, returnToPending = false, actor = "owner", kind = "progress" }, now) {
+      if (row.revision !== revision) reject("feedback_progress_conflict");
+      const events = undo || returnToPending ? feedbackHistory(row.id) : [];
+      const migrations = activeMigrations(events);
+      const previous = undo ? migrations.at(-1) : null;
+      let target = status;
+      if (undo) {
+        const userChangedStatus = events.some((entry) => entry.id > previous?.id && entry.kind === "replied");
+        if (!previous || previous.toStatus !== row.status || (status && status !== previous.fromStatus) || userChangedStatus) {
+          reject("feedback_progress_conflict");
+        }
+        target = previous.fromStatus;
+      } else if (returnToPending) {
+        const departure = migrations.findLast(({ fromStatus, toStatus }) =>
+          pendingStatuses.has(fromStatus) && !pendingStatuses.has(toStatus));
+        if (!departure || !["scheduled", "in_progress", "declined"].includes(row.status)) reject("feedback_progress_conflict");
+        target = departure.fromStatus;
+      } else if (!nextStatuses[row.status].includes(target)) {
+        reject("feedback_progress_conflict");
+      }
+
+      const before = { evidence: JSON.parse(row.evidence_json), expiresAt: row.expires_at };
+      const after = undo ? stateBefore(row, events, previous) : {
+        evidence: target === "in_progress" && row.status === "scheduled" ? before.evidence : evidence,
+        expiresAt: doneStatus(target) ? Math.min(row.expires_at, now + afterCompletionMs) : row.expires_at,
+      };
+      const invalidateReply = (row.status === "needs_info" && target !== "needs_info" && kind !== "replied") ||
+        (row.status !== "needs_info" && target === "needs_info");
+      const canceledRequest = invalidateReply && cancelPendingReply(row);
+      // An elapsed deadline stays irreversible even if undo restores a later date.
+      if (undo && row.expires_at <= now && after.expiresAt > now && row.erased_at === null) {
+        hide(row, now, "expired");
+        revision++;
+      }
       const nextRevision = revision + 1;
-      const evidenceJson = stableJson(evidence);
-      const { changes } = progress.run(target, nextRevision, undo ? null : evidenceJson, expiresAt, row.id, row.status, revision);
+      const { changes } = progress.run(target, nextRevision, stableJson(after.evidence), after.expiresAt, row.id, row.status, revision);
       if (!changes) reject("feedback_progress_conflict");
-      event.run(row.id, now, undo ? "progress_undone" : kind, actor, row.status, target, nextRevision, evidenceJson, previous?.id ?? null);
-      return { id: row.id, status: target, revision: nextRevision, expiresAt };
+      const record = stableJson({ ...evidence, before, after, ...(canceledRequest && { canceledRequest }) });
+      event.run(row.id, now, undo ? "progress_undone" : returnToPending ? "returned" : kind,
+        actor, row.status, target, nextRevision, record, previous?.id ?? null);
+      return { id: row.id, status: target, revision: nextRevision, expiresAt: after.expiresAt };
     }
 
     function requireRow(userId, id) {
@@ -419,6 +495,7 @@ export function openFeedbackStore(dataDir, {
       const row = requireRow(userId, id);
       const now = clock();
       if (!visible(row, now)) reject("feedback_not_found");
+      if (round && canceledReply.get(id, requestId)) reject("feedback_progress_conflict");
       const request = round ? replyImagesAt.get(id, round) : null;
       const expected = round ? request?.expected_images : row.expected_images;
       if (!expected || position < 1 || position > expected ||
@@ -561,6 +638,7 @@ export function openFeedbackStore(dataDir, {
           const row = requireRow(userId, id);
           const now = clock();
           if (!visible(row, now)) reject("feedback_progress_conflict");
+          if (canceledReply.get(id, clientId)) reject("feedback_progress_conflict");
           const prior = priorReply.get(id, clientId);
           const manifest = replyImagesByRequest.get(id, clientId);
           const receipt = () => expectedImages > 0 ? { images: imageSlots(id, expectedImages, round) } : {};
@@ -581,10 +659,9 @@ export function openFeedbackStore(dataDir, {
             if (expectedImages > 0 && reserved + expectedImages > limits.imageCount) reject("feedback_full");
             if (sameRound) {
               // A new confirmed reply can replace an image-only request that never received an image.
-              removeReplyImagesAt.run(id, round);
-              for (let position = 1; position <= sameRound.expected_images; position++) {
-                clearImageFailure.run(id, imageSlotId(round, position));
-              }
+              cancelReplyImages(id, sameRound);
+              event.run(id, now, "reply_canceled", "submitter", row.status, row.status, revision,
+                stableJson({ canceledRequest: sameRound.client_id }), null);
             }
             if (expectedImages > 0) addReplyImages.run(id, round, clientId, expectedImages, policyVersion, revision);
           }
@@ -597,6 +674,21 @@ export function openFeedbackStore(dataDir, {
         return transaction(db, () => {
           const row = requireRow(null, id);
           return transition(row, { ...args, actor }, clock());
+        });
+      },
+
+      note(id, { revision, evidence }, actor) {
+        return transaction(db, () => {
+          const row = requireRow(null, id);
+          const key = { scheduled: "basis", in_progress: "basis", declined: "reason" }[row.status];
+          if (row.revision !== revision || !key || !Object.hasOwn(evidence, key)) reject("feedback_progress_conflict");
+          const before = { evidence: JSON.parse(row.evidence_json), expiresAt: row.expires_at };
+          const after = { ...before, evidence: { [key]: evidence[key] } };
+          const nextRevision = revision + 1;
+          const { changes } = progress.run(row.status, nextRevision, stableJson(after.evidence), row.expires_at, id, row.status, revision);
+          if (!changes) reject("feedback_progress_conflict");
+          event.run(id, clock(), "note", actor, row.status, row.status, nextRevision, stableJson({ before, after }), null);
+          return { id, status: row.status, revision: nextRevision, expiresAt: row.expires_at };
         });
       },
 
@@ -629,7 +721,7 @@ export function openFeedbackStore(dataDir, {
 
       reserveImage(userId, id, input, requestedBytes, leaseMs) {
         return transaction(db, () => {
-          const { clientId, now } = requireImageSlot(userId, id, input);
+          const { clientId, request, now } = requireImageSlot(userId, id, input);
           expireReservations.run(now);
           const old = image.get(id, clientId);
           const available = Math.min(
@@ -638,7 +730,7 @@ export function openFeedbackStore(dataDir, {
           );
           const limit = old ? requestedBytes : Math.min(requestedBytes, available);
           if (limit <= 0) reject("feedback_full");
-          const ticket = randomUUID();
+          const ticket = (request ? reservationPrefix(request) : "") + randomUUID();
           addReservation.run(ticket, id, old ? 0 : limit, now + leaseMs);
           return { ticket, limit };
         });

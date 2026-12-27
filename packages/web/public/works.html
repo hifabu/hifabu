@@ -68,7 +68,7 @@
 .agenda{display:none}
 .agenda .ad{display:flex;align-items:center;flex-wrap:wrap;gap:0 8px;margin:14px 0 6px;font-size:12px;color:var(--ink2)}
 .agenda .wcard{margin-bottom:6px;padding:8px 10px}
-/* 月视图（ACC-layout-06）：七列月历，卡片放在发布那一天。窄屏照样写名字；640px 以下换成按天列出。 */
+/* 月视图（ACC-layout-06）：七列月历，卡片放在发布那一天。窄屏照样写名字；640px 及以下换成小月历（ACC-layout-17）。 */
 .mo{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));border:1px solid var(--line);border-radius:var(--r-lg);background:var(--paper);overflow:hidden}
 .mo .mh{padding:6px 8px;font-size:12px;color:var(--ink2)}
 .mo .mc{display:flex;flex-direction:column;gap:4px;min-width:0;min-height:104px;padding:4px;border-top:1px solid var(--line2);border-left:1px solid var(--line2)}
@@ -116,20 +116,39 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
 .wcard .pf.yt::before,.mcard .pf.yt::before{width:10px;height:10px}
 .sg{font-size:12px;color:var(--ink2)}
 .mix{display:block;font-size:12px;line-height:1.35;color:var(--ink2)}
-.molist{display:none}
-.agenda .wcard,.molist .mcard{margin-bottom:6px;padding:8px 10px}
-.agenda .tt,.molist .tt{font-size:14px}
-.agenda .meta .pfs,.molist .meta .pfs{margin-left:6px}
-.molist .ad{display:flex;align-items:center;gap:8px;margin:14px 0 6px;font-size:12px;color:var(--ink2)}
-.molist .old{min-height:36px}
-/* 640px 及以下周和月都按天列出；时间按钮和「还有 N 个」给足触控高度。 */
+.mini{display:none}
+.dayl{display:none}
+.agenda .wcard,.dayl .mcard{margin-bottom:6px;padding:8px 10px}
+.agenda .tt,.dayl .tt{font-size:14px}
+.agenda .meta .pfs,.dayl .meta .pfs{margin-left:6px}
+/* 窄屏月视图（ACC-layout-17）：小月历带点，点某天，下面列当天的作品。 */
+.mini{grid-template-columns:repeat(7,minmax(0,1fr));padding:4px 6px 8px;border:1px solid var(--line);border-radius:var(--r-lg);background:var(--paper)}
+.mini .mh{padding:8px 0 4px;font-size:12px;text-align:center;color:var(--ink2)}
+.md{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;min-width:0;height:48px;padding:0;border:0;border-radius:10px;background:none;font:inherit;font-size:15px;color:var(--ink);font-variant-numeric:tabular-nums;cursor:pointer}
+.md.none{color:var(--ink2)}
+.md:hover{background:var(--hover)}
+.md.today{font-weight:700;box-shadow:inset 0 0 0 1px var(--ctl)}
+.md[aria-pressed=true]{background:var(--ink);color:#fffffe;box-shadow:none}
+/* 今天又被选中：框缩进墨底里画，贴着边画会和白底混在一起。拖到它上面时仍用落点样式。 */
+.md.today[aria-pressed=true]:not(.drop){box-shadow:inset 0 0 0 2px var(--ink),inset 0 0 0 3px var(--ctl)}
+.md.drop{background:var(--hover);color:var(--ink);box-shadow:inset 0 0 0 2px var(--ink)}
+.dots{display:flex;gap:3px;height:7px}
+.dots i{box-sizing:border-box;width:7px;height:7px;border-radius:50%;background:var(--ink3)}
+.dots .wait{background:var(--mark);box-shadow:inset 0 0 0 1px #b99700}
+.dots .bad{background:var(--bad)}
+.dots .sched{background:none;border:1.5px solid currentColor}
+.md[aria-pressed=true] .bad{box-shadow:0 0 0 1px #fffffe}
+.dayl h2{margin:18px 0 8px;font-size:15px;font-weight:600}
+.dayl h2 span{margin-left:8px;font-size:12px;font-weight:400;color:var(--ink2)}
+.dayl p{margin:0;font-size:14px;color:var(--ink2)}
+/* 640px 及以下周按天列出、月换成小月历；时间按钮给足触控高度。 */
 @media (max-width:640px){
   .wk{display:none}
   .agenda{display:block}
   .mo{display:none}
-  .molist{display:block}
+  .mini{display:grid}
+  .dayl{display:block}
   button.tm{min-height:44px}
-  .molist .mmore{min-height:44px}
 }
 /* 改时间的小窗；640px 以下是底部面板（ACC-cal-edit-05） */
 /* 拖动 */
@@ -210,7 +229,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
   const { view: v0, off: o0 } = readHash();
   const state = {
     works: [], filter: "all", q: "", view: v0, off: o0, cal: null, calKey: null, over: null, overQuota: [],
-    cards: new Map(), rows: [], old: false,
+    cards: new Map(), rows: [], sel: null,
     // 改时间：打开的小窗、正在拖的卡、提交中、结果还没查清的请求、刚改过的稿。
     pop: null, press: null, drag: null, skipClick: false, busy: false, sending: null, saving: new Set(), moved: new Set(), unsure: [], toast: null,
   };
@@ -560,6 +579,13 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
   }
 
   const MONTH_CARDS = 3;
+  const DOT_SAY = { bad: "有出问题的", wait: "有等你确认的", sched: "已确认", pub: "已发布" };
+  /** 小月历一天的点：红、黄有哪个画哪个；都没有时，还没发完画墨圈，发完画灰点。 */
+  function dayDots(cards) {
+    const has = new Set(cards.flatMap((c) => c.rows.map((r) => r.cal)));
+    const urgent = ["bad", "wait"].filter((x) => has.has(x));
+    return urgent.length ? urgent : has.has("sched") ? ["sched"] : has.size ? ["pub"] : [];
+  }
 
   function drawMonth({ first, days }, byDay, byCard) {
     const tk = dayOf(today0()), mon = dayOf(first).slice(0, 7);
@@ -569,34 +595,36 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     document.getElementById("calnav").innerHTML = `<button class="btn" type="button" data-go="-1" aria-label="上个月">‹</button><b>${first.getFullYear()} 年 ${first.getMonth() + 1} 月</b><button class="btn" type="button" data-go="1" aria-label="下个月">›</button><button class="btn" type="button" data-go="0"${state.off ? "" : " disabled"}>今天</button>${total ? "" : '<span class="sub">这个月没有安排</span>'}`;
     // 同一天里出了问题和等确认的排前面（刚改过的更靠前，好让人看到结果），超出三张的收进「还有 N 个」。
     const rank = ({ rows: rs }) => (touches(rs, state.moved) ? -1 : Math.min(...rs.map((r) => (r.paused ? RANK.wait : RANK[r.cal]))));
-    // 月历格子和按天列出共用：每天最多三张，其余给一个进那一周看全部的入口。
-    const pickDay = (cards) => {
-      const sorted = [...cards].sort((a, b) => rank(a) - rank(b));
-      return { top: sorted.slice(0, MONTH_CARDS), rest: Math.max(0, sorted.length - MONTH_CARDS) };
-    };
-    const weekLink = (d) => `href="#view=week&off=${weekOff(d)}" data-week="${weekOff(d)}"`;
-    const moreLink = (d, rest) => (rest ? `<a class="mmore" ${weekLink(d)}>还有 ${rest} 个</a>` : "");
     const cells = days.map((d) => {
-      const k = dayOf(d);
-      const { top, rest } = pickDay(byCard[k] ?? []);
-      const week = weekLink(d);
+      const k = dayOf(d), cards = byCard[k] ?? [];
+      const top = [...cards].sort((a, b) => rank(a) - rank(b)).slice(0, MONTH_CARDS);
+      const rest = cards.length - top.length;
+      const week = `href="#view=week&off=${weekOff(d)}" data-week="${weekOff(d)}"`;
       return `<div class="mc${k.startsWith(mon) ? "" : " out"}${k === tk ? " today" : ""}" data-date="${k}">` +
         `<a class="mn" ${week} title="看这一周" aria-label="${md(d)}${k === tk ? "，今天" : ""}，看这一周"><span>${d.getDate()}</span></a>` +
-        top.map((c) => cardHtml(c, "m")).join("") + moreLink(d, rest) + "</div>";
+        top.map((c) => cardHtml(c, "m")).join("") + (rest ? `<a class="mmore" ${week}>还有 ${rest} 个</a>` : "") + "</div>";
     }).join("");
 
-    // 640px 以下按天列出；过去已经发布的先收起。
-    const gone = (card) => dayOf(new Date(card.at)) < tk && card.rows.every((r) => r.cal === "pub");
-    const hidden = rowCount(inMonth.flatMap((d) => (byCard[dayOf(d)] ?? []).filter(gone)));
-    const list = inMonth.map((d) => {
+    // 640px 及以下：小月历加选中那天的作品。没选过，或选的日子不在这个月：今天，否则第一个有作品的日子，否则 1 号。
+    const keys = inMonth.map(dayOf);
+    if (!keys.includes(state.sel)) state.sel = keys.includes(tk) ? tk : keys.find((k) => byCard[k]) ?? keys[0];
+    const mini = days.map((d) => {
       const k = dayOf(d);
-      const cards = (byCard[k] ?? []).filter((c) => state.old || !gone(c));
-      if (!cards.length) return "";
-      const { top, rest } = pickDay(cards);
-      return `<section data-date="${k}"><div class="ad${k === tk ? " today" : ""}"><span class="wh${k === tk ? " today" : ""}">${WDS[(d.getDay() + 6) % 7]}<b>${d.getDate()}</b></span>${k === tk ? "<span>今天</span>" : ""}</div>${cards.filter((c) => top.includes(c)).map((c) => cardHtml(c, "m")).join("")}${moreLink(d, rest)}</section>`;
+      if (!k.startsWith(mon)) return "<span></span>";
+      const cards = byCard[k] ?? [];
+      const dots = dayDots(cards);
+      const say = cards.length
+        ? [`${new Set(cards.map((c) => c.rows[0].workId)).size} 个作品`, ...dots.map((x) => DOT_SAY[x])].join("，")
+        : "没有作品";
+      return `<button class="md${k === tk ? " today" : ""}${cards.length ? "" : " none"}" type="button" data-sel="${k}" data-date="${k}" aria-pressed="${k === state.sel}" aria-label="${md(d)}${k === tk ? "，今天" : ""}，${say}">` +
+        `${d.getDate()}<span class="dots">${dots.map((x) => `<i class="${x}"></i>`).join("")}</span></button>`;
     }).join("");
-    const more = hidden && !state.old ? `<button class="btn old" type="button" data-old>前面还有 ${hidden} 条已发布</button>` : "";
-    document.getElementById("list").innerHTML = `<div class="mo">${WDS.map((n) => `<div class="mh">${n}</div>`).join("")}${cells}</div><div class="molist">${more}${list}</div>`;
+    const sel = inMonth[keys.indexOf(state.sel)];
+    const picked = (byCard[state.sel] ?? []).map((c) => cardHtml(c, "m")).join("");
+    const dayList = `<h2>${md(sel)} ${WDS[(sel.getDay() + 6) % 7]}${state.sel === tk ? "<span>今天</span>" : ""}</h2>${picked || "<p>这天没有作品</p>"}`;
+    document.getElementById("list").innerHTML = `<div class="mo">${WDS.map((n) => `<div class="mh">${n}</div>`).join("")}${cells}</div>` +
+      `<div class="mini" role="group" aria-label="选日期">${WDS.map((n) => `<div class="mh">${n.slice(1)}</div>`).join("")}${mini}</div>` +
+      `<section class="dayl" data-date="${state.sel}">${dayList}</section>`;
   }
 
   /** 一次只取当前可见的范围：publish.list 加起止时间。 */
@@ -728,10 +756,11 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     return buttons.find((b) => b.offsetParent) ?? buttons[0];
   }
 
-  /** 新时间不在眼前这一周（月）就翻过去。 */
+  /** 新时间不在眼前这一周（月）就翻过去；小月历选中新的那一天（ACC-layout-18）。 */
   function reveal(at) {
     const d = new Date(at), t = today0();
     state.off = state.view === "week" ? weekOff(d) : (d.getFullYear() - t.getFullYear()) * 12 + d.getMonth() - t.getMonth();
+    state.sel = dayOf(d);
     setHash();
   }
 
@@ -907,7 +936,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     state.skipClick = false;
     if (e.button || e.pointerType === "touch") return;
     const el = e.target.closest?.("[data-card]");
-    if (!el || !el.closest(".wk, .mo")) return;
+    if (!el || !el.closest(".wk, .mo, .dayl")) return;
     state.press = { x: e.clientX, y: e.clientY, key: el.dataset.card, box: el.getBoundingClientRect(), cls: el.className };
   });
 
@@ -947,7 +976,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     const drag = state.drag;
     Object.assign(drag, { x, y, to: null });
     const under = document.elementFromPoint(x, y);
-    const cell = under?.closest(".wk .cell, .mo .mc");
+    const cell = under?.closest(".wk .cell, .mo .mc, .mini .md");
     const nav = under?.closest('[data-go="1"], [data-go="-1"]');
     drag.ghost.style.transform = `translate(${Math.max(8, Math.min(x - drag.box.width / 2, window.innerWidth - drag.box.width - 8))}px,${nav ? y + 26 : y - 18}px)`;
     document.querySelectorAll(".drop").forEach((n) => n.classList.remove("drop"));
@@ -1056,11 +1085,18 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
 
   document.addEventListener("click", (e) => {
     if (editClick(e)) return;
-    if (e.target.closest("[data-old]")) { state.old = true; draw(); return; }
-    let v = e.target.closest("[data-view]");
-    if (v) { state.view = v.dataset.view; state.off = 0; setHash(); draw(); return; }
+    let v = e.target.closest("[data-sel]");
+    if (v) {
+      const day = v.dataset.sel;
+      state.sel = day;
+      // 重画换掉了按钮，焦点放回选中的那天，键盘能接着走。
+      draw().then(() => document.querySelector(`[data-sel="${day}"]`)?.focus({ preventScroll: true }));
+      return;
+    }
+    v = e.target.closest("[data-view]");
+    if (v) { state.view = v.dataset.view; state.off = 0; state.sel = null; setHash(); draw(); return; }
     v = e.target.closest("[data-go]");
-    if (v) { const n = Number(v.dataset.go); state.off = n ? state.off + n : 0; setHash(); draw(); return; }
+    if (v) { const n = Number(v.dataset.go); state.off = n ? state.off + n : 0; state.sel = null; setHash(); draw(); return; }
     v = e.target.closest("[data-over]");
     if (v) { state.over = state.over === v.dataset.over ? null : v.dataset.over; draw(); return; }
     v = e.target.closest("[data-week]");

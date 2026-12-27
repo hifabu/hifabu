@@ -158,12 +158,12 @@ async function openPage(g, hash, { zone = null, storage = null, width = 1360 } =
 
   /** 页面上的卡（时间表或月历那一份）。 */
   const cards = () => {
-    const html = list().split(/<div class="(?:agenda|molist)">/)[0];
+    const html = list().split(/<div class="(?:agenda|mini)"/)[0];
     return [...html.matchAll(/<div class="([wm]card[^"]*)" data-card="([^"]*)"[\s\S]*?(?=<div class="(?:[wm]card|cell|hr|mc)\b|$)/g)]
       .map((m) => ({ cls: m[1], key: m[2], html: m[0], time: m[0].match(/class="tm"[^>]*>([\d:]+)</)?.[1] }));
   };
   const pointer = (type, extra = {}) => emit(windowListeners, type, { button: 0, pointerType: "mouse", buttons: 1, clientX: 0, clientY: 0, ...extra });
-  const cellTarget = (data) => ({ closest: (s) => (s === ".wk .cell, .mo .mc" ? { dataset: data, classList: makeEl().classList } : null) });
+  const cellTarget = (data) => ({ closest: (s) => (s === ".wk .cell, .mo .mc, .mini .md" ? { dataset: data, classList: makeEl().classList } : null) });
 
   return {
     net, list, pop, toast, cards, click, settle, pointer, document,
@@ -188,7 +188,7 @@ async function openPage(g, hash, { zone = null, storage = null, width = 1360 } =
     error: () => pop()?.querySelector(".er").innerHTML ?? "",
     /** 按住一张卡拖到某一格；to 为 null 表示拖到日历外面。 */
     async drag(card, to, { release = true, pointerType = "mouse" } = {}) {
-      const el = { dataset: { card: card.key }, className: card.cls, closest: (s) => (s === ".wk, .mo" ? {} : null), getBoundingClientRect: () => ({ left: 0, top: 0, width: 140 }) };
+      const el = { dataset: { card: card.key }, className: card.cls, closest: (s) => (s === ".wk, .mo, .dayl" ? {} : null), getBoundingClientRect: () => ({ left: 0, top: 0, width: 140 }) };
       emit(windowListeners, "pointerdown", { button: 0, pointerType, clientX: 0, clientY: 0, target: { closest: (s) => (s === "[data-card]" ? el : null) } });
       document.under = to ? cellTarget(to) : null;
       pointer("pointermove", { clientX: 30, clientY: 30, pointerType });
@@ -352,15 +352,15 @@ test("ACC-cal-edit-03 ACC-layout-06 1360、800、390 三种宽度：作品名和
     const active = base + blocks.filter((m) => width <= Number(m[1])).map((m) => m[2]).join("");
     /** 同一个选择器最后一次写的 display。 */
     const display = (name) => [...active.matchAll(new RegExp(`(?:^|[\\n}])\\s*\\${name}\\{[^}]*?display:(\\w+)`, "g"))].at(-1)?.[1] ?? "block";
-    const hidden = [".wk", ".agenda", ".mo", ".molist"].filter((x) => display(x) === "none");
-    assert.deepEqual(hidden, width === 390 ? [".wk", ".mo"] : [".agenda", ".molist"], `${width}px`);
+    const hidden = [".wk", ".agenda", ".mo", ".mini", ".dayl"].filter((x) => display(x) === "none");
+    assert.deepEqual(hidden, width === 390 ? [".wk", ".mo"] : [".agenda", ".mini", ".dayl"], `${width}px`);
     assert.doesNotMatch(active, /\.(?:tt|tm|meta)\b[^{}]*\{[^}]*(?:display:none|visibility:hidden|clip-path|width:1px)/, `${width}px`);
   }
   assert.match(css, /\.mo\{display:grid;grid-template-columns:repeat\(7,minmax\(0,1fr\)\)/);
   assert.match(css, /-webkit-line-clamp:2/);
 });
 
-test("ACC-cal-edit-03 月视图每天最多三张，出问题和等确认的先留；按天列出时过去已发布的先收起", async () => {
+test("ACC-cal-edit-03 月视图每天最多三张，出问题和等确认的先留；小月历下面列当天全部", async () => {
   const g = newGroup();
   for (const n of [1, 2, 3]) draft(g, newWork(`排好的${n}`), "bilibili", wall(2031, 3, 10, 8 + n));
   draft(g, newWork("等确认的"), "bilibili", wall(2031, 3, 10, 20), { approve: false });
@@ -369,12 +369,10 @@ test("ACC-cal-edit-03 月视图每天最多三张，出问题和等确认的先�
   const day = page.list().match(/<div class="mc[^"]*" data-date="2031-03-10">[\s\S]*?(?=<div class="mc[ "])/)[0];
   assert.deepEqual([...day.matchAll(/<a class="tt"[^>]*>([^<]+)</g)].map((m) => m[1]), ["坏了的", "等确认的", "排好的1"]);
   assert.match(day, /data-week="\d+">还有 2 个</);
-  // 按天列出（640px 以下）挑的是同样三张，其余点进那一周看全部。
-  const listed = page.list().split('<div class="molist">')[1];
-  assert.deepEqual([...listed.matchAll(/<a class="tt"[^>]*>([^<]+)</g)].map((m) => m[1]).sort(), ["坏了的", "等确认的", "排好的1"].sort());
-  const [, week] = listed.match(/<a class="mmore" href="#view=week&off=(-?\d+)" data-week="\1">还有 2 个<\/a>/) ?? [];
-  assert.ok(week, "按天列出时有看全部的入口");
-  assert.match(readWeb("works.html"), /\.molist \.mmore\{[^}]*min-height:44px/);
+  // 小月历默认选中这个月第一个有作品的日子，下面五张都在，不用再点进周视图。
+  const listed = page.list().split('<section class="dayl"')[1];
+  assert.deepEqual([...listed.matchAll(/<a class="tt"[^>]*>([^<]+)</g)].map((m) => m[1]), ["排好的1", "排好的2", "排好的3", "等确认的", "坏了的"]);
+  const week = day.match(/data-week="(-?\d+)">还有/)[1];
   await page.click({ "[data-week]": { dataset: { week } } });
   assert.equal(page.cards().length, 5);
 
@@ -382,10 +380,7 @@ test("ACC-cal-edit-03 月视图每天最多三张，出问题和等确认的先�
   const at = new Date(new Date().getFullYear(), new Date().getMonth() - 1, 5, 9).getTime();
   settled(past, newWork("上个月发过的"), "bilibili", at, "published");
   const old = await openPage(past, monthHash(at));
-  assert.doesNotMatch(old.list().split('<div class="molist">')[1], /上个月发过的/);
-  assert.match(old.list(), /前面还有 1 条已发布/);
-  await old.click({ "[data-old]": {} });
-  assert.match(old.list().split('<div class="molist">')[1], /上个月发过的/);
+  assert.match(old.list().split('<section class="dayl"')[1], /上个月发过的/, "选中过去的一天，已发布的照列");
 });
 
 // ------------------------------------------------------------------ 拖动
@@ -462,6 +457,74 @@ test("ACC-cal-edit-05 640px 及以下时间按钮至少 44×44；桌面样式不
   const size = (width, prop) => [...cssAt(width).matchAll(new RegExp(`button\\.tm\\{[^}]*?${prop}:(\\d+)px`, "g"))].at(-1)?.[1];
   for (const width of [390, 640]) assert.deepEqual([size(width, "min-width"), size(width, "min-height")], ["44", "44"], `${width}px`);
   for (const width of [641, 1360]) assert.deepEqual([size(width, "min-width"), size(width, "min-height")], ["44", "32"], `${width}px`);
+});
+
+// ------------------------------------------------------------------ 小月历下改时间（ACC-layout-18）
+
+const picked = (page) => page.list().match(/data-sel="([^"]+)" data-date="[^"]+" aria-pressed="true"/)?.[1];
+const dayList = (page) => page.list().split('<section class="dayl"')[1];
+const narrow = (g, at) => openPage(g, monthHash(at), { width: 390 });
+
+test("ACC-layout-18 小窗改时间、撤销之后，选中的日子跟到作品那一天，跨月就翻过去", async () => {
+  const f = pair("跟着走");
+  const page = await narrow(f.g, wall(2031, 3, 4));
+  assert.equal(picked(page), "2031-03-04");
+  await page.openTime(page.card("跟着走"));
+  await page.save("2031-03-18", "12:00");
+  assert.equal(picked(page), "2031-03-18");
+  assert.match(dayList(page), /跟着走/);
+  await page.openTime(page.card("跟着走"));
+  await page.save("2031-05-07", "12:00");
+  assert.equal(picked(page), "2031-05-07");
+  assert.match(page.document.getElementById("calnav").innerHTML, /2031 年 5 月/);
+  assert.match(dayList(page), /跟着走/);
+  await page.go();
+  assert.equal(picked(page), "2031-03-18");
+  assert.match(page.document.getElementById("calnav").innerHTML, /2031 年 3 月/);
+  assert.match(dayList(page), /跟着走/);
+});
+
+for (const pointerType of ["mouse", "pen"]) {
+  test(`ACC-layout-18 ${pointerType} 把卡片拖到小月历的某一天：只改日期，撤销回到原来各自的时间`, async () => {
+    const f = pair(`小月历拖${pointerType}`);
+    const page = await narrow(f.g, wall(2031, 3, 4));
+    await page.drag(page.card(`小月历拖${pointerType}`), { date: "2031-03-12" }, { pointerType });
+    assert.deepEqual(times(f.ids), ["2031-03-12 20:25", "2031-03-12 20:25"]);
+    assert.equal(page.net.sent.length, 1);
+    assert.equal(picked(page), "2031-03-12");
+    await page.go();
+    assert.deepEqual(times(f.ids), ["2031-03-04 20:25", "2031-03-04 21:25"]);
+    assert.equal(picked(page), "2031-03-04");
+  });
+}
+
+test("ACC-layout-18 拖到小月历上撞了或请求没送到：选中的日子和时间不动，照旧给建议和核实", async () => {
+  const f = pair("小月历撞");
+  occupy(f.g, wall(2031, 3, 12, 20, 25));
+  const page = await narrow(f.g, wall(2031, 3, 4));
+  await page.click({ "[data-sel]": { dataset: { sel: "2031-03-04" } } });
+  await page.drag(page.card("小月历撞"), { date: "2031-03-12" });
+  assert.match(page.toast(), /没有存上：.*时间还是原来的。/);
+  assert.match(page.toast(), /改到最近可用时间/);
+  assert.equal(picked(page), "2031-03-04");
+  page.net.mode = "drop-request";
+  await page.drag(page.card("小月历撞"), { date: "2031-03-20" });
+  assert.match(page.toast(), /还不确定有没有存上/);
+  assert.equal(picked(page), "2031-03-04");
+  assert.deepEqual(times(f.ids), ["2031-03-04 20:25", "2031-03-04 21:25"]);
+  page.net.mode = "ok";
+  await page.go();
+  assert.equal(picked(page), "2031-03-20", "核实成功后跟过去");
+});
+
+test("ACC-layout-18 触屏在卡片上滑动仍是滚动，不改时间", async () => {
+  const f = pair("小月历滑");
+  const page = await narrow(f.g, wall(2031, 3, 4));
+  await page.drag(page.card("小月历滑"), { date: "2031-03-12" }, { pointerType: "touch" });
+  assert.equal(page.ghost(), null);
+  assert.equal(page.net.sent.length, 0);
+  assert.deepEqual(times(f.ids), ["2031-03-04 20:25", "2031-03-04 21:25"]);
+  assert.match(readWeb("works.html"), /\.can\{[^}]*touch-action:auto/);
 });
 
 // ------------------------------------------------------------------ 小窗

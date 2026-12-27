@@ -356,14 +356,21 @@ async function probeLine(line, geo, getText, roundDeadline, diagnostic) {
       return null;
     }
     try {
-      return { key: line.key, label: line.label, echo, ...locate(ip, geo) };
+      const location = locate(ip, geo);
+      if (!location.countryCode) {
+        diagnostic(line.key, "geo_lookup", new Error("离线位置库没有返回国家"), echo);
+      }
+      return { key: line.key, label: line.label, echo, ...location };
     } catch (err) {
       diagnostic(line.key, "geo_lookup", err, echo);
       return probeFailure(line, "egress_geo_unreadable", "本机的位置库暂时无法查询，请稍后再试。");
     }
   };
   const primary = await attempt(line.echo);
-  if (primary) return primary;
+  if (primary) {
+    if (primary.error || primary.countryCode) return primary;
+    return { ...primary, code: "egress_no_country", error: "本机的位置库里查不到这个出口的位置。" };
+  }
   const backups = [];
   for (const echo of line.backups ?? []) backups.push(await attempt(echo));
   const [first, second] = backups;

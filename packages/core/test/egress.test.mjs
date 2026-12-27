@@ -783,6 +783,19 @@ test("ACC-egress-probe-02 单个地址挂起到五秒就换备用", async (t) =>
   assert.equal(lines[0].countryCode, "JP");
 });
 
+test("ACC-egress-probe-02 首选已返回公网 IP、离线库查不到国家时不换地址", async () => {
+  const calls = [];
+  const { lines } = await egress.probeEgress({ lines: [intlLine], log: () => {}, getText(url) {
+    calls.push(url);
+    return "8.8.8.8";
+  } });
+  assert.deepEqual(calls, [intlLine.echo]);
+  assert.equal(lines[0].ip, "8.8.8.8");
+  assert.equal(lines[0].countryCode, null);
+  assert.equal(lines[0].code, "egress_no_country");
+  assert.match(lines[0].error, /位置库里查不到/);
+});
+
 test("ACC-egress-probe-03 没有位置库时不查任何回显，保留人话原因和技术明细", async () => {
   let calls = 0;
   const { result, paused } = await egress.probeNow({

@@ -1973,7 +1973,7 @@ export async function openProbeBrowser({ startBy = performance.now() + 8000, clo
   const identity = child.pid
     ? probeProcess(child.pid, profile, Math.min(2000, remaining(startBy))).catch(() => null)
     : Promise.resolve(null);
-  let startedIdentity;
+  let readyIdentity;
   const close = () => closing ??= (async () => {
     tab?.__dispose();
     if (!stillOwned()) throw new Error(`跳过探测清理：目录归属已变化（${profile}）`);
@@ -1990,7 +1990,7 @@ export async function openProbeBrowser({ startBy = performance.now() + 8000, clo
       await waitForProbeExit(child, Math.min(1000, remaining(closeBy)));
     }
     if (probeChildAlive(child)) {
-      const original = startedIdentity ?? await identity;
+      const original = await readyIdentity ?? await identity;
       const current = await probeProcess(child.pid, profile, Math.min(2000, remaining(closeBy))).catch(() => null);
       if (probeChildAlive(child)) {
         if (performance.now() >= closeBy || !sameProbeProcess(original, current) || !stillOwned()) {
@@ -2025,12 +2025,10 @@ export async function openProbeBrowser({ startBy = performance.now() + 8000, clo
         !probeChildAlive(child) || closing || performance.now() >= startBy) {
       throw new Error("Chrome 探测调试地址没有在限时内通过核对");
     }
-    const [openedTab, processInfo] = await Promise.all([
-      newTab({ port, tabs: new Set(), network: "system" }, { probe: true, signal: AbortSignal.timeout(remaining(startBy)) }),
-      identity.then((info) => info ?? probeProcess(child.pid, profile, Math.min(2000, remaining(startBy))).catch(() => null)),
-    ]);
-    startedIdentity = processInfo;
-    tab = openedTab;
+    // On Linux a launcher script can exec Chrome without changing its PID.
+    // Take a fresh snapshot once the browser answers CDP, without delaying requests.
+    readyIdentity = probeProcess(child.pid, profile, Math.min(2000, remaining(startBy))).catch(() => null);
+    tab = await newTab({ port, tabs: new Set(), network: "system" }, { probe: true, signal: AbortSignal.timeout(remaining(startBy)) });
     if (closing) {
       tab.__dispose();
       throw new Error("服务正在关闭，不能启动 Chrome");

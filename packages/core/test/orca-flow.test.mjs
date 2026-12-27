@@ -515,6 +515,15 @@ function fakeOrca() {
       const task = state.tasks.find((row) => row.id === w.taskId);
       task.status = mode === "completed" ? "completed" : "blocked";
       if (mode !== "exit" && mode !== "missing") w.dispatchStatus = mode === "poll" ? "stopping" : "stopped";
+      // 真实 Orca：启动被判失败的 dispatch 停掉后仍是 failed（ACC-harness-orca-27）。
+      if (mode === "real" || mode === "real-not-exact") {
+        w.dispatchStatus = "failed";
+        w.stopReceipt = {
+          dispatch: { status: "failed", lastFailure: "stopped" },
+          worker: { state: "stopped", stage: "process_stopped" },
+          observation: { status: "exited", exactWorker: mode === "real" ? true : "true" },
+        };
+      }
       if (mode === "completed") task.result = "原 worker 的 worker_done";
       save();
       if (mode === "missing") process.exit(0);
@@ -543,6 +552,17 @@ function fakeOrca() {
         observation: { agentWait: w.agentWait ?? null },
         projection: w.projection,
       };
+      if (w.stopReceipt) {
+        // 回执里没写的字段就是缺失，不用默认值补。
+        const { dispatch, worker, observation } = w.stopReceipt;
+        delete result.dispatch.status;
+        delete result.dispatch.lastFailure;
+        Object.assign(result.dispatch, dispatch);
+        if (dispatch?.id === null) delete result.dispatch.id;
+        delete result.worker.stage;
+        Object.assign(result.worker, worker);
+        result.observation = observation;
+      }
       break;
     }
     case "orchestration worker-release": {
@@ -1720,4 +1740,121 @@ test("ACC-harness-orca-25：已有完成回执或当前 head 判定时交协调�
       }
     });
   }
+});
+
+test("ACC-harness-orca-27：同轮认出真实的已停下回执，只原地重试一次", { skip: posixOnly }, async (t) => {
+  const runner = await offlineTick(t, {
+    issues: [boardIssue(1280, "ready", "bin/orca-flow.mjs")],
+    stopModes: { "start-1": "real" }, unknownStarts: { 1280: ["nonzero"] },
+  });
+  const { starts, stops, shows, report } = await runner.tick();
+  assert.deepEqual(stops, ["start-1"]);
+  assert.deepEqual(shows, ["start-1"]);
+  assert.deepEqual(starts.map(({ worktree, retryOf, retryFlags }) => [worktree, retryOf, retryFlags]), [
+    ["new-child", null, 0],
+    ["id:repo::/wt/issue-1280", "start-1", 1],
+  ]);
+  assert.deepEqual(report.dispatched, [{ issue: 1280, kind: "impl", dispatchId: "start-2" }]);
+  assert.deepEqual(report.needsCoordinator, []);
+});
+
+test("ACC-harness-orca-27：同轮回执不符时 10 秒内每秒最多查两次，之后阻止并提醒", { skip: posixOnly }, async (t) => {
+  const runner = await offlineTick(t, {
+    issues: [boardIssue(1280, "ready", "bin/orca-flow.mjs")],
+    stopModes: { "start-1": "real-not-exact" }, unknownStarts: { 1280: ["nonzero"] },
+  });
+  const began = Date.now();
+  const { starts, shows, report, code } = await runner.tick();
+  assert.ok(Date.now() - began >= 10_000);
+  assert.ok(shows.length > 1 && shows.length <= 20, `查了 ${shows.length} 次`);
+  assert.equal(code, 10);
+  assert.equal(starts.length, 1);
+  assert.deepEqual(report.dispatched, []);
+  assert.deepEqual(runner.labelChanges, [[1280, "s:doing"]]);
+  assert.match(report.needsCoordinator[0].body, /10 秒内未确认已停止/);
+});
+
+const realStopped = () => ({
+  dispatch: { status: "failed", lastFailure: "stopped" },
+  worker: { dispatchId: "start-1", state: "stopped", stage: "process_stopped" },
+  observation: { status: "exited", exactWorker: true },
+});
+
+async function unconfirmedReview(t, prView = { comments: [] }) {
+  const runner = await offlineTick(t, {
+    issues: [boardIssue(1280, "review")],
+    pulls: [{ number: 1316, body: "Closes #1280", head: { ref: "issue-1280", sha: testHead } }],
+    prViews: { 1316: { headRefName: "issue-1280", ...prView } }, comments: { 1316: [] },
+    stopModes: { "start-1": "exit" }, unknownStarts: { 1280: ["nonzero"] }, acceptMax: 1,
+  });
+  await runner.tick();
+  return runner;
+}
+
+test("ACC-harness-orca-27：跨轮缺任一项或值不同都不重派，同一份回执齐全才恢复", { skip: posixOnly }, async (t) => {
+  const runner = await unconfirmedReview(t);
+  const DROP = Symbol("drop");
+  const change = (part, key, value) => {
+    const receipt = realStopped();
+    if (!key) delete receipt[part];
+    else if (value === DROP) delete receipt[part][key];
+    else receipt[part][key] = value;
+    return receipt;
+  };
+  const cases = [
+    ["dispatch.id 缺失", change("dispatch", "id", null), /dispatch 编号不符/],
+    ["dispatch.id 不符", change("dispatch", "id", "another-dispatch"), /dispatch 编号不符/],
+    ["dispatch.status 缺失", change("dispatch", "status", DROP), /dispatch 编号不符/],
+    ["dispatch.status 不同", change("dispatch", "status", "dispatched"), /状态为 dispatched/],
+    ["lastFailure 缺失", change("dispatch", "lastFailure", DROP)],
+    ["lastFailure 是别的失败", change("dispatch", "lastFailure", "agent_readiness")],
+    ["lastFailure 类型不同", change("dispatch", "lastFailure", ["stopped"])],
+    ["worker 缺失", change("worker")],
+    ["worker.state 缺失", change("worker", "state", DROP)],
+    ["worker 仍在运行", change("worker", "state", "running")],
+    ["worker 编号不符", change("worker", "dispatchId", "another-dispatch")],
+    ["observation 缺失", change("observation")],
+    ["observation.status 缺失", change("observation", "status", DROP)],
+    ["进程仍在运行", change("observation", "status", "live")],
+    ["exactWorker 缺失", change("observation", "exactWorker", DROP)],
+    ["exactWorker 为 false", change("observation", "exactWorker", false)],
+    ["exactWorker 为字符串", change("observation", "exactWorker", "true")],
+    // 连续三轮各只满足一部分，不能跨轮拼成一次确认。
+    ["只有 dispatch 部分", { dispatch: realStopped().dispatch }],
+    ["只有 worker 部分", { dispatch: { status: "failed" }, worker: realStopped().worker }],
+    ["只有 observation 部分", { dispatch: { status: "failed" }, observation: realStopped().observation }],
+  ];
+  for (const [name, stopReceipt, reason = /状态为 failed/] of cases) {
+    runner.updateOrca((state) => {
+      state.workers[0].dispatchStatus = "failed";
+      state.workers[0].stopReceipt = stopReceipt;
+    });
+    const { starts, stops, report, code } = await runner.tick();
+    assert.equal(code, 10, name);
+    assert.equal(starts.length, 1, name);
+    assert.deepEqual(stops, ["start-1"], name);
+    assert.deepEqual(report.dispatched, [], name);
+    assert.equal(report.needsCoordinator.length, 1, name);
+    assert.match(report.needsCoordinator[0].body, reason, name);
+  }
+  runner.updateOrca((state) => { state.workers[0].stopReceipt = realStopped(); });
+  const { starts, report } = await runner.tick();
+  assert.equal(starts.length, 2);
+  assert.equal(report.dispatched[0].dispatchId, "start-2");
+  assert.deepEqual(report.needsCoordinator, []);
+});
+
+test("ACC-harness-orca-27：同轮认出已停下后仍先核对当前 head 的验收判定，不重试", { skip: posixOnly }, async (t) => {
+  const verdict = { id: 1, body: `verdict: PASS\nround: 1\nhead_sha: ${testHead}\nacceptance:\n  - id: ACC-harness-orca-27\n    status: pass` };
+  const runner = await offlineTick(t, {
+    issues: [boardIssue(1280, "review")],
+    pulls: [{ number: 1316, body: "Closes #1280", head: { ref: "issue-1280", sha: testHead } }],
+    prViews: { 1316: { headRefName: "issue-1280", comments: [], commentsAfterStop: [verdict] } }, comments: { 1316: [] },
+    stopModes: { "start-1": "real" }, unknownStarts: { 1280: ["nonzero"] }, acceptMax: 1,
+  });
+  const { starts, shows, report } = await runner.tick();
+  assert.equal(starts.length, 1);
+  assert.deepEqual(shows, ["start-1"]);
+  assert.deepEqual(report.dispatched, []);
+  assert.match(report.needsCoordinator[0].body, /已有完成回执或当前 head 的验收判定/);
 });

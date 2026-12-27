@@ -220,7 +220,7 @@ test("ACC-fail-row-01 行上展示两行以内的失败原因，经过保留全�
 });
 
 test("ACC-fail-row-01 路径从消息冒号遮到末尾，起点拿不准时用通用说明", async () => {
-  const generic = "没发出去，原因没记下来";
+  const generic = "原因里有文件位置，点「看经过」看完整说明";
   const cases = [
     // 相对路径、空格、括号、引号、中英文标点
     ["读取素材失败：秘档/甲片.mov", "读取素材失败：文件"],
@@ -279,6 +279,23 @@ test("ACC-fail-row-01 路径从消息冒号遮到末尾，起点拿不准时用�
     assert.equal(shown, expected, message);
     assert.doesNotMatch(shown, /秘档|秘机|甲片|花絮|第一|Users|demo|token/, message);
   }
+});
+
+test("ACC-fail-row-01 待核对行藏起路径时指向经过，没有原因时不说没发出去", async () => {
+  const review = (id, message) =>
+    ({ id, platform: "youtube", state: "notify_pending", error: { code: "result_unconfirmed", message } });
+  const { main } = await openPage("work", { "/api/works/w1": failedWork([
+    review("review-hidden", "秘档 一号/甲片.mov 上传后没读到回执"),
+    review("review-empty", ""),
+  ]) });
+  // 只看状态说明：操作区原有的「没发出去，重发」按钮是给用户选的。
+  const status = (id) => platformRow(main.innerHTML, id).split('<div class="acts">')[0];
+  const hidden = status("review-hidden");
+  assert.match(hidden, /failure-reason">原因里有文件位置，点「看经过」看完整说明<\/p>/);
+  assert.doesNotMatch(hidden, /没发出去|秘档|甲片/);
+  const empty = status("review-empty");
+  assert.match(empty, /平台上可能已经有了，先去看一眼/);
+  assert.doesNotMatch(empty, /没发出去|class="say failure-reason"/);
 });
 
 test("ACC-fail-row-02/03 真实短标题错误入库截断，旧按钮不能越过后来出现的提交证据", async (t) => {

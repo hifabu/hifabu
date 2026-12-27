@@ -217,6 +217,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   };
   const checkFirst = "平台上可能已经有了，先去看一眼";
   const noFailureReason = "没发出去，原因没记下来";
+  const hiddenFailureReason = "原因里有文件位置，点「看经过」看完整说明";
   const hasFailure = (p) => canDrop(p) || (p.state === "notify_pending" && Boolean(p.error || p.failureMessage));
   const canRetryFailure = (p) => Boolean(!p.url && p.publishedAt == null &&
     typeof p.failureRevision === "string" && p.failureRevision);
@@ -237,7 +238,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     if (colon) return text.slice(0, colon.index + colon[0].length) + "文件";
     // 没有冒号时，只认这几种起点：开头的绝对或点号路径、盘符、网络共享、file://、引号紧跟绝对路径。
     const start = /^(?=[\\/]|~[\\/]|\.{1,2}[\\/])|(?<![a-z])(?=[a-z]:[\\/]|file:\/)|(?<=^|[\s（(])(?=\\\\|["'`“‘](?:[\\/]|~[\\/]|[a-z]:[\\/]))/i.exec(masked);
-    return start && start.index <= found ? text.slice(0, start.index) + "文件" : noFailureReason;
+    return start && start.index <= found ? text.slice(0, start.index) + "文件" : hiddenFailureReason;
   }
 
   function failureReason(p, message = p.error?.message ?? p.failureMessage) {
@@ -633,9 +634,9 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       const openDetItem = `<button class="more-item" type="button" data-more="${esc(p.id)}" aria-expanded="${state.opened.has(p.id)}">${state.opened.has(p.id) ? "收起正文和话题" : "看正文和话题"}</button>`;
 
       if (resultUnconfirmed(p)) {
-        const reason = reviewReason(p);
+        const reason = failureReason(p, reviewReason(p));
         statusHtml = `<div class="failure-status"><span class="say wait"><i class="dot wait"></i>${reviewTitle(p)}</span>` +
-          `<p class="say failure-reason">${esc(failureReason(p, reason))}</p><div class="sub">${checkFirst}</div></div>`;
+          `${reason === noFailureReason ? "" : `<p class="say failure-reason">${esc(reason)}</p>`}<div class="sub">${checkFirst}</div></div>`;
         actsHtml = reviewActions(p, { compact: true, historyItem: historyLink("more-item") }) + reviewLink(p);
       } else if (p.waitingForLogin) {
         statusHtml = `<span class="say wait"><i class="dot wait"></i>${esc(reloginText(p.platform))} ${reloginLink(loginAccountId(p))}</span>`;

@@ -287,12 +287,12 @@ test("ACC-sysfix-06 进入账号分段后台检查，掉线才提示重登，失
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: new Date("2026-12-03T08:00:00Z") });
   const { routes } = systemRoutes();
   const old = clock() - 25 * 3600e3;
-  const stale = { state: "ok", displayState: "unconfirmed", lastCheckedAt: old, last_ok_at: old };
+  const stale = { state: "ok", displayState: "unconfirmed", lastCheckedAt: old, last_ok_at: old, hasLoginEvidence: true };
   const rows = [
     { ...stale, id: "healthy", platform: "xiaohongshu" },
     { ...stale, id: "expired", platform: "douyin" },
     { ...stale, id: "network", platform: "shipinhao" },
-    { ...stale, id: "new", platform: "bilibili", lastCheckedAt: null, last_ok_at: null },
+    { ...stale, id: "new", platform: "bilibili", lastCheckedAt: null, last_ok_at: null, hasLoginEvidence: false },
   ];
   const data = new Map();
   const localStorage = { getItem: (key) => data.get(key) ?? null, setItem: (key, value) => data.set(key, value) };
@@ -338,12 +338,13 @@ test("ACC-sysfix-06 进入账号分段后台检查，掉线才提示重登，失
 test("ACC-sysfix-09 / 06 手机确认后收起二维码，保存成功后账号无需再处理", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   const { account, routes } = systemRoutes();
-  Object.assign(account, { state: "ok", displayState: "unconfirmed", lastCheckedAt: null, last_ok_at: null });
+  Object.assign(account, { state: "ok", displayState: "unconfirmed", lastCheckedAt: null, last_ok_at: null, hasLoginEvidence: false });
   let confirmed = false;
   routes["POST /api/accounts/a1/login/qr"] = () => ({ mode: "qr", state: "waiting", qr: "data:image/png;base64,dGVzdA==" });
   routes["POST /api/accounts/a1/login/status"] = () => {
     if (!confirmed) return { mode: "qr", state: "pending", note: "已在手机上确认，正在进入创作平台…" };
     account.last_ok_at = clock();
+    account.hasLoginEvidence = true;
     return { mode: "qr", state: "ok", persisted: true };
   };
   const ui = await openPage("system", routes, "#pollms=100");
@@ -465,7 +466,7 @@ test("ACC-sysfix-12 组件清单按 1、2、4 秒自动重读，仍失败可原�
 test("ACC-sysfix-12 组件清单读失败也能接入 B 站，安装后继续登录", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   const { routes } = systemRoutes();
-  const account = { id: "b1", platform: "bilibili", display_name: "演示号", state: "ok", displayState: "unconfirmed", last_ok_at: null };
+  const account = { id: "b1", platform: "bilibili", display_name: "演示号", state: "ok", displayState: "unconfirmed", last_ok_at: null, hasLoginEvidence: false };
   let added = false;
   let installed = false;
   routes["/api/platforms"] = () => ({ platforms: [{ platform: "bilibili", ready: installed ? null : "B 站投稿组件未安装" }] });

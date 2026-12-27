@@ -33,7 +33,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { stripVTControlCharacters } from "node:util";
-import { effectiveFailCount, latestVerdict, latestVoidedFailId, parseVerdict, voidedCommentIds } from "./agentctl.mjs";
+import { effectiveFailCount, latestVerdict, latestVoidedFailId, parseVerdict, readFlowRecord, voidedCommentIds } from "./agentctl.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const HOME = homedir();
@@ -356,12 +356,15 @@ export function projectRules(section, text = null) {
   return m[1].split("\n").filter((l) => /^- /.test(l)).map((l) => l + "\n").join("");
 }
 
+const coordinatorCommands = "- worker 不得运行 agentctl new-approach、scope-accept、scope-init 或 void；这些裁定只在协调器 worktree 执行。";
+
 const commonConstraints = () => `- 只改本 worktree 内、工单「涉及」列出的文件（唯一例外见下一条）；不碰 worktree 以外的任何路径；不改已有的 API 形状、数据库 schema 和 commands.mjs 里已有的命令定义；口径要求新增的命令、字段、表，可以向后兼容地加（只加不改不删）
 - 测试例外：packages/*/test/ 下直接用于本单的测试和夹具，本单口径明确改变了原有预期、或要补本单用例时，可以直接改或新增，不用问；工单写明「不动」的文件不适用这条。产品代码、部署片段、脚本、文档越出「涉及」仍要先问
 - 改测试不得跳过测试、放宽时限、降低并发、缩小输入范围、删除无关断言，或改替身让测试绕过真实业务判断。鉴权、越权、隐私、凭证、发布确认、防重复发布、数据删除、升级回退的既有保护性断言，只有本单口径明确改变该项保护时才可调整，否则先问；新增和加强断言不受限
 - PR 正文逐项列出「涉及」以外改的测试文件、用例或夹具，每项写明原预期、新预期、对应口径编号；没有就写「无」
 - 不改用户全局配置（~/.claude、~/.codex 等）；临时文件放本 worktree 或 TMPDIR
 - 不改 issue 的 s:* label（状态由协调器迁移）；不合并 PR、不给自己发通行证
+${coordinatorCommands}
 - 完成后必须能通过 ${flowConfig().ci}
 - 需要协调器回答才能继续时（口径有歧义、要越出上面允许的改动范围、缺权限或账号），用任务书前言里给出的 ask 命令提问并等回答；不要自己猜，也不要用本地提问界面（协调器看不到）
 - GitHub 交付物（本单要求，直接执行，不用先问）：推送本单分支；用 bin/ghx pr create 开 PR 或更新本单 PR。除此之外不在别的 issue/PR 上发评论；进度、提问、完成都走 orca orchestration
@@ -470,6 +473,7 @@ ${notes ? `\n协调器裁定（原文，解释或收窄 docs/design/ACCEPTANCE.m
 - 只按 docs/design/ACCEPTANCE.md 的条目判定（本单：${ids.join(", ")}），条目外的「我觉得」不阻塞 PR；第 3 步的范围检查是另外一项独立的流程检查，不改变产品口径，不通过同样判 FAIL
 - PR head 落后 main 时，如果某条口径只在 head 上失败、失败来自本 PR 没改过的文件、main 上已修好，且 PR 与 main 的合并状态为 CLEAN，按合并 main 后的结果判定，并在该条 note 里记录两边现象与复现命令；失败来自本 PR 改过的文件时按 head 判定
 - 不改实现代码、不合并 PR、不改 s:* label；不看实现方的思考过程，自己跑、留自己的证据
+${coordinatorCommands}
 - 需要协调器回答才能继续时，用任务书前言里给出的 ask 命令提问并等回答
 - 前言里「不要在 GitHub 上发言」的要求有一个例外：第 4 步那一条判定评论必须发到 PR #${pull}，不用再问协调器。除此之外不发别的评论、不改 PR 和 issue
 ${projectRules("accept")}
@@ -555,7 +559,9 @@ function orca(args, { strict = false, timeout } = {}) {
 }
 
 function agentctl(args) {
-  const r = run(process.execPath, [join(ROOT, "bin/agentctl.mjs"), ...args]);
+  const r = run(process.execPath, [join(ROOT, "bin/agentctl.mjs"), ...args], {
+    env: { ...process.env, FLOW_PROJECT: PROJECT, FLOW_STATE_DIR: STATE_DIR },
+  });
   if (r.code !== 0) throw new Error(`agentctl ${args[0]} 失败（rc=${r.code}）：${(r.stderr || r.stdout).slice(0, 600)}`);
   // 坏判定、补口径这类告警 agentctl 写在 stderr：原样进日志，协调器才看得到。
   for (const line of r.stderr.split("\n").filter((l) => /^\[|⚠|告警/.test(l))) log(`  ⚠ ${line.trim()}`);
@@ -1127,11 +1133,15 @@ function rerouteQuotaWorkers(state, ctx, {
       const title = agent === "codex" && kind !== "accept"
         ? taskTitle(kind, issue, `${kind === "rework" ? `r${round}-` : ""}${target.toLowerCase()}`)
         : task.task_title;
+      // 验收改派沿用原任务书，并核对原 PR/head 是否已收到判定。
+      const review = kind === "accept" && /^目标：验收 issue #\d+ .*? 的 PR #(\d+)（head ([0-9a-f]+)）。/i.exec(task.spec);
+      if (kind === "accept" && startup) {
+        if (!review) throw new Error("无法核对验收任务的 PR 和完整 head");
+        if (!acceptGate(report, issue, review[1], review[2], dryRun).ready) continue;
+      }
       const display = buildDisplay(`#${issue} ${KINDS[kind]}（改派 ${target}）`, channel);
       const taskId = f.createTask(ctx, { title, display, spec, deps: task.deps, dryRun });
       const options = { taskId, placement: { worktreeId }, channel, label: `改派 #${issue}`, dryRun };
-      // 验收改派沿用原任务书，并核对原 PR/head 是否已收到判定。
-      const review = kind === "accept" && /^目标：验收 issue #\d+ .*? 的 PR #(\d+)（head ([0-9a-f]+)）。/i.exec(task.spec);
       const route = {
         role, labels, round, previousAgent: previous?.id, previousModel: previous?.model, exhaustedFile: file, stateDir,
         ...(review && { review: { pull: review[1], head: review[2] } }),
@@ -1299,6 +1309,13 @@ function coordinatorNotice(report, issue, body) {
   report.needsCoordinator.push({ type: "escalation", issue, subject: body, body });
 }
 
+function acceptGate(report, issue, pull, head, dryRun) {
+  const gate = agentctlJson(["accept-check", "--issue", String(issue), "--pull", String(pull), "--head", head,
+    ...(dryRun ? ["--dry-run"] : [])]);
+  for (const notice of gate.notices ?? []) coordinatorNotice(report, issue, notice);
+  return gate;
+}
+
 // 同一轮共享失败计数和待回滚的 issue。回滚留到派工之后，避免本轮 claim 又拿到同一张单。
 function startupRecovery(ctx, report, { dryRun, settle }) {
   const previous = new Map();
@@ -1335,7 +1352,7 @@ function startupRecovery(ctx, report, { dryRun, settle }) {
     if (!entry.review) return false;
     const { pull, head } = entry.review;
     const { comments } = pullView(pull);
-    const voided = voidedCommentIds(comments);
+    const voided = voidedCommentIds(readFlowRecord(entry.issue), pull);
     const normalizedHead = head.toLowerCase();
     return comments.some((comment) => {
       if (voided.has(String(comment.id))) return false;
@@ -1666,7 +1683,7 @@ export async function tick({ dryRun = false } = {}) {
 
   // 4. 验收：s:review 且当前 head 还没有判定。
   if (free.freeAccept > 0) {
-    const queue = agentctlJson(["claim", "--role", "acceptance"]).queue ?? [];
+    const queue = agentctlJson(["claim", "--role", "acceptance", ...(dryRun ? ["--dry-run"] : [])]).queue ?? [];
     for (const q of queue) {
       if (free.freeAccept <= 0) break;
       const head7 = String(q.head ?? "").slice(0, 7);
@@ -1677,7 +1694,12 @@ export async function tick({ dryRun = false } = {}) {
       }
       try {
         const { pr, comments } = pullView(q.pull);
-        const voidedFailId = latestVoidedFailId(comments, q.head);
+        if (pr.headRefOid !== q.head) {
+          log(`  · #${q.number} 跳过验收：PR #${q.pull} head 已变更`);
+          continue;
+        }
+        const voids = voidedCommentIds(readFlowRecord(q.number), q.pull);
+        const voidedFailId = latestVoidedFailId(comments, q.head, voids);
         // 任务书随 Task 持久化，供后续轮次识别同一次作废，避免重复补派。
         const voidMarker = voidedFailId ? `\n\n<!-- orca-flow: voided-fail ${voidedFailId} -->` : "";
         const existingTask = findAcceptTask(state, q.number, head7, voidMarker);
@@ -1697,8 +1719,10 @@ export async function tick({ dryRun = false } = {}) {
             ? changes.flatMap((file) => file.previous_filename ? [file.filename, file.previous_filename] : [file.filename])
             : undefined;
         }
-        const previousVerdict = latestVerdict(comments);
-        const round = Math.max(1 + effectiveFailCount(comments), previousVerdict ? (previousVerdict.round ?? 1) + 1 : 1);
+        const gate = acceptGate(report, q.number, q.pull, q.head, dryRun);
+        if (!gate.ready) continue;
+        const previousVerdict = latestVerdict(comments, voids);
+        const round = Math.max(1 + effectiveFailCount(comments, voids), previousVerdict ? (previousVerdict.round ?? 1) + 1 : 1);
         const previous = latestBuildProvider(state, q.number);
         const labels = (state.board.rows ?? []).find((i) => i.number === q.number)?.labels ?? [];
         const route = { role: "acceptance", labels, previousAgent: previous?.id, previousModel: previous?.model, review: { pull: q.pull, head: q.head } };
@@ -1708,7 +1732,7 @@ export async function tick({ dryRun = false } = {}) {
         const taskId = createTask(ctx, {
           title: taskTitle("accept", q.number, head7),
           display: buildDisplay(`#${q.number} 验收`, channel),
-          spec: acceptSpec({ number: q.number, title: q.title, pull: q.pull, head: q.head, branch, acc: q.acc ?? [], round, files, previousVerdict, notes }) + voidMarker,
+          spec: acceptSpec({ number: q.number, title: q.title, pull: q.pull, head: q.head, branch, acc: gate.acc, round, files, previousVerdict, notes }) + voidMarker,
           dryRun,
         });
         const wt = worktreeFor(q.number, branch);
@@ -1750,7 +1774,7 @@ export async function tick({ dryRun = false } = {}) {
     const c = dryRun ? res.wouldClaim?.[0] : res.claimed;
     for (const b of res.blocked ?? res.wouldBlock ?? []) log(`  ⚠ #${b.number} 返工到顶，转人工：${b.why}`);
     for (const s of res.skipped ?? []) {
-      if (loggedReworkSkips.has(s.number)) continue;
+      if (s.scopeBaseline || loggedReworkSkips.has(s.number)) continue;
       loggedReworkSkips.add(s.number);
       log(`  · #${s.number} 跳过：${s.why}`);
     }
@@ -1814,7 +1838,7 @@ export async function tick({ dryRun = false } = {}) {
   // 6. 实现：s:ready → s:doing；复用本单 worktree，或在协调器下新建。
   while (free.freeBuild > 0) {
     const res = claimBuild("engineer", "ready");
-    for (const s of res.skipped ?? []) log(`  · #${s.number} 跳过：${s.why}`);
+    for (const s of res.skipped ?? []) if (!s.scopeBaseline) log(`  · #${s.number} 跳过：${s.why}`);
     const c = dryRun ? res.wouldClaim?.[0] : res.claimed;
     if (!c || startup.blocked(c.number)) break;
     try {

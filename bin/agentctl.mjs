@@ -29,12 +29,106 @@
 // **不把"有活要干"当成失败**——那会让 cron/循环误判。
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+function flowProject() {
+  const config = join(ROOT, ".orca-kit/flow.json");
+  return process.env.FLOW_PROJECT || (existsSync(config) ? JSON.parse(readFileSync(config, "utf8")).project : null) || resolveRepo().repo;
+}
+
+function flowRecordPath(number) {
+  if (!/^\d+$/.test(String(number)) && number !== "scope-init") throw new Error("流程记录需要有效的 issue 编号");
+  const state = process.env.FLOW_STATE_DIR ?? join(homedir(), `.orca/${flowProject()}-state`);
+  return join(dirname(process.env.FLOW_LOCK ?? join(state, "orca-flow.lock")), "issue-flow", `${number}.json`);
+}
+
+function readFlowRecord(number) {
+  const path = flowRecordPath(number);
+  try {
+    const record = JSON.parse(readFileSync(path, "utf8"));
+    if (record.version !== 1 || (record.baseline && (!Array.isArray(record.baseline.ids) ||
+      record.baseline.ids.some((id) => typeof id !== "string")))) throw new Error("格式无效");
+    return record;
+  } catch (err) {
+    if (err.code === "ENOENT") return { version: 1 };
+    throw new Error(`读取流程记录 ${path} 失败：${err.message}`);
+  }
+}
+
+async function withFlowRecord(number, dryRun, action) {
+  const path = flowRecordPath(number);
+  const lock = `${path}.lock`;
+  if (!dryRun) {
+    mkdirSync(dirname(path), { recursive: true });
+    try {
+      mkdirSync(lock);
+    } catch (err) {
+      if (err.code !== "EEXIST" || !clearStoppedRecordLock(lock)) {
+        throw new Error(`无法锁定流程记录 ${path}：${err.message}`);
+      }
+      mkdirSync(lock);
+    }
+  }
+  try {
+    if (!dryRun) writeFileSync(join(lock, `pid-${process.pid}`), "");
+    const record = readFlowRecord(number);
+    return await action(record, () => {
+      if (dryRun) return;
+      const temp = join(lock, `pid-${process.pid}-${randomUUID()}.tmp`);
+      writeFileSync(temp, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
+      renameSync(temp, path);
+    });
+  } finally {
+    if (!dryRun) rmSync(lock, { recursive: true });
+  }
+}
+
+function clearStoppedRecordLock(lock) {
+  const files = readdirSync(lock);
+  const owner = files.find((file) => /^pid-\d+$/.test(file));
+  if (!owner) return false;
+  try {
+    process.kill(Number(owner.slice(4)), 0);
+    return false;
+  } catch (err) {
+    if (err.code !== "ESRCH") return false;
+  }
+  try {
+    // Only the process that unlinks this dead owner's entry may remove its lock.
+    unlinkSync(join(lock, owner));
+    for (const file of files.filter((file) => file.startsWith(`${owner}-`) && file.endsWith(".tmp"))) unlinkSync(join(lock, file));
+    rmdirSync(lock);
+    return true;
+  } catch (err) {
+    if (err.code === "ENOENT") return false;
+    throw err;
+  }
+}
+
+/** 人工裁定从 Run 所有者的 worktree 发出。worker 与协调器共享系统账号。 */
+function requireCoordinatorWorktree() {
+  const runFile = process.env.RUN_FILE ?? join(homedir(), `.orca/${flowProject()}-run-id`);
+  const orca = (...args) => {
+    const response = JSON.parse(execFileSync("orca", [...args, "--json"], { encoding: "utf8", timeout: 5000 }));
+    if (!response.ok) throw new Error(response.error?.message ?? "Orca 查询失败");
+    return response.result;
+  };
+  try {
+    const run = orca("orchestration", "run-show", "--id", readFileSync(runFile, "utf8").trim()).run;
+    const terminal = orca("terminal", "show", "--terminal", run.coordinator_handle).terminal;
+    const path = realpathSync(terminal.worktreePath);
+    if (realpathSync(ROOT) === path && realpathSync(process.cwd()) === path) return;
+  } catch (err) {
+    throw new Error(`无法核实协调器 worktree：${err.message}`);
+  }
+  throw new Error("这条命令只能在 Orca 协调器 worktree 根目录运行");
+}
 
 // ---------------------------------------------------------------- 状态与动作
 //
@@ -117,6 +211,45 @@ function issueAccIds(body) {
     }
   }
   return out;
+}
+
+const INITIAL_STATES = [null, "triage", "queued", "ready"];
+const IN_FLIGHT_STATES = ["doing", "review", "accept", "changes"];
+
+function scopeDiff(issue, record) {
+  const current = issueAccIds(issue.body).sort();
+  const baseline = record.baseline?.ids ?? [];
+  return {
+    current,
+    added: current.filter((id) => !baseline.includes(id)),
+    removed: baseline.filter((id) => !current.includes(id)),
+  };
+}
+
+function scopeProblem(issue, record, save, { start = false } = {}) {
+  const { added, removed } = scopeDiff(issue, record);
+  const missing = !record.baseline;
+  if (missing && start && INITIAL_STATES.includes(readState(issue).state)) return null;
+  if (!missing && !added.length && !removed.length) return null;
+  const diff = [added.length && `新增 ${added.join(", ")}`, removed.length && `删除 ${removed.join(", ")}`].filter(Boolean).join("，");
+  const why = missing ? "缺少口径基线，请核对本机记录和 scope-init 迁移结果" : `口径基线有差异（${diff}），新问题请另开单`;
+  const key = JSON.stringify([missing, added, removed]);
+  if (!(record.scopeNotices ?? []).includes(key)) {
+    process.stderr.write(`[口径基线] #${issue.number} ${why}\n`);
+    (record.scopeNotices ??= []).push(key);
+    save();
+  }
+  return why;
+}
+
+async function checkScope(issue, dryRun, options) {
+  try {
+    return await withFlowRecord(issue.number, dryRun, (record, save) => scopeProblem(issue, record, save, options));
+  } catch (err) {
+    const why = `口径基线不可用：${err.message}`;
+    process.stderr.write(`[口径基线] #${issue.number} ${why}\n`);
+    return why;
+  }
 }
 
 /** 代码样例和隐藏注释不能充当口径或 PR 答案。 */
@@ -497,7 +630,7 @@ const API = process.env.AGENTCTL_API_BASE || "https://api.github.com";
 let TOKEN = "";
 
 /** 唯一的出网口。所有请求都走这里，才能统一计数与报错。 */
-async function api(path, { params, method = "GET", body } = {}) {
+async function api(path, { params, method = "GET", body, timeout } = {}) {
   const url = new URL(API + path);
   for (const [k, v] of Object.entries(params ?? {})) url.searchParams.set(k, v);
   const res = await fetch(url, {
@@ -509,15 +642,18 @@ async function api(path, { params, method = "GET", body } = {}) {
       ...(body ? { "content-type": "application/json" } : {}),
     },
     ...(body ? { body: JSON.stringify(body) } : {}),
+    ...(timeout ? { signal: AbortSignal.timeout(timeout) } : {}),
   });
   const remaining = Number(res.headers.get("x-ratelimit-remaining") ?? "-1");
   const limit = Number(res.headers.get("x-ratelimit-limit") ?? "-1");
   if (!res.ok) {
     // 失败必须留现场：状态码 + GitHub 的原话 + 这条路径。
-    const text = await res.text();
-    throw new Error(`${res.status} ${method} ${path}\n  ${text.slice(0, 300)}`);
+    const text = await res.text().catch(() => "读不到 GitHub 错误详情");
+    throw Object.assign(new Error(`${res.status} ${method} ${path}\n  ${text.slice(0, 300)}`), { status: res.status });
   }
-  return { data: await res.json(), remaining, limit };
+  // Actions rerun 接受请求后返回空的 201 响应。
+  const raw = await res.text();
+  return { data: raw ? JSON.parse(raw) : null, remaining, limit };
 }
 
 // ---------------------------------------------------------------- 读取工单
@@ -526,10 +662,20 @@ async function api(path, { params, method = "GET", body } = {}) {
  * 拉一次全景：open issues（剔除 PR）+ open PR。
  * 两个请求是上界——本仓库配额可能只有 60/h，一次 tick 不能更贪心。
  */
-async function loadBoard({ owner, repo }) {
+async function loadBoard({ owner, repo }, { allPages = false } = {}) {
+  async function list(resource) {
+    const path = `/repos/${owner}/${repo}/${resource}`;
+    const result = await api(path, { params: { state: "open", per_page: "100" } });
+    let batch = result.data;
+    for (let page = 2; allPages && batch.length === 100; page++) {
+      ({ data: batch } = await api(path, { params: { state: "open", per_page: "100", page } }));
+      result.data.push(...batch);
+    }
+    return result;
+  }
   const [issuesRes, pullsRes] = await Promise.all([
-    api(`/repos/${owner}/${repo}/issues`, { params: { state: "open", per_page: "100" } }),
-    api(`/repos/${owner}/${repo}/pulls`, { params: { state: "open", per_page: "100" } }),
+    list("issues"),
+    list("pulls"),
   ]);
 
   // GitHub 的 /issues 会把 PR 也混进来，靠 pull_request 字段剔除。
@@ -779,7 +925,7 @@ async function holdReworkWithoutNewCommit(repo, rows, pulls) {
     } catch {
       continue; // 查不到评论就按原逻辑走，不因为网络问题卡住
     }
-    const v = latestVerdict(comments);
+    const v = latestVerdict(comments, voidedCommentIds(readFlowRecord(row.number), pull.number));
     if (v?.verdict === "FAIL" && v.headSha && pull.head?.sha?.startsWith(v.headSha)) {
       row.transition = null;
       row.actor = "engineer";
@@ -833,7 +979,7 @@ async function applyTransitions(repo, rows, { dryRun }) {
  * "它是我的"。这里用「先删 s:ready」当锁——只有删成功的那个赢，另一个收到 404 就换下一个。
  * 这比加 claimed 字段可靠：label 本身就是状态，不存在两份真相。
  */
-async function claimIssue(repo, issue, from = "ready", to = "doing") {
+async function claimIssue(repo, issue, from, { to = "doing", additionalLabels = [], beforeAdd } = {}) {
   const base = `/repos/${repo.owner}/${repo.repo}/issues/${issue.number}/labels`;
   try {
     await api(`${base}/${encodeURIComponent(`s:${from}`)}`, { method: "DELETE" });
@@ -842,12 +988,14 @@ async function claimIssue(repo, issue, from = "ready", to = "doing") {
     throw err;
   }
   try {
-    await api(base, { method: "POST", body: { labels: [`s:${to}`] } });
+    beforeAdd?.();
+    await api(base, { method: "POST", body: { labels: [`s:${to}`, ...additionalLabels] } });
   } catch (err) {
     // 锁已拿、状态没写上：最危险的中间态，必须让调用方知道 issue 现在无状态。
     throw new Error(
       `认领 #${issue.number} 时已移除 s:${from}，但没能加上 s:${to}。\n` +
       `  issue 现在无状态，请手工加 s:${to} 或 s:blocked。\n  原因：${err.message}`,
+      { cause: err },
     );
   }
   return { ok: true };
@@ -858,6 +1006,82 @@ async function addHumanHold(repo, number) {
   await api(`/repos/${repo.owner}/${repo.repo}/issues/${number}/labels`, {
     method: "POST",
     body: { labels: ["hold:human"] },
+  });
+}
+
+async function buildGuard(repo, issue, pull, comments, record, save, { dryRun, claim, doing = true }) {
+  if (doing && record.baseline) {
+    const why = scopeProblem(issue, record, save);
+    if (why) return { why, scopeBaseline: true };
+  }
+  const decision = repeatDecision(repo, record, pull, comments);
+  if (decision.why) {
+    if (claim && !dryRun) {
+      const result = await claimIssue(repo, issue, readState(issue).state, { to: "blocked", additionalLabels: ["hold:human"] });
+      if (result.ok) await postComment(repo, issue.number, `<!-- agent-repeat-fail -->\n暂停派工：${decision.why}`);
+    }
+    return { ...decision, blocked: true };
+  }
+  const start = !latestVerdict(comments, voidedCommentIds(record, pull?.number));
+  const why = doing ? scopeProblem(issue, record, save, { start }) : null;
+  return { ...decision, why, scopeBaseline: Boolean(why) };
+}
+
+async function beginDoing(record, save, issue, release, transition) {
+  const baseline = record.baseline;
+  const changed = !baseline || Boolean(release);
+  record.baseline ??= { ids: issueAccIds(issue.body).sort(), source: "首次开工", at: new Date().toISOString() };
+  // 先保留开工记录，确保写不进去时不触碰标签。只有明确没进入 doing 才撤回。
+  if (release) release.usedAt = new Date().toISOString();
+  if (changed) save();
+
+  function rollback() {
+    if (!changed) return;
+    if (!baseline) delete record.baseline;
+    if (release) delete release.usedAt;
+    save();
+  }
+
+  let result;
+  let addingDoing = false;
+  try {
+    result = await transition(() => { addingDoing = true; });
+  } catch (err) {
+    const status = err.status ?? err.cause?.status;
+    // 删除旧标签的结果不会让工单进入 doing。发出添加请求后，结果不明时保留记录待核实。
+    const addRejected = status >= 400 && status < 500 && status !== 408;
+    if (!addingDoing || addRejected) {
+      try {
+        rollback();
+      } catch (undoError) {
+        throw new Error(`${err.message}\n  撤回 #${issue.number} 的开工记录失败：${undoError.message}`, { cause: err });
+      }
+    }
+    throw err;
+  }
+  if (result?.ok === false) rollback();
+  return result;
+}
+
+async function inspectClaim(repo, issue, pull, comments, dryRun) {
+  return withFlowRecord(issue.number, dryRun, (record, save) =>
+    buildGuard(repo, issue, pull, comments, record, save, { dryRun, claim: true }));
+}
+
+async function guardedClaim(repo, issue, pull, from) {
+  return withFlowRecord(issue.number, false, async (record, save) => {
+    const { data: currentIssue } = await api(`/repos/${repo.full}/issues/${issue.number}`);
+    if (readState(currentIssue).state !== from || readState(currentIssue).hold) return { ok: false, why: "状态已变更" };
+    const current = pull ? (await api(`/repos/${repo.full}/pulls/${pull.number}`)).data : null;
+    if (pull && (current.state !== "open" || current.head?.sha !== pull.head.sha)) return { ok: false, why: "PR 状态或 head 已变更" };
+    const comments = current ? await listComments(repo, current.number) : [];
+    const guard = await buildGuard(repo, currentIssue, current, comments, record, save, { dryRun: false, claim: true });
+    if (guard.why) return { ok: false, why: guard.why };
+    const facts = from === "changes" ? reworkFacts(comments, voidedCommentIds(record, pull.number)) : {};
+    if (facts.problem) return { ok: false, why: facts.problem };
+    const result = await beginDoing(record, save, currentIssue, guard.release,
+      (beforeAdd) => claimIssue(repo, currentIssue, from, { beforeAdd }));
+    return { ...result, ...facts, issue: currentIssue };
   });
 }
 
@@ -896,7 +1120,15 @@ async function claimRework(repo, candidates, pulls, { json, dryRun }) {
     }
 
     const comments = await listComments(repo, pull.number);
-    const fail = latestFail(comments);
+    const guard = await inspectClaim(repo, issue, pull, comments, dryRun);
+    if (guard.why) {
+      (guard.blocked ? blocked : skipped).push({
+        number: issue.number, title: issue.title, why: guard.why, ...(guard.scopeBaseline && { scopeBaseline: true }),
+      });
+      continue;
+    }
+    const voided = voidedCommentIds(readFlowRecord(issue.number), pull.number);
+    const { fail, round, capped } = reworkFacts(comments, voided);
     if (!fail) {
       skipped.push({
         number: issue.number,
@@ -905,11 +1137,7 @@ async function claimRework(repo, candidates, pulls, { json, dryRun }) {
       });
       continue;
     }
-    // 轮次只数仍然有效的质量 FAIL；合并冲突和已作废判定都不计。
-    const mergeConflict = fail.body.startsWith(MERGE_CONFLICT_MARKER);
-    const round = effectiveFailCount(comments) || (mergeConflict ? 0 : 1);
-
-    if (!mergeConflict && round >= MAX_ROUNDS) {
+    if (capped) {
       if (!dryRun) {
         await replaceState(repo, issue.number, "blocked");
         await addHumanHold(repo, issue.number);
@@ -1016,13 +1244,17 @@ async function claimRework(repo, candidates, pulls, { json, dryRun }) {
     return 0;
   }
 
-  for (const { issue, pull, scope, files, fail, round } of viable) {
-    const res = await claimIssue(repo, issue, "changes", "doing");
-    if (!res.ok) continue;
+  for (const { issue, pull, scope, files } of viable) {
+    const res = await guardedClaim(repo, issue, pull, "changes");
+    if (!res.ok) {
+      skipped.push({ number: issue.number, title: issue.title, why: res.why });
+      continue;
+    }
+    const { fail, round } = res;
     const claimed = {
       number: issue.number,
       title: issue.title,
-      body: issue.body ?? "",
+      body: res.issue.body ?? "",
       url: issue.html_url,
       milestone: issue.milestone?.title ?? null,
       acc: scope.ids,
@@ -1091,12 +1323,22 @@ async function cmdClaim(repo, { role, milestone, json, dryRun }) {
     // 锁来自 s:doing 的 issue（正在被实现）；同一轮里 dry-run 也会把"将要认领"的
     // 文件加进锁，保证演练结果和真实串行顺序一致。
     const skipped = [];
+    const blocked = [];
     const viable = [];
     const activeScope = activeFileScope(candidates);
     const locks = activeScope.locks;
     let serialUnknown = null;
 
     for (const issue of ready) {
+      const pull = findPull(pulls, issue);
+      const comments = pull ? await listComments(repo, pull.number) : [];
+      const guard = await inspectClaim(repo, issue, pull, comments, dryRun);
+      if (guard.why) {
+        const reason = { number: issue.number, title: issue.title, why: guard.why, ...(guard.scopeBaseline && { scopeBaseline: true }) };
+        if (guard.blocked) blocked.push(reason);
+        skipped.push(reason);
+        continue;
+      }
       const scope = validateScope(issue);
       if (!scope.ok) {
         skipped.push({ number: issue.number, title: issue.title, why: scope.why });
@@ -1135,7 +1377,7 @@ async function cmdClaim(repo, { role, milestone, json, dryRun }) {
           });
           continue;
         }
-        viable.push({ issue, scope, files });
+        viable.push({ issue, scope, files, pull });
         serialUnknown = issue.number;
         continue;
       }
@@ -1149,7 +1391,7 @@ async function cmdClaim(repo, { role, milestone, json, dryRun }) {
         });
         continue;
       }
-      viable.push({ issue, scope, files });
+      viable.push({ issue, scope, files, pull });
       for (const file of files) locks.push({ file, number: issue.number });
     }
 
@@ -1159,6 +1401,7 @@ async function cmdClaim(repo, { role, milestone, json, dryRun }) {
         claimed: null,
         reason: ready.length ? (conflictSkipped ? "file-conflict" : "scope-invalid") : "no-work",
         skipped,
+        ...(dryRun && { wouldBlock: blocked }),
       };
       process.stdout.write(
         json
@@ -1183,6 +1426,7 @@ async function cmdClaim(repo, { role, milestone, json, dryRun }) {
           files,
         })),
         skipped,
+        wouldBlock: blocked,
       };
       process.stdout.write(
         json
@@ -1194,13 +1438,16 @@ async function cmdClaim(repo, { role, milestone, json, dryRun }) {
       return 0;
     }
 
-    for (const { issue, scope, files } of viable) {
-      const res = await claimIssue(repo, issue);
-      if (!res.ok) continue;
+    for (const { issue, scope, files, pull } of viable) {
+      const res = await guardedClaim(repo, issue, pull, "ready");
+      if (!res.ok) {
+        skipped.push({ number: issue.number, title: issue.title, why: res.why });
+        continue;
+      }
       const claimed = {
         number: issue.number,
         title: issue.title,
-        body: issue.body ?? "",
+        body: res.issue.body ?? "",
         url: issue.html_url,
         milestone: issue.milestone?.title ?? null,
         acc: scope.ids,
@@ -1233,7 +1480,7 @@ async function cmdClaim(repo, { role, milestone, json, dryRun }) {
       .filter((i) => readState(i).state === "review" && !readState(i).hold)
       .map((i) => {
         const pull = findPull(pulls, i);
-        return {
+        return { issue: i, entry: {
           number: i.number,
           title: i.title,
           url: i.html_url,
@@ -1242,15 +1489,17 @@ async function cmdClaim(repo, { role, milestone, json, dryRun }) {
           // 验收方拿到的口径必须是派工那一刻的，不能让它自己去猜
           acc: issueAccIds(i.body),
           head: pull?.head?.sha ?? null,
-        };
+        } };
       })
-      .filter((x) => x.pull)
-      .sort((a, b) => a.number - b.number);
+      .filter(({ entry }) => entry.pull)
+      .sort((a, b) => a.entry.number - b.entry.number);
 
     const queue = [];
-    for (const q of review) {
+    for (const { issue, entry: q } of review) {
+      if (await checkScope(issue, dryRun)) continue;
       const comments = await listComments(repo, q.pull);
-      const verdicts = [...acceptanceVerdictComments(comments, q.head ?? "")];
+      const voided = voidedCommentIds(readFlowRecord(q.number), q.pull);
+      const verdicts = [...acceptanceVerdictComments(comments, q.head ?? "", voided)];
       if (!verdicts.length) queue.push(q);
       for (const { comment, problem } of verdicts) {
         if (!problem) continue;
@@ -1299,15 +1548,31 @@ async function cmdSet(repo, { issue, to, json, force }) {
     process.stderr.write(`⚠ 强制迁移 #${issue}: s:${from} → s:${to}（不在合法迁移表内）\n`);
   }
 
-  const base = `/repos/${repo.owner}/${repo.repo}/issues/${issue}/labels`;
-  for (const name of labels.filter((n) => n.startsWith("s:"))) {
-    try {
-      await api(`${base}/${encodeURIComponent(name)}`, { method: "DELETE" });
-    } catch (err) {
-      if (!/^404 /.test(err.message)) throw err;
+  async function transition(beforeAdd) {
+    const base = `/repos/${repo.full}/issues/${issue}/labels`;
+    for (const name of labels.filter((n) => n.startsWith("s:"))) {
+      try {
+        await api(`${base}/${encodeURIComponent(name)}`, { method: "DELETE" });
+      } catch (err) {
+        if (!/^404 /.test(err.message)) throw err;
+      }
     }
+    beforeAdd?.();
+    await api(base, { method: "POST", body: { labels: [`s:${to}`] } });
   }
-  await api(base, { method: "POST", body: { labels: [`s:${to}`] } });
+  if (to === "doing" || to === "changes") {
+    await withFlowRecord(issue, false, async (record, save) => {
+      const { data: pulls } = await api(`/repos/${repo.full}/pulls`, { params: { state: "open", per_page: "100" } });
+      const pull = findPull(pulls, { number: issue });
+      const comments = pull ? await listComments(repo, pull.number) : [];
+      const guard = await buildGuard(repo, cur.data, pull, comments, record, save, { doing: to === "doing" });
+      if (guard.why) throw new Error(`#${issue} ${guard.why}`);
+      if (to === "doing") await beginDoing(record, save, cur.data, guard.release, transition);
+      else await transition();
+    });
+  } else {
+    await transition();
+  }
   if (json) process.stdout.write(JSON.stringify({ issue: Number(issue), from, to }) + "\n");
   else process.stdout.write(`#${issue} → s:${to}\n`);
   return 0;
@@ -1338,7 +1603,7 @@ const VOID_MARKER = "<!-- agent-verdict-void -->";
  * 问题会把一个没毛病的 PR 顶到 hold:human（#93 就是这么被冻结的）。
  * 作废只能由协调器显式留痕（评论里写 `voids: <评论 id>` 和原因），不靠猜。
  */
-function voidedCommentIds(comments) {
+function legacyVoidIds(comments) {
   const ids = new Set();
   for (const c of comments ?? []) {
     const body = String(c?.body ?? "");
@@ -1348,9 +1613,13 @@ function voidedCommentIds(comments) {
   return ids;
 }
 
+/** GitHub comments are a display of the decision. The local record authorizes it. */
+function voidedCommentIds(record, pull) {
+  return new Set((record.voids ?? []).filter((entry) => entry.pull === Number(pull)).map((entry) => entry.comment));
+}
+
 /** 仍然有效的判定评论（保持传入顺序）。 */
-function effectiveVerdictComments(comments) {
-  const voided = voidedCommentIds(comments);
+function effectiveVerdictComments(comments, voided = new Set()) {
   return (comments ?? []).filter((c) => parseVerdict(c?.body) && !voided.has(String(c.id)));
 }
 
@@ -1481,8 +1750,7 @@ function parseVerdict(body) {
 }
 
 /** 派工要识别有判定意图的坏评论；只有结构化判定能驱动状态迁移。 */
-function* acceptanceVerdictComments(comments, head) {
-  const voided = voidedCommentIds(comments);
+function* acceptanceVerdictComments(comments, head, voided) {
   for (const comment of comments) {
     if (voided.has(String(comment.id))) continue;
     const body = comment.body ?? "";
@@ -1499,8 +1767,8 @@ function* acceptanceVerdictComments(comments, head) {
 }
 
 /** 最新一条带判定的评论。FAIL 之后又 PASS 是合法的，所以必须取最新。 */
-function latestVerdict(comments) {
-  for (const c of effectiveVerdictComments(comments)) {
+function latestVerdict(comments, voided) {
+  for (const c of effectiveVerdictComments(comments, voided)) {
     const v = parseVerdict(c.body);
     if (v) return { ...v, commentId: c.id, url: c.html_url, body: c.body ?? "", createdAt: c.created_at };
   }
@@ -1508,8 +1776,7 @@ function latestVerdict(comments) {
 }
 
 /** 当前 head 最新的判定是已作废的 FAIL 时，返回被作废的评论 ID。 */
-function latestVoidedFailId(comments, head) {
-  const voided = voidedCommentIds(comments);
+function latestVoidedFailId(comments, head, voided = new Set()) {
   if (!voided.size) return null;
   const normalizedHead = head.toLowerCase();
   for (const c of comments) {
@@ -1522,8 +1789,8 @@ function latestVoidedFailId(comments, head) {
 }
 
 /** 最新一条验收 FAIL 评论（返工任务书要引用的就是它）。comments 已按时间倒序。 */
-function latestFail(comments) {
-  for (const c of effectiveVerdictComments(comments)) {
+function latestFail(comments, voided) {
+  for (const c of effectiveVerdictComments(comments, voided)) {
     const v = parseVerdict(c.body);
     if (v?.verdict === "FAIL") {
       return { ...v, commentId: c.id, url: c.html_url, body: c.body ?? "", createdAt: c.created_at };
@@ -1533,14 +1800,56 @@ function latestFail(comments) {
 }
 
 /** 有效质量 FAIL 的条数，用于返工轮次与模型选择。 */
-function effectiveFailCount(comments) {
-  return effectiveVerdictComments(comments)
+function effectiveFailCount(comments, voided) {
+  return effectiveVerdictComments(comments, voided)
     .filter((c) => !c.body.startsWith(MERGE_CONFLICT_MARKER) && parseVerdict(c.body)?.verdict === "FAIL").length;
+}
+
+function reworkFacts(comments, voided) {
+  const fail = latestFail(comments, voided);
+  if (!fail) return { problem: "没有仍然有效的验收 FAIL 评论" };
+  const conflict = fail.body.startsWith(MERGE_CONFLICT_MARKER);
+  const round = effectiveFailCount(comments, voided) || (conflict ? 0 : 1);
+  const capped = !conflict && round >= MAX_ROUNDS;
+  return { fail, round, capped, ...(capped && { problem: `已打回 ${round} 轮（上限 ${MAX_ROUNDS}）` }) };
+}
+
+function repeatedFailure(comments, voided) {
+  const recent = [];
+  for (const comment of effectiveVerdictComments(comments, voided)) {
+    const verdict = parseVerdict(comment.body);
+    if (verdict.verdict !== "FAIL" || comment.body.startsWith(MERGE_CONFLICT_MARKER)) continue;
+    const ids = [...verdict.failed.map((item) => item.id),
+      ...verdict.acceptance.filter((item) => item.status === "fail").map((item) => item.id)];
+    const quality = new Set(ids.filter((id) => id.startsWith("ACC-")));
+    if (!quality.size && ids.length && ids.every((id) => ["ci-check", "scope-check"].includes(id))) continue;
+    recent.push({ comment, quality });
+    if (recent.length === 2) break;
+  }
+  if (recent.length < 2) return null;
+  const ids = [...recent[0].quality].filter((id) => recent[1].quality.has(id)).sort();
+  return ids.length ? { ids, comments: recent.map(({ comment }) => comment) } : null;
+}
+
+function repeatDecision(repo, record, pull, comments) {
+  if (!pull) return {};
+  const repeat = repeatedFailure(comments, voidedCommentIds(record, pull.number));
+  if (!repeat) return {};
+  const pair = repeat.comments.map((comment) => String(comment.id));
+  const key = JSON.stringify([pull.number, pull.head.sha, pair]);
+  const release = record.approaches?.find((entry) => entry.key === key && !entry.usedAt);
+  if (release) return { release };
+  const links = repeat.comments.map((comment) => comment.html_url ?? `https://github.com/${repo.full}/pull/${pull.number}#issuecomment-${comment.id}`);
+  return { key, links, repeat, why: `${repeat.ids.join(", ")} 连续两次验收 FAIL（${links.join("、")}），请登记 new-approach` };
+}
+
+async function postComment(repo, number, body) {
+  return api(`/repos/${repo.full}/issues/${number}/comments`, { method: "POST", body: { body } });
 }
 
 async function listComments(repo, number) {
   const out = [];
-  for (let page = 1; page <= 3; page++) {
+  for (let page = 1; ; page++) {
     const { data } = await api(`/repos/${repo.owner}/${repo.repo}/issues/${number}/comments`, {
       params: { per_page: "100", page: String(page) },
     });
@@ -1548,7 +1857,7 @@ async function listComments(repo, number) {
     if (data.length < 100) break;
   }
   // 新的在前，调用方只看"最新一条判定"
-  return out.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+  return out.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || Number(b.id) - Number(a.id));
 }
 
 async function gateStatus(repo, sha) {
@@ -1559,9 +1868,185 @@ async function gateStatus(repo, sha) {
   for (const run of data.check_runs ?? []) if (!byName.has(run.name)) byName.set(run.name, run);
   const results = REQUIRED_GATES.map((name) => {
     const run = byName.get(name);
-    return { name, status: run?.status ?? null, conclusion: run?.conclusion ?? null };
+    return { name, status: run?.status ?? null, conclusion: run?.conclusion ?? null, run };
   });
   return { ok: results.every((r) => r.status === "completed" && r.conclusion === "success"), results };
+}
+
+const CI_WAIT_MS = 30 * 60 * 1000;
+const CI_REQUEST_MS = 6000;
+const CI_FAILURES = ["failure", "cancelled", "timed_out"];
+
+function checkWorkflowRunId(repo, check) {
+  if (check?.app?.slug !== "github-actions") return null;
+  let url;
+  try { url = new URL(check.details_url); } catch { return null; }
+  const parts = url.pathname.split("/");
+  if (url.origin !== "https://github.com" || parts.slice(1, 3).join("/").toLowerCase() !== repo.full.toLowerCase() ||
+    parts[3] !== "actions" || parts[4] !== "runs" || !/^\d+$/.test(parts[5])) return null;
+  return parts[5];
+}
+
+function currentCiRun(repo, pull, head, run, id) {
+  const name = repo.full.toLowerCase();
+  if (String(run.id) !== id || run.repository?.full_name?.toLowerCase() !== name ||
+    run.head_sha !== head || !/^\.github\/workflows\/ci\.yml(?:@.+)?$/.test(run.path ?? "")) return false;
+  const prs = run.pull_requests ?? [];
+  if (prs.length) return prs.some(({ number }) => number === pull.number);
+  // Push checks may have no PR association. Match this PR's same-repo source ref and full SHA.
+  return run.event === "push" && run.head_repository?.full_name?.toLowerCase() === name &&
+    pull.head?.repo?.full_name?.toLowerCase() === name && run.head_branch === pull.head.ref;
+}
+
+async function acceptanceCi(repo, issue, pull, record, save, { dryRun, notices }) {
+  const head = pull.head.sha;
+  const now = Date.now();
+  const log = (message) => process.stderr.write(`[CI] #${issue.number} PR #${pull.number} ${message}\n`);
+  const ci = record.ci ??= { runs: {}, waits: {} };
+  const { results } = await gateStatus(repo, head);
+  const pending = results.filter((gate) => gate.status !== "completed");
+  for (const { name, status, run } of pending) {
+    const reason = status ?? "缺失";
+    const key = JSON.stringify([pull.number, head, name]);
+    const wait = ci.waits[key] ??= { since: Date.parse(run?.started_at) || now };
+    const body = `#${issue.number} ${name}：${reason}，跳过验收`;
+    log(`${name}：${reason}，跳过验收`);
+    if (now - wait.since >= CI_WAIT_MS && !wait.notified && !dryRun) {
+      wait.notified = true;
+      notices.push(`${body}（已等 30 分钟）`);
+    }
+  }
+  if (pending.length) {
+    save();
+    return false;
+  }
+
+  const failures = new Map();
+  for (const gate of results.filter(({ conclusion }) => CI_FAILURES.includes(conclusion))) {
+    log(`${gate.name}：${gate.conclusion}`);
+    const id = checkWorkflowRunId(repo, gate.run);
+    if (!id) continue;
+    if (!failures.has(id)) failures.set(id, []);
+    failures.get(id).push(gate.name);
+  }
+  for (const [id, entry] of Object.entries(ci.runs)) {
+    if (entry.pull === pull.number && entry.head === head && ["sending", "accepted", "failed", "blocked"].includes(entry.status) && !failures.has(id)) {
+      failures.set(id, entry.checks);
+    }
+  }
+
+  let ready = true;
+  for (const [id, checks] of failures) {
+    const names = checks.join("、");
+    const path = `/repos/${repo.full}/actions/runs/${id}`;
+    const getRun = async () => (await api(path, { timeout: CI_REQUEST_MS })).data;
+    const run = await getRun();
+    if (!currentCiRun(repo, pull, head, run, id)) {
+      log(`${names}：run ${id} 不属于当前 PR/head 的 ci.yml`);
+      continue;
+    }
+    const entry = ci.runs[id] ??= { pull: pull.number, head, checks, failures: 0 };
+    if (run.run_attempt > 1 && entry.status !== "finished") {
+      entry.status = run.status === "completed" ? "finished" : "accepted";
+      save();
+    }
+    if (run.status !== "completed") {
+      log(`${names}：run ${id} attempt ${run.run_attempt} ${run.status}，等待完成`);
+      ready = false;
+      continue;
+    }
+    if (run.run_attempt !== 1 || entry.status === "finished") continue;
+    ready = false;
+    if (["sending", "accepted"].includes(entry.status)) {
+      log(`${names}：等待 run ${id} 的重跑 attempt 更新`);
+      if (!entry.notified && now - entry.requestedAt >= CI_WAIT_MS && !dryRun) {
+        entry.notified = true;
+        save();
+        notices.push(`#${issue.number} ${names}：重跑 run ${id} 已等 30 分钟，attempt 仍未更新`);
+      }
+      continue;
+    }
+    if (entry.failures < 3 && !dryRun) {
+      const { data: current } = await api(`/repos/${repo.full}/pulls/${pull.number}`, { timeout: CI_REQUEST_MS });
+      if (current.state !== "open" || current.head?.sha !== head) {
+        log(`${names}：PR head 已变更，跳过重跑`);
+        return false;
+      }
+      const latest = await getRun();
+      if (!currentCiRun(repo, current, head, latest, id) || latest.run_attempt !== 1 || latest.status !== "completed") {
+        log(`${names}：run ${id} 状态已变更，下轮核对`);
+        continue;
+      }
+      entry.status = "sending";
+      entry.requestedAt = now;
+      save();
+      let requestError;
+      try {
+        await api(`${path}/rerun-failed-jobs`, { method: "POST", timeout: CI_REQUEST_MS });
+      } catch (err) {
+        requestError = err;
+      }
+      if (!requestError) {
+        entry.status = "accepted";
+        save();
+        log(`${names}：已请求重跑 run ${id} 的失败部分`);
+      } else {
+        entry.status = "failed";
+        entry.failures++;
+        save();
+        log(`${names}：run ${id} 重跑请求第 ${entry.failures} 次出错（${requestError.message.split("\n")[0]}）`);
+        const after = await getRun();
+        if (!currentCiRun(repo, current, head, after, id)) continue;
+        if (after.run_attempt > 1) {
+          entry.status = "accepted";
+          entry.failures = 0;
+          save();
+          continue;
+        }
+      }
+    }
+    if (entry.failures >= 3 && !dryRun) {
+      await addHumanHold(repo, issue.number);
+      if (entry.status !== "blocked") {
+        entry.status = "blocked";
+        save();
+        notices.push(`#${issue.number} ${names}：run ${id} 连续 3 轮重跑请求失败，已加 hold:human`);
+      }
+      log(`${names}：停止自动重跑 run ${id}，等待协调器`);
+      return false;
+    }
+  }
+  return ready;
+}
+
+async function cmdAcceptCheck(repo, { issue: number, pull: pullNumber, head, dryRun }) {
+  if (!/^\d+$/.test(number ?? "") || !/^\d+$/.test(pullNumber ?? "") || !/^[a-f0-9]{40}$/i.test(head ?? "")) {
+    throw new Error("accept-check 需要 --issue、--pull 和完整的 --head");
+  }
+  const notices = [];
+  let acc = [];
+  const ready = await withFlowRecord(number, dryRun, async (record, save) => {
+    const [{ data: issue }, { data: pull }] = await Promise.all([
+      api(`/repos/${repo.full}/issues/${number}`),
+      api(`/repos/${repo.full}/pulls/${pullNumber}`),
+    ]);
+    const { state, hold } = readState(issue);
+    if (state !== "review" || hold || pull.state !== "open" || pull.head?.sha !== head || !findPull([pull], issue)) {
+      process.stderr.write(`[CI] #${number} PR #${pullNumber}：工单状态或 PR head 已变更，跳过验收\n`);
+      return false;
+    }
+    if (scopeProblem(issue, record, save)) return false;
+    acc = issueAccIds(issue.body);
+    const comments = await listComments(repo, pullNumber);
+    const voided = voidedCommentIds(record, pullNumber);
+    if ([...acceptanceVerdictComments(comments, head, voided)].length) {
+      process.stderr.write(`[CI] #${number} PR #${pullNumber}：当前 head 已有判定评论，跳过验收\n`);
+      return false;
+    }
+    return acceptanceCi(repo, issue, pull, record, save, { dryRun, notices });
+  });
+  process.stdout.write(JSON.stringify({ ready, notices, acc }) + "\n");
+  return 0;
 }
 
 async function replaceState(repo, number, to, { from } = {}) {
@@ -1624,7 +2109,7 @@ async function cmdReject(repo, opts) {
     throw new Error(
       `--item ${item} 不在 docs/design/ACCEPTANCE.md 里。\n` +
       `  如果这是原口径内的条目，请用正确的 ACC id；\n` +
-      `  如果这是新发现的问题，用 --item manual-review --reason "<一句话>"，并把口径补进原 issue。`,
+      `  如果这是新发现且超出口径的问题，请另开单。`,
     );
   }
   if (item === "manual-review" && !reason) throw new Error("--item manual-review 需要 --reason 说明观察到什么");
@@ -1634,7 +2119,7 @@ async function cmdReject(repo, opts) {
   if (reproList.length === 0) throw new Error("reject 需要至少一个 --repro：怎么复现");
 
   const comments = await listComments(repo, pull.number);
-  const round = effectiveFailCount(comments) + 1;
+  const round = effectiveFailCount(comments, voidedCommentIds(readFlowRecord(number), pull.number)) + 1;
   const q = (s) => JSON.stringify(String(s)); // YAML 接受 JSON 风格的带引号字符串
 
   const yaml = [
@@ -1719,8 +2204,13 @@ async function cmdReject(repo, opts) {
  * 返工轮次；issue 回到 s:review 等重新验收；该 issue 的验收锁清掉，下一轮 cycle 能重派。
  * `--unhold` 同时解除因为轮次到顶而加的 hold:human（必须显式给，冻结默认不动）。
  */
-async function cmdVoid(repo, { issue: number, reason, unhold, dryRun, json }) {
-  if (!reason) throw new Error("void 需要 --reason：为什么这条 FAIL 与代码无关");
+async function cmdVoid(repo, options) {
+  return withFlowRecord(options.issue, options.dryRun, (record, save) => voidVerdict(repo, options, record, save));
+}
+
+async function voidVerdict(repo, { issue: number, comment, reason, unhold, dryRun, json }, record, save) {
+  if (!reason?.trim()) throw new Error("void 需要 --reason：为什么这条 FAIL 与代码无关");
+  if (comment && !/^\d+$/.test(comment)) throw new Error("void --comment 需要评论编号");
   const { data: issue } = await api(`/repos/${repo.owner}/${repo.repo}/issues/${number}`);
   const { state, hold } = readState(issue);
   if (hold && !unhold) throw new Error(`#${number} 有 hold:human；确认要解冻请加 --unhold`);
@@ -1730,8 +2220,9 @@ async function cmdVoid(repo, { issue: number, reason, unhold, dryRun, json }) {
   const pull = findPull(allPulls, issue);
   if (!pull) throw new Error(`#${number} 找不到打开的 PR，没有可作废的判定`);
   const comments = await listComments(repo, pull.number);
-  const latest = latestVerdict(comments);
-  if (!latest) throw new Error(`PR #${pull.number} 没有仍然有效的验收判定`);
+  const voided = voidedCommentIds(record, pull.number);
+  const latest = latestVerdict(comment ? comments.filter(({ id }) => String(id) === comment) : comments, voided);
+  if (!latest) throw new Error(`PR #${pull.number} 没有指定的有效验收判定`);
   if (latest.verdict !== "FAIL") throw new Error(`PR #${pull.number} 最新有效判定是 ${latest.verdict}，只能作废 FAIL`);
 
   const body = [
@@ -1752,7 +2243,9 @@ async function cmdVoid(repo, { issue: number, reason, unhold, dryRun, json }) {
     return 0;
   }
 
-  await api(`/repos/${repo.owner}/${repo.repo}/issues/${pull.number}/comments`, { method: "POST", body: { body } });
+  await postComment(repo, pull.number, body);
+  (record.voids ??= []).push({ pull: pull.number, comment: String(latest.commentId), reason, at: new Date().toISOString() });
+  save();
   if (hold && unhold) {
     try {
       await api(`/repos/${repo.owner}/${repo.repo}/issues/${number}/labels/${encodeURIComponent("hold:human")}`, { method: "DELETE" });
@@ -1766,6 +2259,90 @@ async function cmdVoid(repo, { issue: number, reason, unhold, dryRun, json }) {
     `#${number} 的 FAIL（评论 ${latest.commentId}）已作废 → s:review${hold && unhold ? "，已解除 hold:human" : ""}；清掉验收锁 ${locks.length} 个\n`,
   );
   return 0;
+}
+
+async function cmdNewApproach(repo, { issue: number, cause, approach }) {
+  if (!cause?.trim() || !approach?.trim()) throw new Error("new-approach 需要非空的 --cause 和 --approach");
+  await withFlowRecord(number, false, async (record, save) => {
+    const { data: pulls } = await api(`/repos/${repo.full}/pulls`, { params: { state: "open", per_page: "100" } });
+    const pull = findPull(pulls, { number });
+    if (!pull) throw new Error(`#${number} 找不到对应的打开 PR`);
+    const comments = await listComments(repo, pull.number);
+    const decision = repeatDecision(repo, record, pull, comments);
+    if (decision.release) throw new Error(`#${number} 已有未使用的新做法登记`);
+    if (!decision.repeat) throw new Error(`#${number} 没有同一条口径连续两次失败的记录`);
+    if (record.approaches?.some((entry) => entry.key === decision.key && entry.cause === cause.trim() && entry.approach === approach.trim())) {
+      throw new Error(`#${number} 本次失败已用过同一个新做法`);
+    }
+    const { data: current } = await api(`/repos/${repo.full}/pulls/${pull.number}`);
+    if (current.state !== "open" || current.head?.sha !== pull.head.sha) throw new Error("PR 状态或 head 已变更，请重新核对");
+    (record.approaches ??= []).push({
+      key: decision.key, issue: Number(number), pull: pull.number, head: pull.head.sha,
+      comments: decision.repeat.comments.map(({ id }) => String(id)),
+      cause: cause.trim(), approach: approach.trim(), at: new Date().toISOString(),
+    });
+    save();
+    await postComment(repo, number, [
+      "## 协调器裁定",
+      `#${number} / PR #${pull.number} / head \`${pull.head.sha}\` 一次返工登记`,
+      `两次 FAIL：${decision.links.join("、")}`,
+      `根因：${cause.trim()}`,
+      `新做法：${approach.trim()}`,
+    ].join("\n\n"));
+  });
+  process.stdout.write(`#${number} 已记录新做法，允许一次返工；如已冻结，请由协调器核对后解除 hold:human 并恢复派工状态。\n`);
+  return 0;
+}
+
+async function cmdScopeAccept(repo, { issue: number, reason }) {
+  if (!reason?.trim()) throw new Error("scope-accept 需要非空的 --reason");
+  await withFlowRecord(number, false, async (record, save) => {
+    if (!record.baseline) throw new Error(`#${number} 缺少口径基线，请核对本机流程记录`);
+    const { data: issue } = await api(`/repos/${repo.full}/issues/${number}`);
+    const { current, added, removed } = scopeDiff(issue, record);
+    if (!added.length && !removed.length) throw new Error(`#${number} 没有口径差异`);
+    const at = new Date().toISOString();
+    (record.scopeChanges ??= []).push({ previous: record.baseline.ids, current, added, removed, reason: reason.trim(), at });
+    record.baseline = { ids: current, source: "scope-accept", at };
+    save();
+    await postComment(repo, number, `## 协调器裁定\n\n口径调整：新增 ${added.join("、") || "无"}，删除 ${removed.join("、") || "无"}。\n\n理由：${reason.trim()}`);
+  });
+  process.stdout.write(`#${number} 已记录口径调整\n`);
+  return 0;
+}
+
+async function cmdScopeInit(repo) {
+  return withFlowRecord("scope-init", false, async (marker, finish) => {
+    if (marker.completedAt) throw new Error("scope-init 已完成过一次");
+    const { issues, pulls } = await loadBoard(repo, { allPages: true });
+    let baselines = 0;
+    let voids = 0;
+    for (const issue of issues) {
+      const inFlight = IN_FLIGHT_STATES.includes(readState(issue).state);
+      const pull = findPull(pulls, issue);
+      if (!inFlight && !pull) continue;
+      await withFlowRecord(issue.number, false, async (record, save) => {
+        if (inFlight && !record.baseline) {
+          record.baseline = { ids: issueAccIds(issue.body).sort(), source: "升级前在途", at: new Date().toISOString() };
+          baselines++;
+        }
+        if (pull) {
+          const comments = await listComments(repo, pull.number);
+          const known = voidedCommentIds(record, pull.number);
+          for (const comment of legacyVoidIds(comments)) {
+            if (known.has(comment)) continue;
+            (record.voids ??= []).push({ pull: pull.number, comment, reason: "升级前作废评论", at: new Date().toISOString() });
+            voids++;
+          }
+        }
+        save();
+      });
+    }
+    marker.completedAt = new Date().toISOString();
+    finish();
+    process.stdout.write(`scope-init 已补记 ${baselines} 份口径基线和 ${voids} 条历史作废\n`);
+    return 0;
+  });
 }
 
 /** 旧 cycle.sh 的验收锁（cycle.sh 已删，void 仍清理残留）：<LOCK_DIR>/accept-<issue>-<sha8>.lock（目录）。 */
@@ -1851,13 +2428,20 @@ async function cmdMerge(repo, { issue: number, pending, dryRun, json }) {
     const problems = [];
     const { state, hold } = readState(issue);
     if (hold) problems.push("有 hold:human");
+    if (IN_FLIGHT_STATES.includes(state)) {
+      const scope = await checkScope(issue, dryRun);
+      if (scope) {
+        results.push({ issue: issue.number, merged: false, problems: [scope], scopeBaseline: true });
+        continue;
+      }
+    }
 
     const pull = findPull(board.pulls, issue);
 
     let verdict = null;
     if (pull) {
       const comments = await listComments(repo, pull.number);
-      verdict = latestVerdict(comments);
+      verdict = latestVerdict(comments, voidedCommentIds(readFlowRecord(issue.number), pull.number));
     }
 
     const headOk = verdict?.headSha && pull?.head.sha.startsWith(verdict.headSha);
@@ -1990,6 +2574,7 @@ async function cmdMerge(repo, { issue: number, pending, dryRun, json }) {
     process.stdout.write("没有待合并的 issue\n");
   } else {
     for (const r of results) {
+      if (pending && r.scopeBaseline) continue; // 口径差异由 scopeProblem 去重写日志。
       if (r.merged) process.stdout.write(`✓ 合并 #${r.issue}（PR #${r.pull} → ${(r.mergeSha ?? "").slice(0, 7)}）\n`);
       else if (r.handback) process.stdout.write(`↩ #${r.issue} 已打回 s:changes（PR #${r.pull}，按评论在原分支处理）\n`);
       else if (r.dryRun) process.stdout.write(`· [dry-run] 会合并 #${r.issue}（PR #${r.pull}，head ${String(r.head).slice(0, 7)}）\n`);
@@ -2059,12 +2644,17 @@ async function main(argv) {
             顺序：prio:high 在前，其余按 issue 号；依赖未完成/口径查不到/缺 ACC-arch-09 的跳过并列出原因。
             --dry-run                    只说会放行谁，不改 label
 
-  void      作废最新一条验收 FAIL（环境/账号/外部原因，与代码无关）：不计轮次、不打回，
+  void      作废一条验收 FAIL（环境/账号/外部原因，与代码无关）：不计轮次、不打回，
             issue 回 s:review 并清掉验收锁，下一轮重新验收。
             --issue <n>
             --reason "..."               必填：为什么与代码无关
+            --comment <编号>             默认作废最新有效的判定
             --unhold                     同时解除 hold:human（轮次到顶被冻结时用）
             --dry-run
+
+  new-approach --issue <n> --cause "..." --approach "..."   登记一次返工放行
+  scope-accept --issue <n> --reason "..."                 批准并记录口径基线修改
+  scope-init                                              一次性补记升级前在途基线及作废
 
   merge     脚本合并：verdict=PASS + head_sha 对齐 + ACC 逐条覆盖 + 五门禁全绿。
             --issue <n>                  合这一个
@@ -2139,15 +2729,22 @@ async function main(argv) {
     return res?.blocked ? 1 : 0;
   }
 
-  if (cmd === "void") {
+  if (["void", "new-approach", "scope-accept", "scope-init"].includes(cmd)) {
     const issue = arg("--issue");
-    if (!issue) {
-      process.stderr.write("void 需要 --issue <n>\n");
-      return 1;
-    }
+    if (cmd !== "scope-init" && !/^\d+$/.test(issue ?? "")) throw new Error(`${cmd} 需要 --issue <n>`);
+    requireCoordinatorWorktree();
     const repo = resolveRepo();
     TOKEN = resolveToken();
-    return cmdVoid(repo, { issue, reason: arg("--reason"), unhold: argv.includes("--unhold"), dryRun, json });
+    if (cmd === "scope-init") return cmdScopeInit(repo);
+    if (cmd === "scope-accept") return cmdScopeAccept(repo, { issue, reason: arg("--reason") });
+    if (cmd === "new-approach") return cmdNewApproach(repo, { issue, cause: arg("--cause"), approach: arg("--approach") });
+    return cmdVoid(repo, { issue, comment: arg("--comment"), reason: arg("--reason"), unhold: argv.includes("--unhold"), dryRun, json });
+  }
+
+  if (cmd === "accept-check") {
+    const repo = resolveRepo();
+    TOKEN = resolveToken();
+    return cmdAcceptCheck(repo, { issue: arg("--issue"), pull: arg("--pull"), head: arg("--head"), dryRun });
   }
 
   if (cmd === "merge") {
@@ -2163,7 +2760,7 @@ async function main(argv) {
   }
 
   if (cmd !== "tick") {
-    process.stderr.write(`未知命令：${cmd}（支持 tick / claim / set / release-queued / reject / void / merge）\n`);
+    process.stderr.write(`未知命令：${cmd}（见 agentctl --help）\n`);
     return 1;
   }
 
@@ -2245,6 +2842,7 @@ export {
   queueOrder,
   decide,
   voidedCommentIds,
+  readFlowRecord,
   effectiveVerdictComments,
   effectiveFailCount,
   latestVerdict,

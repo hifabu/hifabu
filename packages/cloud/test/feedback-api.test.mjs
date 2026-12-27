@@ -99,7 +99,7 @@ async function service(t, initialVersion = feedbackPolicyVersion, quotas = {}) {
 
 test("ACC-userfb-api-01 云端命令从注册表派生，CLI 与 HTTP 回执、错误和身份一致", async (t) => {
   const s = await service(t);
-  assert.equal(CLOUD_COMMANDS.filter(({ name }) => name.startsWith("feedback.")).length, 13);
+  assert.equal(CLOUD_COMMANDS.filter(({ name }) => name.startsWith("feedback.")).length, 15);
   const { data, err, code } = await s.cli(["submit"], s.maker, draft("request"));
   assert.equal(code, 0, err);
   const { id } = data;
@@ -141,6 +141,8 @@ test("ACC-userfb-api-01 云端命令从注册表派生，CLI 与 HTTP 回执、�
       ["feedback.admin.ask", { id, revision: 1, body: "演示提问" }],
       ["feedback.admin.move", { id, revision: 1, status: "in_progress" }],
       ["feedback.admin.undo", { id, revision: 1, reason: "演示纠错" }],
+      ["feedback.admin.return", { id, revision: 1 }],
+      ["feedback.admin.note", { id, revision: 1, evidence: { basis: "演示依据" } }],
     ]) {
       await assert.rejects(s.call(name, args, identity), { status: 403, code: "forbidden" });
     }
@@ -400,13 +402,13 @@ test("ACC-userfb-api-01 并发改进度、发布证据、撤销和删除各留�
   const s = await service(t);
   const { id } = await s.submit("release");
   await assert.rejects(s.call("feedback.admin.ask", { id, revision: 1, body: " " }, s.owner), { code: "feedback_invalid" });
-  await assert.rejects(s.move(id, 1, "scheduled"), { code: "feedback_evidence_required", field: "basis" });
   const asked = await s.ask(id, 1);
   const twoMoves = await Promise.allSettled([
-    s.move(id, asked.revision, "scheduled", { basis: "演示内部依据" }),
-    s.move(id, asked.revision, "scheduled", { basis: "演示内部依据" }),
+    s.move(id, asked.revision, "scheduled"),
+    s.move(id, asked.revision, "scheduled"),
   ]);
   assert.equal(twoMoves.filter(({ status }) => status === "fulfilled").length, 1);
+  assert.equal(twoMoves.find(({ status }) => status === "fulfilled").value.status, "scheduled");
   assert.equal(twoMoves.find(({ status }) => status === "rejected").reason.code, "feedback_state_conflict");
   await assert.rejects(s.call("feedback.reply", { ...draft("late"), id, revision: asked.revision, round: asked.round }),
     { code: "feedback_state_conflict" });
@@ -453,6 +455,42 @@ test("ACC-userfb-api-01 并发改进度、发布证据、撤销和删除各留�
   const logs = readdirSync(logDir).map((name) => readFileSync(join(logDir, name), "utf8")).join("");
   assert.match(logs, /"event":"feedback.write.failed".*"error_code":"feedback_state_conflict"/);
   assert.doesNotMatch(logs, /演示反馈|演示内部依据|演示发布纠错|owner@example\.test/);
+});
+
+test("ACC-userfb-board-03 / ACC-userfb-board-06 CLI 放回并撤销，补写经过保留前后依据", async (t) => {
+  const s = await service(t);
+  const { id } = await s.submit("return-and-note");
+  const asked = await s.ask(id, 1);
+  const scheduled = await s.move(id, asked.revision, "scheduled", { basis: "演示原依据" });
+  const doing = await s.move(id, scheduled.revision, "in_progress");
+  const evidence = { basis: "演示新依据" };
+  const note = await s.cli(["admin", "note"], s.owner, { id, revision: doing.revision, evidence });
+  assert.equal(note.code, 0, JSON.stringify(note));
+  assert.equal(note.data.status, "in_progress");
+  assert.equal(note.data.expiresAt, doing.expiresAt);
+  const entry = (await s.show(id)).events.at(-1);
+  assert.equal(entry.kind, "note");
+  assert.deepEqual(entry.previousEvidence, { basis: "演示原依据" });
+  assert.deepEqual(entry.evidence, evidence);
+  assert.doesNotMatch(JSON.stringify(await s.call("feedback.show", { id })), /演示[原新]依据/);
+  await assert.rejects(s.call("feedback.admin.note", { id, revision: doing.revision, evidence }, s.owner),
+    { code: "feedback_state_conflict" });
+  await assert.rejects(s.call("feedback.admin.return", { id, revision: doing.revision }, s.owner),
+    { code: "feedback_state_conflict" });
+
+  const returned = await s.cli(["admin", "return"], s.owner, { id, revision: note.data.revision });
+  assert.equal(returned.code, 0, JSON.stringify(returned));
+  assert.equal(returned.data.status, "needs_info");
+  const undone = await s.call("feedback.admin.undo", { id, revision: returned.data.revision }, s.owner);
+  assert.equal(undone.status, "in_progress");
+  assert.deepEqual((await s.show(id)).evidence, evidence);
+
+  const declined = await s.move(id, undone.revision, "declined");
+  assert.equal((await s.call("feedback.show", { id }, s.maker)).declineReason,
+    `这次先不做，谢谢你提出来。以后情况有变，在 Claude 里再提一条，写上 ${id}。`);
+  const reason = "演示暂不做原因";
+  await s.call("feedback.admin.note", { id, revision: declined.revision, evidence: { reason } }, s.owner);
+  assert.equal((await s.call("feedback.show", { id })).declineReason, reason);
 });
 
 test("ACC-userfb-api-02 隐私版本默认关闭，关停后仍可查看撤回删除和到期清理", async (t) => {

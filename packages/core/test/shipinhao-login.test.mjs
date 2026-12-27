@@ -30,7 +30,7 @@ before(() => core.migrate());
 function account(platform = "shipinhao") {
   const k = ++seq;
   const group = store.addGroup({ name: `视频号组 ${k}` });
-  return { groupId: group.id, id: store.addAccount({ platform, handle: `@sph${k}`, groupId: group.id }).id };
+  return { groupId: group.id, id: store.addAccount({ platform, handle: `@sph${k}`, groupId: group.id, credentialRef: `test/sph-${k}` }).id };
 }
 const stubAdapter = (state) => [{ platform: "shipinhao", adapter: { check: async () => (typeof state === "function" ? state() : state) } }];
 const checkAt = (id, adapters, at) => checkAccount(adapters, id, { now: () => at });
@@ -203,7 +203,7 @@ test("ACC-shipinhao-05 每天检查的钟点可以改（默认 08:00），改了
 test("ACC-shipinhao-05 确认视频号平台稿时查一次登录；脚本里没有固定间隔的视频号定时任务", async () => {
   const k = ++seq;
   const group = store.addGroup({ name: `确认视频号 ${k}` });
-  const acc = store.addAccount({ platform: "shipinhao", handle: `@c${k}`, groupId: group.id }).id;
+  const acc = store.addAccount({ platform: "shipinhao", handle: `@c${k}`, groupId: group.id, credentialRef: `test/sph-${k}` }).id;
   const work = store.createWork({ title: `作品 ${k}`, assetPath: "/tmp/a.mp4" });
   const pub = store.createPublish({ timeSource: "user", workId: work.id, accountId: acc, scheduledAt: Date.now() + 5 * H });
   const preflight = ({ publishId }) => { if (publishId === pub.id && globalThis.__bad) throw new AdapterError("asset_invalid", "视频号短标题「x」超过 16 字（空格也算，现在是 20 字）：改短后再确认"); };
@@ -236,7 +236,7 @@ test("ACC-shipinhao-05 计划发布前 2 小时额外查一次：只查一次，
   db().prepare("UPDATE publish SET state = 'canceled' WHERE state = 'queued'").run(); // 前面的测试留下的排期不参与
   const k = ++seq;
   const group = store.addGroup({ name: `发布前 ${k}` });
-  const acc = store.addAccount({ platform: "shipinhao", handle: `@p${k}`, groupId: group.id }).id;
+  const acc = store.addAccount({ platform: "shipinhao", handle: `@p${k}`, groupId: group.id, credentialRef: `test/sph-${k}` }).id;
   const work = store.createWork({ title: `作品 ${k}`, assetPath: "/tmp/a.mp4" });
   const at = T0 + 6 * H; // 15:00 发
   const pub = store.createPublish({ timeSource: "user", workId: work.id, accountId: acc, scheduledAt: at });

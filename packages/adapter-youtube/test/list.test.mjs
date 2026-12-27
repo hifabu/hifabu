@@ -135,6 +135,21 @@ test("ACC-data-03 YouTube list：配额用完记下暂停，暂停期内不联�
   assert.equal(mock.state.requests.length, 0);
 });
 
+test("ACC-login-alert-02 列表 401 续期后使用新令牌，失败的读取和重读分别扣账", async () => {
+  const ref = credentialRefFor("a1");
+  mock.state.refreshTokens.add("rt_list");
+  writeTokens(ref, { access_token: "revoked", refresh_token: "rt_list", expires_at: Date.now() + 3600e3,
+    scope: ALL_SCOPES.join(" ") });
+  const result = await deep({ pageBudget: 1 });
+  assert.equal(result.pages, 1);
+  const [first, retry] = mock.state.requests.filter(({ path }) => path === "/youtube/v3/channels");
+  assert.equal(first.headers.authorization, "Bearer revoked");
+  assert.equal(retry.headers.authorization, `Bearer ${mock.state.accessToken}`);
+  assert.deepEqual(first.query, retry.query);
+  assert.equal(mock.state.requests.filter(({ path }) => path === "/token").length, 1);
+  assert.equal(quota.usage(mock.state.clientId).units, 4, "channels × 2、playlistItems、videos");
+});
+
 test("ACC-data-03 YouTube list：没有授权抛 auth", async () => {
   db().prepare("UPDATE account SET credential_ref = NULL").run();
   await assert.rejects(deep(), (err) => err.code === "auth");

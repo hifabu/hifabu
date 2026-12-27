@@ -6,13 +6,13 @@
 //   · 429 / 5xx / 网络错误 / 403 rateLimitExceeded → 指数退避重试（1s、2s、4s、8s）；用尽 → quota / unknown（队列会晚点再试）
 //   · 403 quotaExceeded（每日配额用完）           → QuotaExceededError：**立即停下、不重试**，项目暂停到太平洋时间次日零点
 //   · uploadLimitExceeded                          → platform_reject（频道今天传得太多），不重试
-//   · 401 / 令牌被撤销 / 缺权限                    → auth（转「需要重新登录」）
+//   · 单次 401 / 缺权限                            → platform_reject（由只读调用方核实是否过期）
 //   · 其余 4xx                                     → platform_reject，带 Google 返回的原因
 
 import { readEnv } from "../../core/src/env.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { proxiedFetch } from "./proxy.mjs";
-import { apiBase, tokenBase } from "./settings.mjs";
+import { apiBase, applicationCredentialError, tokenBase } from "./settings.mjs";
 
 const REASON_HUMAN = {
   uploadLimitExceeded: "这个 YouTube 频道今天上传的视频数到上限了（uploadLimitExceeded）：这条没有发出去，也不会自动重试；过一天再发，或在 YouTube Studio 里手动传",
@@ -25,7 +25,7 @@ const REASON_HUMAN = {
   invalidCategoryId: "类目 id 不合规（invalidCategoryId）：改平台稿里的类目后再发",
   invalidPublishAt: "预约发布时间不合规（invalidPublishAt）：改时间后再发",
 };
-const AUTH_REASONS = new Set(["authError", "invalidCredentials", "unauthorized", "insufficientPermissions", "authorizationRequired", "invalid_grant", "invalid_token"]);
+
 const QUOTA_REASONS = new Set(["quotaExceeded", "dailyLimitExceeded"]);
 const RATE_REASONS = new Set(["rateLimitExceeded", "userRateLimitExceeded"]);
 
@@ -42,7 +42,8 @@ export class QuotaExceededError extends AdapterError {
 export function errorInfo(body) {
   const e = body?.error;
   if (typeof e === "string") return { reason: e, message: body.error_description ?? "" }; // OAuth 端点：{ error, error_description }
-  return { reason: e?.errors?.[0]?.reason ?? e?.status ?? null, message: e?.message ?? body?._raw ?? "" };
+  const missingScope = Array.isArray(e?.details) && e.details.some((detail) => detail?.reason === "ACCESS_TOKEN_SCOPE_INSUFFICIENT");
+  return { reason: missingScope ? "insufficientPermissions" : e?.errors?.[0]?.reason ?? e?.status ?? null, message: e?.message ?? body?._raw ?? "" };
 }
 
 /** HTTP 状态 + 错误体 → AdapterError（QuotaExceededError 的 pause 由调用方补上，这里不知道账号与项目）。 */
@@ -51,14 +52,20 @@ export function classifyError(status, body) {
   const detail = [reason, message].filter(Boolean).join("：").slice(0, 300);
   if (QUOTA_REASONS.has(reason)) return new QuotaExceededError(`YouTube 今天的接口配额用完了（${reason}）：已停下，不会重试；配额在太平洋时间每天零点重置，到点后再发`, null);
   if (REASON_HUMAN[reason]) {
-    const err = new AdapterError(reason === "insufficientPermissions" ? "auth" : "platform_reject", REASON_HUMAN[reason]);
+    const err = new AdapterError("platform_reject", REASON_HUMAN[reason]);
     err.platformCode = reason;
     return err;
   }
-  if (reason === "invalid_client") return new AdapterError("platform_reject", `Google 不认这个应用凭证（invalid_client）：到系统页重新填 client id 和 client secret`);
-  if (status === 401 || AUTH_REASONS.has(reason)) return new AdapterError("auth", `YouTube 授权失效（${detail || status}）：到系统页重新授权`);
   if (status === 429 || RATE_REASONS.has(reason)) return new AdapterError("quota", `YouTube 限流（${detail || status}）`);
   if (status >= 500) return new AdapterError("unknown", `YouTube 服务端出错（HTTP ${status}${detail ? `，${detail}` : ""}）`);
+  if (["invalid_client", "unauthorized_client"].includes(reason)) {
+    return applicationCredentialError(reason, "Google 拒绝了 YouTube 应用凭证：到系统页核对并重新填写 client id 和 client secret");
+  }
+  if (status === 401) {
+    return Object.assign(new AdapterError("platform_reject", "YouTube 拒绝了当前访问令牌：到系统页检查授权"), {
+      platformCode: "youtube_http_401", httpStatus: 401,
+    });
+  }
   const err = new AdapterError("platform_reject", `YouTube 拒绝了这次请求（HTTP ${status}${detail ? `，${detail}` : ""}）`);
   err.platformCode = reason ?? `http_${status}`;
   return err;
@@ -93,14 +100,16 @@ export async function readJson(res) {
   }
 }
 
-const retryable = (status, body) => status === 429 || status >= 500 || RATE_REASONS.has(errorInfo(body).reason);
+const retryable = (status, body) => status === 429 || status >= 500 || (status !== 401 && RATE_REASONS.has(errorInfo(body).reason));
 
 /**
  * fetch + 指数退避：429、5xx、rateLimitExceeded 和网络层错误重试 MAX_RETRIES 次；
  * quotaExceeded、4xx 不重试，原样交给调用方。返回 { res, body }（body 已读成 JSON）。
  */
-export async function requestJson(url, init = {}, { signal, sleep = defaultSleep, label = "YouTube" } = {}) {
+export async function requestJson(url, init = {}, { signal, sleep = defaultSleep, label = "YouTube", beforeRequest } = {}) {
   for (let attempt = 0; ; attempt++) {
+    if (signal?.aborted) throw new AdapterError("timeout", "YouTube 请求已中止");
+    beforeRequest?.();
     let res;
     let body;
     try {
@@ -123,7 +132,7 @@ export async function requestJson(url, init = {}, { signal, sleep = defaultSleep
 }
 
 /** 调 Data API（/youtube/v3 下的路径）：成功返回 JSON，失败抛归类后的 AdapterError。 */
-export async function callApi(path, { method = "GET", token, json, query, signal, sleep, base = apiBase() + "/youtube/v3" } = {}) {
+export async function callApi(path, { method = "GET", token, json, query, signal, sleep, beforeRequest, base = apiBase() + "/youtube/v3" } = {}) {
   const url = new URL(base + path);
   for (const [k, v] of Object.entries(query ?? {})) url.searchParams.set(k, v);
   const { res, body } = await requestJson(
@@ -133,7 +142,7 @@ export async function callApi(path, { method = "GET", token, json, query, signal
       headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(json ? { "Content-Type": "application/json; charset=UTF-8" } : {}) },
       ...(json ? { body: JSON.stringify(json) } : {}),
     },
-    { signal, sleep },
+    { signal, sleep, beforeRequest },
   );
   if (res.ok) return body;
   throw classifyError(res.status, body);
@@ -146,6 +155,11 @@ export async function callToken(form, { signal, sleep } = {}) {
     { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(form).toString() },
     { signal, sleep, label: "Google 授权服务" },
   );
-  if (res.ok && body.access_token) return body;
+  if (res.ok && body?.access_token) return body;
+  if (res.status >= 400 && res.status < 500 && res.status !== 429 && body?.error === "invalid_grant") {
+    throw Object.assign(new AdapterError("auth", "Google 已撤销这次授权，或授权已过期：到系统页重新授权"), {
+      platformCode: "invalid_grant",
+    });
+  }
   throw classifyError(res.status, body);
 }

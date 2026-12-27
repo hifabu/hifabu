@@ -1027,7 +1027,7 @@ for (const [label, makeResponse, auth] of [
     assert.equal(accountState(accountId), auth ? "expired" : "ok");
     const [event] = expiredEvents();
     if (auth) {
-      assert.equal(event.source, "collect");
+      assert.equal(event.source, "list");
       for (const [key, value] of Object.entries(auth)) assert.equal(event[key], value);
     } else {
       assert.equal(event, undefined);

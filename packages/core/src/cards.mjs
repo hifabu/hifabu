@@ -74,6 +74,11 @@ export function buildEventCard(event, { publish = null, account = null, now = Da
     // 历史事件的正文内嵌了当时的 handle，只取平台提供的暂停原因。
     const detail = guidance(/^账号 .+? 已被暂停自动发布（(.+)）：这条没有发；/.exec(payload.message)?.[1]);
     reason = `账号已暂停自动发布${detail ? `（${detail}）` : ""}。确认没问题后到「系统」页恢复自动发布，再重新确认。`;
+  } else if (code === "platform_reject" && platform === "youtube" && [
+    "youtube_app_missing", "youtube_app_unreadable", "youtube_app_changed", "invalid_client", "unauthorized_client",
+    "youtube_read_scope_missing", "insufficientPermissions", "youtube_http_401",
+  ].includes(payload.platform_error)) {
+    reason = guidance(payload.message, ERROR_CODES.platform_reject.human);
   } else reason = ERROR_CODES[code]?.human ?? guidance(payload.message ?? payload.reason);
 
   let title = null;
@@ -163,7 +168,11 @@ export function buildEventCard(event, { publish = null, account = null, now = Da
       title = event.type === "account.expiring" ? "登录快过期了" : "登录失效";
       template = event.type === "account.expiring" ? "orange" : "red";
       const status = event.type === "account.expiring" ? "登录快过期了" : "登录已失效";
-      body = line(`${who ? `${who} ` : ""}${status}。`, guidance(payload.detail), accountReauthGuide(platform));
+      const source = { check: "登录检查", publish: "发布", collect: "采集", list: "作品列表" }[payload.source];
+      const discovered = event.type === "account.expired" && Number.isFinite(payload.at) && source
+        ? `发布机：${guidance(payload.deviceName, "发布机")} · 发现时间：${new Date(payload.at).toLocaleString("zh-CN", { hour12: false })} · 发现环节：${source}`
+        : null;
+      body = line(`${who ? `${who} ` : ""}${status}。`, discovered, guidance(payload.detail), accountReauthGuide(platform));
       if (payload.accountId) buttons.push(button("转手动", "account.mode", { accountId: payload.accountId, mode: "manual" }, actionKey, now));
       break;
     }

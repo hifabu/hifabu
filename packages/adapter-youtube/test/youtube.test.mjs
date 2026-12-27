@@ -65,7 +65,7 @@ after(() => mock.close());
 const DEFAULTS = {
   insertStatuses: [], listStatuses: [], dropAfterChunk: null, forcePrivate: false, quotaExceeded: false, uploadLimit: false, sessionExpired: false, expireAfterDrop: false,
   uploadStatus: "uploaded", rejectionReason: null, failureReason: null, missingAfterUpload: 0, failThumbnail: false, failCaptions: false, failPlaylistItem: false,
-  tokenRefreshFails: false, unauthorized: false, analyticsFails: false, scope: ALL_SCOPES.join(" "), noRefreshToken: false,
+  tokenRefreshFails: false, unauthorized: false, analyticsFails: false, scope: ALL_SCOPES.join(" "), noRefreshToken: false, beforeRefresh: null,
 };
 const reset = (patch = {}) => {
   mock.state.requests.length = 0;
@@ -156,6 +156,9 @@ async function drain() {
 }
 const row = (id) => db().prepare("SELECT * FROM publish WHERE id = ?").get(id);
 const acct = (id) => db().prepare("SELECT * FROM account WHERE id = ?").get(id);
+const expiryAlerts = (id) => db().prepare(
+  "SELECT * FROM event WHERE type='account.expired' AND json_extract(payload_json,'$.accountId')=?",
+).all(id);
 const events = (publishId, type) => db().prepare("SELECT * FROM event WHERE publish_id = ? AND type = ?").all(publishId, type).map((e) => ({ ...e, payload: JSON.parse(e.payload_json) }));
 const vid = (id) => mock.state.videos.get(row(id).external_id);
 
@@ -347,16 +350,95 @@ test("续期失败（授权被撤销）：账号变「需要重新登录」并�
   assert.equal(db().prepare("SELECT * FROM event WHERE type='account.expired' AND payload_json LIKE ?").all(`%${accountId}%`).length, 1);
 });
 
-test("没授权过的账号：check 报需要重新登录，不联网；探测遇到 401 同样转需要重新登录", async () => {
+test("ACC-login-alert-01/02 未授权时手动验证不联网；续期后仍被 401 拒绝才记过期", async () => {
   reset();
   const group = store.addGroup({ name: `组 ${++n}` });
   const { id } = store.addAccount({ platform: "youtube", handle: "@fresh", groupId: group.id });
   await assert.rejects(checkAccount(adapters, id), (err) => err.code === "auth" && /还没有授权/.test(err.message));
   assert.equal(mock.state.requests.length, 0);
+  assert.equal(acct(id).state, "ok");
+  assert.equal(expiryAlerts(id).length, 0);
   const { accountId } = await connectedAccount();
+  mock.state.requests.length = 0;
   mock.state.unauthorized = true;
   await assert.rejects(checkAccount(adapters, accountId), (err) => err.code === "auth");
   assert.equal(acct(accountId).state, "expired");
+  assert.equal(refreshCalls().length, 1);
+  assert.equal(calls("/youtube/v3/channels").length, 2);
+});
+
+test("ACC-login-alert-01 暂时读不出凭证保留状态，曾授权但文件丢失发一张卡", async () => {
+  reset();
+  const { accountId } = await connectedAccount();
+  const file = credentialPath(acct(accountId).credential_ref);
+  writeFileSync(file, "SECRET_FRAGMENT");
+  await assert.rejects(checkAccount(adapters, accountId), { platformCode: "youtube_credentials_unreadable" });
+  assert.equal(acct(accountId).state, "ok");
+  assert.equal(expiryAlerts(accountId).length, 0);
+  fs.unlinkSync(file);
+  await assert.rejects(checkAccount(adapters, accountId), { code: "auth" });
+  assert.equal(acct(accountId).state, "expired");
+  assert.equal(expiryAlerts(accountId).length, 1);
+});
+
+test("ACC-login-alert-05 应用凭证缺失、更换、被 Google 拒绝，各有子码且保留账号原状态", async (t) => {
+  reset();
+  const { accountId } = await connectedAccount();
+  const clientId = mock.state.clientId;
+  const clientSecret = mock.state.clientSecret;
+  mockBuiltinApp(t, () => null);
+  removeClientEnv(t);
+  await assert.rejects(checkAccount(adapters, accountId), { code: "platform_reject", platformCode: "youtube_app_missing" });
+  assert.equal(acct(accountId).state, "ok");
+  process.env.YOUTUBE_CLIENT_ID = "another-app";
+  process.env.YOUTUBE_CLIENT_SECRET = clientSecret;
+  await assert.rejects(checkAccount(adapters, accountId), { code: "platform_reject", platformCode: "youtube_app_changed" });
+  assert.equal(acct(accountId).state, "ok");
+
+  process.env.YOUTUBE_CLIENT_ID = clientId;
+  const ref = acct(accountId).credential_ref;
+  writeTokens(ref, { ...readRecord(ref), expires_at: Date.now() - 1 });
+  mock.state.clientSecret = "secret-rotated-on-google";
+  try {
+    await assert.rejects(checkAccount(adapters, accountId), { code: "platform_reject", platformCode: "invalid_client" });
+  } finally {
+    mock.state.clientSecret = clientSecret;
+  }
+  assert.equal(acct(accountId).state, "ok");
+  assert.equal(expiryAlerts(accountId).length, 0);
+  assert.equal(refreshCalls().length, 1, "invalid_client 不重试");
+});
+
+test("ACC-login-alert-05 系统页更换自备应用时也识别旧格式的授权", async (t) => {
+  reset();
+  const { accountId } = await connectedAccount();
+  const ref = acct(accountId).credential_ref;
+  const legacy = readRecord(ref);
+  delete legacy.client_fingerprint;
+  delete legacy.authorization_id;
+  writeTokens(ref, legacy);
+  removeClientEnv(t);
+  const configFile = core.paths().configFile;
+  t.after(() => writeFileSync(configFile, "{}"));
+  updateConfig({ youtube: { client_id: mock.state.clientId, client_secret: mock.state.clientSecret } });
+  coreHandlers["account.credentials"]({ platform: "youtube", clientKey: "another-project", clientSecret: "another-secret" });
+  mock.state.requests.length = 0;
+  await assert.rejects(checkAccount(adapters, accountId), { code: "platform_reject", platformCode: "youtube_app_changed" });
+  assert.equal(acct(accountId).state, "ok");
+  assert.equal(expiryAlerts(accountId).length, 0);
+  assert.equal(mock.state.requests.length, 0);
+});
+
+test("ACC-login-alert-04 配额暂停期间跳过探测，过期账号保持过期", async () => {
+  reset();
+  const { accountId } = await connectedAccount();
+  store.setAccountState(accountId, "expired");
+  quota.pauseProject(mock.state.clientId, null);
+  mock.state.requests.length = 0;
+  assert.equal((await checkAccount(adapters, accountId)).skipped, true);
+  assert.equal(acct(accountId).state, "expired");
+  assert.equal(mock.state.requests.length, 0);
+  assert.equal(expiryAlerts(accountId).length, 0);
 });
 
 test("ACC-ytapp-01 应用凭证优先级为 env、config、builtin，状态和事件不返回 secret", (t) => {
@@ -457,6 +539,18 @@ test("ACC-ytapp-02 改用 Hifabu 授权立即让各组的自填项目账号重�
   assert.deepEqual(JSON.parse(readFileSync(configFile, "utf8")), config);
   assert.equal(acct(accountId).state, "ok");
 
+  const ref = acct(accountId).credential_ref;
+  const old = { ...readRecord(ref), expires_at: Date.now() - 1 };
+  writeTokens(ref, old);
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  mock.state.beforeRefresh = () => { entered.resolve(); return resume.promise; };
+  t.after(() => { mock.state.beforeRefresh = null; resume.resolve(); });
+  const pending = assert.rejects(checkAccount(adapters, accountId), {
+    code: "platform_reject", platformCode: "youtube_app_changed",
+  });
+  await entered.promise;
+
   const first = await useBuiltin({ accountId, confirmed: true });
   assert.equal(first.state, "waiting");
   assert.equal(first.authorizationHint, undefined);
@@ -468,6 +562,12 @@ test("ACC-ytapp-02 改用 Hifabu 授权立即让各组的自填项目账号重�
   assert.equal(acct(legacy).state, "expired");
   assert.equal(acct(legacy).credential_ref, null);
   assert.equal(acct(alreadyBuiltin).state, "ok");
+  resume.resolve();
+  await pending;
+  assert.deepEqual(readRecord(ref), old, "主动切换后迟到的续期结果不得写回");
+  await assert.rejects(checkAccount(adapters, legacy, { queued: true }), { code: "auth" });
+  assert.equal(expiryAlerts(accountId).length, 0);
+  assert.equal(expiryAlerts(legacy).length, 0);
   const retry = await useBuiltin({ accountId, confirmed: true });
   assert.equal(retry.url, first.url);
   await mock.approve(first.url, { code: "code_switched" });
@@ -1082,18 +1182,19 @@ test("uploadLimitExceeded：platform_reject + 人话 + 带原码的事件，不�
   assert.equal(acct(a.accountId).is_manual, 0);
 });
 
-test("token 失效（401）：转「需要重新登录」+ error_code=auth + 事件，不重试", async () => {
+test("ACC-login-alert-02 投稿初始化收到 401：停在待处理，不续期、不重投，也不发登录失效卡", async () => {
   reset();
   const a = await connectedAccount();
   mock.state.unauthorized = true;
   const id = plan(a);
   await drain();
   const p = row(id);
-  assert.equal(p.state, "blocked");
-  assert.equal(p.error_code, "auth");
-  assert.match(p.error_message, /重新授权/);
-  assert.equal(acct(a.accountId).state, "expired");
-  assert.ok(events(id, "account.expired").length >= 1);
+  assert.equal(p.state, "notify_pending");
+  assert.equal(p.error_code, "platform_reject");
+  assert.match(p.error_message, /检查授权/);
+  assert.equal(acct(a.accountId).state, "ok");
+  assert.equal(events(id, "account.expired").length, 0);
+  assert.equal(refreshCalls().length, 0);
   assert.equal(mock.state.puts.length, 0, "一个字节都没传，不会留下半截视频");
   assert.equal(inserts(), 1, "起会话被 401 挡回，没有重试");
 });
@@ -1114,9 +1215,10 @@ test("ACC-ytapp-08 缺查看权限时，授权、登录检查和发布提示重�
   const id = plan(a);
   await drain();
   assert.equal(inserts(), 0, "没有起上传会话");
-  assert.equal(row(id).error_code, "auth");
+  assert.equal(row(id).error_code, "platform_reject");
   assert.equal(row(id).error_message, message);
-  assert.deepEqual(await adapterModule.default.check({ accountId: a.accountId }), { state: "expired", detail: message });
+  await assert.rejects(checkAccount(adapters, a.accountId), { code: "platform_reject", platformCode: "youtube_read_scope_missing", message });
+  assert.equal(acct(a.accountId).state, "ok");
 });
 
 test("文件被 YouTube 判为损坏（failureReason）：asset_invalid 终态 + 人话，不重试", async () => {
@@ -1175,7 +1277,14 @@ test("collect：videos.list(statistics) 回填播放、点赞、评论；授权�
   await drain();
   // 声明了 list 的平台 core 不再调单条 collect；它仍是账号作品表没就绪时的退路。
   const handlers = buildHandlers(adapters.map((x) => ({ ...x, list: "none" })), { log: () => {} });
+  const old = readRecord(acct(a.accountId).credential_ref);
+  mock.state.tokens.delete(old.access_token);
   const snap = await handlers.collect({ target_id: id });
+  const reads = calls("/youtube/v3/videos", "GET").filter(({ query }) => query.part === "statistics");
+  assert.deepEqual(reads.map(({ headers }) => headers.authorization), [
+    `Bearer ${old.access_token}`, `Bearer ${mock.state.accessToken}`,
+  ]);
+  assert.equal(refreshCalls().length, 1);
   assert.equal(snap.duplicate, false);
   const { metrics, source, status } = store.seriesFor({ publishId: id })[0];
   assert.equal(metrics.play, 1234, "和别的平台一样用 play 这个键，倍数口径才一致");
@@ -1356,13 +1465,21 @@ DatabaseSync.prototype.exec = function (sql) {
     throw err;
   }
 };
-const { ensureAccessToken } = await import(process.env.T_AUTH);
+const { ensureAccessToken, readWithRefresh } = await import(process.env.T_AUTH);
 const options = JSON.parse(process.env.T_OPTIONS);
 const controller = new AbortController();
 process.stdin.once("data", () => { controller.abort(); process.stdin.pause(); });
 process.stdin.unref();
 try {
-  const { token, record } = await ensureAccessToken(process.env.T_REF, { ...options, signal: controller.signal });
+  let authorization = await ensureAccessToken(process.env.T_REF, { ...options, signal: controller.signal });
+  if (process.env.T_FORCE) {
+    const { callApi } = await import(new URL("./api.mjs", process.env.T_AUTH));
+    const result = await readWithRefresh(process.env.T_REF, authorization, (token) => callApi("/channels", {
+      token, query: { part: "id", mine: "true" }, signal: controller.signal,
+    }), { signal: controller.signal });
+    authorization = result.authorization;
+  }
+  const { token, record } = authorization;
   console.log(JSON.stringify({ token, refresh: record.refresh_token }));
 } catch (err) {
   console.log(JSON.stringify({ code: err.code, message: err.message }));
@@ -1457,6 +1574,58 @@ test("续期跨进程：两个进程走不同线路同时续期，旧令牌只�
   assert.deepEqual(Object.keys(refreshCalls()[0]).filter((key) => key !== "route").sort(), ["client_id", "client_secret", "grant_type", "refresh_token"], "legacy 的请求参数不变");
 });
 
+test("ACC-login-alert-02/03 两进程的只读 401 只续期一次，各自沿原线路重读一次", async (t) => {
+  const [a, b] = await routes(t);
+  const { ref, record } = expiring();
+  writeTokens(ref, { ...record, expires_at: Date.now() + 3600e3 });
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  mock.state.beforeRefresh = () => { entered.resolve(); return resume.promise; };
+  t.after(() => { mock.state.beforeRefresh = null; resume.resolve(); });
+  const first = refresher(t, ref, a, {}, { T_FORCE: "1" });
+  await entered.promise;
+  const second = refresher(t, ref, b, {}, { T_FORCE: "1" });
+  await second.blocked;
+  resume.resolve();
+  assert.deepEqual((await Promise.all([first.done, second.done])).map(({ token }) => token),
+    [mock.state.accessToken, mock.state.accessToken]);
+  assert.equal(uses(record.refresh_token), 1);
+  assert.equal(refreshCalls()[0].route, "a");
+  for (const route of ["a", "b"]) {
+    const requests = calls("/youtube/v3/channels").filter((call) => call.headers["x-fake-route"] === route);
+    assert.deepEqual(requests.map((call) => call.headers.authorization), [
+      `Bearer ${record.access_token}`, `Bearer ${mock.state.accessToken}`,
+    ]);
+    assert.deepEqual(requests[0].query, requests[1].query);
+  }
+});
+
+test("ACC-login-alert-03 强制续期被拒时用户已重新授权，旧结果不能覆盖凭证或发过期卡", async (t) => {
+  reset();
+  const { accountId } = await connectedAccount();
+  const ref = acct(accountId).credential_ref;
+  const old = readRecord(ref);
+  mock.state.tokens.delete(old.access_token);
+  mock.state.refreshTokens.delete(old.refresh_token);
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  mock.state.beforeRefresh = () => { entered.resolve(); return resume.promise; };
+  t.after(() => { mock.state.beforeRefresh = null; resume.resolve(); });
+  const pending = assert.rejects(checkAccount(adapters, accountId), {
+    code: "platform_reject", platformCode: "youtube_login_changed",
+  });
+  await entered.promise;
+  const { connect } = await import("../src/auth.mjs");
+  const fresh = await connect({ accountId, onUrl: (url) => mock.approve(url, { code: `re_${++n}` }) });
+  store.applyAccountConnection(fresh);
+  const saved = readRecord(ref);
+  resume.resolve();
+  await pending;
+  assert.deepEqual(readRecord(ref), saved);
+  assert.equal(acct(accountId).state, "ok");
+  assert.equal(expiryAlerts(accountId).length, 0);
+});
+
 test("续期跨进程：等待期间用户重新授权，不被卡住的续期挡住，迟到的响应也不覆盖新授权", async (t) => {
   const [a, b] = await routes(t);
   reset();
@@ -1496,7 +1665,7 @@ test("续期跨进程：等待期间更换应用凭证，迟到的响应不写�
   updateConfig({ youtube: { client_id: "another-app", client_secret: "another-secret" } });
   held.release();
   for (const result of await Promise.all([first.done, second.done])) {
-    assert.equal(result.code, "auth");
+    assert.equal(result.code, "platform_reject");
     assert.match(result.message, /应用凭证已更换/);
   }
   assert.deepEqual(readRecord(ref), record);

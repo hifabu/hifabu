@@ -79,6 +79,7 @@ export async function startMock(opts = {}) {
           state.refreshTokens.add(refreshToken);
         }
       } else if (form.grant_type === "refresh_token") {
+        await state.beforeRefresh?.();
         if (state.tokenRefreshFails || !state.refreshTokens.has(form.refresh_token)) return json(res, 400, { error: "invalid_grant", error_description: "Token has been expired or revoked." });
         seq++;
       }

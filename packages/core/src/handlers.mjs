@@ -856,7 +856,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     const unconfirmed = [];
     for (const account of accounts) {
       try {
-        await checkAccount(adapters, account.id);
+        await checkAccount(adapters, account.id, { automatic: true });
       } catch (err) {
         if (err?.code !== "auth") {
           unconfirmed.push({ platform: account.platform, accountId: account.id, handle: account.handle, reason: `${account.platform} ${account.display_name || store.handleLabel(account.handle)} 发布前检查没能完成（${String(err?.message ?? err).slice(0, 120)}），登录状态未确认` });

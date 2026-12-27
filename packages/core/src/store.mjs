@@ -22,6 +22,7 @@ import { isVersionedDelivery } from "../../relay/src/delivery-v1.mjs";
 import { deliveryWorkPlan } from "./maker-handlers.mjs";
 import { readCoverDimensions } from "./cover-dimensions.mjs";
 import { selectCovers } from "./cover-selection.mjs";
+import { readConfig } from "./config.mjs";
 import { XHS_VERIFICATION_TIMEOUT } from "./events.mjs";
 
 export { checkWorkPlan, COPY_LIMITS, copyFor, copyPlatformOf, copyViolations, effectiveCopy, normaliseCopy, unverifiedCopyPlatforms } from "./plan-rules.mjs";
@@ -226,11 +227,15 @@ export function addAccount({ platform, handle, displayName = null, credentialRef
 
   // 同一个 handle 之前被移除过：复活那一行，保留它的发布历史，不造一个"新账号"把旧数据割裂。
   if (existing?.removed_at) {
-    open()
-      .prepare(
-        "UPDATE account SET group_id = ?, display_name = ?, credential_ref = ?, state = 'ok', removed_at = NULL, last_checked_at = NULL, last_ok_at = NULL WHERE id = ?",
-      )
-      .run(groupId, displayName, credentialRef, existing.id);
+    inTransaction(() => {
+      open()
+        .prepare(
+          "UPDATE account SET group_id = ?, display_name = ?, credential_ref = ?, state = 'ok', removed_at = NULL, last_checked_at = NULL, last_ok_at = NULL WHERE id = ?",
+        )
+        .run(groupId, displayName, credentialRef, existing.id);
+      clearPlatformIdentity(existing.id);
+      putMeta(loginHistoryStartKey(existing.id), { at: Date.now() });
+    }, { immediate: true });
     return { id: existing.id, existed: false, revived: true };
   }
 
@@ -444,8 +449,11 @@ export function recordPlatformUid(accountId, uid) {
 export function markAccountLoggedOut(accountId) {
   const account = getAccount(accountId);
   if (!account) fail(`没有这个账号：${accountId}`);
-  clearPlatformIdentity(accountId);
-  open().prepare("UPDATE account SET state = 'expired', last_ok_at = NULL, last_checked_at = NULL WHERE id = ?").run(accountId);
+  inTransaction(() => {
+    clearPlatformIdentity(accountId);
+    open().prepare("UPDATE account SET state = 'expired', last_ok_at = NULL, last_checked_at = NULL WHERE id = ?").run(accountId);
+    putMeta(loginHistoryStartKey(accountId), { at: Date.now(), loggedOut: true });
+  }, { immediate: true });
   return { accountId, state: "expired" };
 }
 
@@ -650,6 +658,67 @@ export function recordAccountHealth(accountId, patch, now = Date.now()) {
   const sets = Object.keys(patch).map((key) => `${key} = ?`).join(", ");
   return withReloginScheduling(accountId, patch.state, now, () =>
     open().prepare(`UPDATE account SET ${sets} WHERE id = ?`).run(...Object.values(patch), accountId));
+}
+
+const loginHistoryStartKey = (accountId) => `account.login_history_start:${accountId}`;
+
+/** A failed probe and a user-entered handle are not evidence of a completed login. */
+export function hasAccountLoginEvidence(account) {
+  if (!account || account.removed_at != null) return false;
+  const history = readMeta(loginHistoryStartKey(account.id));
+  const uid = getPlatformUid(account.id);
+  // Explicit logout can retain a credential reference for browser adapters.
+  if (account.state === "expired" && account.last_ok_at == null && !uid) {
+    if (history?.loggedOut || (!history && !account.credential_ref && account.last_checked_at == null)) return false;
+  }
+  if (account.credential_ref || account.last_ok_at != null || uid) return true;
+  const after = history?.at ?? -1;
+  if (account.last_collected_at > after && account.last_collected_at != null) return true;
+  return Boolean(open().prepare(
+    `SELECT 1 FROM publish p WHERE p.account_id = ? AND (
+       (p.state IN ('published', 'published_limited') AND p.published_at > ?) OR
+       EXISTS (SELECT 1 FROM snapshot s WHERE s.publish_id = p.id
+               AND s.status IN ('ok', 'partial') AND s.captured_at > ?))
+     LIMIT 1`,
+  ).get(account.id, after, after));
+}
+
+/** Only persist classified B 站 login evidence. */
+export function bilibiliLoginEvidence(platform, source, error) {
+  if (platform !== "bilibili") return {};
+  return {
+    source,
+    ...([-101, -400].includes(error?.platformCode) && { platform_error: error.platformCode }),
+    ...(error?.httpStatus === 401 && { http_status: 401 }),
+    ...(["missing_file", "missing_fields"].includes(error?.credentialIssue) && { credential_issue: error.credentialIssue }),
+  };
+}
+
+/** Record one event for the transition, inside the same write transaction as the account update. */
+export function expireAccountLogin(accountId, { source, at = Date.now(), publishId = null, checked = false, expected = null, error = null } = {}) {
+  const conn = open();
+  const expire = () => {
+    const account = getAccount(accountId);
+    if (!hasAccountLoginEvidence(account) ||
+        (expected && (account.last_ok_at !== expected.last_ok_at || account.credential_ref !== expected.credential_ref)) ||
+        (error?.loginStillCurrent && !error.loginStillCurrent())) return false;
+    if (checked) recordAccountHealth(accountId, { last_checked_at: at });
+    if (account.state === "expired") return false;
+    recordAccountHealth(accountId, { state: "expired" });
+    const deviceName = readConfig().device?.name;
+    emit({
+      type: "account.expired", severity: "critical", publishId,
+      payload: {
+        accountId, platform: account.platform, handle: account.handle, source, at,
+        deviceName: typeof deviceName === "string" && deviceName.trim() ? deviceName.trim() : "发布机",
+        error_code: "auth",
+        ...(account.platform === "shipinhao" && { detail: "视频号登录过期了，请重新扫码" }),
+        ...bilibiliLoginEvidence(account.platform, source, error),
+      },
+    });
+    return true;
+  };
+  return conn.isTransaction ? expire() : inTransaction(expire, { immediate: true });
 }
 
 function withReloginScheduling(accountId, nextState, now, save) {

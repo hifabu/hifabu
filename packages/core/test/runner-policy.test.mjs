@@ -22,7 +22,7 @@ let n = 0;
 const seed = () => {
   const k = ++n;
   db().prepare("INSERT INTO work (id, title, asset_path, created_at) VALUES (?,?,?,?)").run(`w${k}`, `t${k}`, "/tmp/a.mp4", Date.now());
-  db().prepare("INSERT INTO account (id, platform, handle, created_at) VALUES (?,?,?,?)").run(`a${k}`, "tiktok", `@h${k}`, Date.now());
+  db().prepare("INSERT INTO account (id, platform, handle, last_ok_at, created_at) VALUES (?,?,?,1,?)").run(`a${k}`, "tiktok", `@h${k}`, Date.now());
   db()
     .prepare("INSERT INTO publish (id, work_id, account_id, state, created_at, updated_at) VALUES (?,?,?,'queued',?,?)")
     .run(`p${k}`, `w${k}`, `a${k}`, Date.now(), Date.now());

@@ -38,7 +38,7 @@ beforeEach(() => {
   open().exec(`DELETE FROM post_snapshot; DELETE FROM post; DELETE FROM collect_budget;
     DELETE FROM run; DELETE FROM event; DELETE FROM publish; DELETE FROM work; DELETE FROM account;
     DELETE FROM meta WHERE key GLOB 'collect.*';`);
-  open().prepare("INSERT INTO account (id, platform, handle, created_at) VALUES ('dy', 'douyin', 'dy', ?)").run(at);
+  open().prepare("INSERT INTO account (id, platform, handle, last_ok_at, created_at) VALUES ('dy', 'douyin', 'dy', 1, ?)").run(at);
 });
 
 const onePage = (extra) => workPage([work("7000000000000000001", "2031-03-04T02:00:00Z", extra)]);
@@ -352,7 +352,7 @@ test("ACC-douyin-data-02 翻页途中开始登录：停在已收的页，不再�
 });
 
 test("ACC-douyin-data-02 登录占用不挡发布，其他账号照常采集", async () => {
-  open().prepare("INSERT INTO account (id, platform, handle, created_at) VALUES ('other', 'douyin', 'other', ?)").run(at);
+  open().prepare("INSERT INTO account (id, platform, handle, last_ok_at, created_at) VALUES ('other', 'douyin', 'other', 1, ?)").run(at);
   const { site, handlers, runner, sweep } = setup({ responses: [onePage()] }, { loginBusyLanes: () => ["dy"] });
   let published = 0;
   handlers.publish = async () => { published++; };
@@ -402,7 +402,7 @@ test("ACC-douyin-data-02 风控、登录失效、网络、解析和存储错误�
 });
 
 test("ACC-douyin-data-02 其他平台带同样标记的错误仍按原规则失败", async () => {
-  open().prepare("INSERT INTO account (id, platform, handle, created_at) VALUES ('xhs', 'xiaohongshu', 'xhs', ?)").run(at);
+  open().prepare("INSERT INTO account (id, platform, handle, last_ok_at, created_at) VALUES ('xhs', 'xiaohongshu', 'xhs', 1, ?)").run(at);
   const { handlers, runner } = setup();
   handlers.list = async () => {
     throw Object.assign(new AdapterError("platform_reject", "x"), { quiet: true, platformCode: "douyin_work_list_2053" });
@@ -415,7 +415,7 @@ test("ACC-douyin-data-02 其他平台带同样标记的错误仍按原规则失�
 });
 
 test("ACC-douyin-data-02 登录开始的同时 YouTube 授权失败：错误原样保留，不退额度", async () => {
-  open().prepare("INSERT INTO account (id, platform, handle, created_at) VALUES ('yt', 'youtube', 'yt', ?)").run(at);
+  open().prepare("INSERT INTO account (id, platform, handle, last_ok_at, created_at) VALUES ('yt', 'youtube', 'yt', 1, ?)").run(at);
   const busy = new Set();
   const handlers = createCoreHandlers({
     adapters: [{ platform: "youtube", collect: "none", list: "api", adapter: { list: async () => {

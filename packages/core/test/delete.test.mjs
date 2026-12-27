@@ -900,6 +900,60 @@ test("ACC-delete-05 旧飞书成片卡片成功回执只在有删除稿时加说
   }
 });
 
+test("ACC-delete-05 旧飞书卡片撤销跳过和保存表单说明被删除的稿", async (t) => {
+  for (const command of ["publish.unskip", "publish.edit"]) {
+    for (const kind of ["混有删除稿", "只有删除稿", "没有删除稿"]) await t.test(`${command} ${kind}`, async () => {
+      const f = fixture();
+      const [cutId] = f.cutIds;
+      const deleted = kind === "没有删除稿" ? null : f.draft("bilibili");
+      const live = kind === "只有删除稿" ? null : f.draft("xiaohongshu");
+      if (deleted) remove({ publishId: f.draft("douyin") });
+      const publishIds = [deleted, live].filter(Boolean);
+      const undo = command === "publish.unskip";
+      if (undo) handlers["publish.skip"]({ cutId });
+      const now = Date.now();
+      const key = `old-${command}:${cutId}`;
+      const action = !undo && !live
+        ? { cmd: "card.save_edit", args: { cutId }, key, exp: now + 60e3 }
+        : cardCallbackValue(command, undo ? { publishId: publishIds[0], publishIds } : { cutId, publishIds }, { key, now, ttlMs: 60e3 });
+      if (deleted) remove({ publishId: deleted });
+      const deletedBefore = deleted && row(deleted);
+      const operator = "offline-delete-test";
+      const updates = [];
+      const form = { ...(deleted ? { title_bilibili: "不能保存" } : {}), ...(live ? { title_xiaohongshu: "只改正常稿" } : {}) };
+      const result = await handleCardEvent({
+        evt: { action_value: action, operator_id: operator, message_id: key, form_value: undo ? undefined : form },
+        channel: { channel: "feishu", updateCard: async ({ card }) => { updates.push(card); } },
+        binding: { external_user_id: operator },
+        handlers, now,
+      });
+      assert.equal(updates.length, 1);
+      const card = JSON.stringify(updates[0]);
+      if (live) {
+        assert.equal(result.ok, true);
+        assert.equal(row(live).state, "pending_confirm");
+        if (!undo) assert.equal(store.resolvePublishCopy(live).title, "只改正常稿");
+        assert.match(card, undo ? /已撤销，回到待确认。/ : /已改好 1 处，下面是现在的样子。/);
+      } else {
+        assert.equal(result.ok, false);
+        assert.doesNotMatch(card, /已经处理过|没有改动/);
+        if (!undo) assert.match(card, /没有保存/);
+      }
+      if (deleted) {
+        assert.deepEqual(result.deleted, [{
+          publishId: deleted, platform: "bilibili", handle: store.getAccount(f.accounts.bilibili).handle, reason: "B站这条已经删除",
+        }]);
+        assert.equal(card.split("B站这条已经删除").length - 1, 1);
+        assert.doesNotMatch(card, /抖音这条已经删除/);
+        assert.deepEqual(row(deleted), deletedBefore);
+      } else {
+        assert.doesNotMatch(card, /已经删除/);
+        assert.equal(result.message, undo ? "已撤销，回到待确认。" : "已处理。");
+      }
+    });
+  }
+});
+
 test("ACC-delete-05 整个作品删掉后，成片和作品的入口也说已经删除", async () => {
   const f = fixture();
   f.draft("bilibili");

@@ -56,15 +56,28 @@ export function publishClickLedger(platform, label) {
 
   /** 在发出鼠标点击前占位。进程在点击前后任意时刻中断，都不会再次点击。 */
   function recordPublishClick(publishId, at) {
-    const data = readAll();
-    if (Object.hasOwn(data.publishClicks, publishId)) return false;
-    Object.defineProperty(data.publishClicks, publishId, { value: at, enumerable: true });
-    writeAll(data);
-    return true;
+    // 和重新排队时的「比对后清除」用同一把数据库写锁，别的进程不会在两步之间写进新记录。
+    try {
+      return submissionTransaction(() => {
+        const data = readAll();
+        if (Object.hasOwn(data.publishClicks, publishId)) return false;
+        Object.defineProperty(data.publishClicks, publishId, { value: at, enumerable: true });
+        writeAll(data);
+        return true;
+      });
+    } catch (error) {
+      if (error?.code === "ERR_SQLITE_ERROR") throw new SubmissionReservationError(platform);
+      throw error;
+    }
   }
 
-  function clearPublishClick(publishId) {
+  /** expected 是核对时 readPublishClick 的结果（null 表示当时没有记录）。对不上就不清，抛错。 */
+  function clearPublishClick(publishId, expected) {
     const data = readAll();
+    const current = Object.hasOwn(data.publishClicks, publishId) ? JSON.stringify(data.publishClicks[publishId]) : null;
+    if (expected !== undefined && current !== expected) {
+      throw Object.assign(new Error("核对之后又有新的发布点击记录，没有清除。请重新核对"), { code: "publish_changed" });
+    }
     if (!Object.hasOwn(data.publishClicks, publishId)) return;
     delete data.publishClicks[publishId];
     writeAll(data);

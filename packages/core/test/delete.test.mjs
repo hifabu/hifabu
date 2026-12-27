@@ -1,7 +1,7 @@
 // 删除待发稿和整个作品（ACC-delete-01 至 05、07、13，ACC-problems-10，ACC-restore-01）。
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -318,6 +318,156 @@ test("ACC-delete-03 问过之后又出现提交记录，旧的确认不算数，
   assert.equal(previewOf(id).blocked[0].code, "submitted");
   assert.equal((await own["publish.retry"]({ publishId: id, again: true })).state, "queued");
   assert.equal(previewOf(id).canDelete, true);
+});
+
+/** 一条结果不明、已经问过一次的抖音稿，用真实的点击记录文件。 */
+async function askedDouyin({ click = true, onClear = () => {} } = {}) {
+  const ledger = publishClickLedger("douyin", "抖音");
+  const adapter = { ready: () => null, clearPublishClick: (...args) => { onClear(...args); ledger.clearPublishClick(...args); } };
+  const own = createCoreHandlers({ adapters: [{ platform: "douyin", adapter }], log: () => {} });
+  const id = fixture().draft("douyin");
+  attempt(id);
+  if (click) ledger.recordPublishClick(id, 1000);
+  applyPublishError(id, new AdapterError("result_unconfirmed", "没确认到结果"));
+  const retry = (again) => own["publish.retry"]({ publishId: id, again });
+  return { id, ledger, retry, file: join(core.paths().credentials, "douyin", "_state.json") };
+}
+
+test("ACC-delete-03 提交记录连续两次读不出来不算核对过：不排队、不清记录，修好后要重新核对", async () => {
+  const { id, retry, file } = await askedDouyin();
+  const saved = readFileSync(file);
+  const before = dump();
+  const refused = { code: "evidence_unreadable", message: /先修复记录，再重新核对/ };
+  writeFileSync(file, "{坏的");
+  await assert.rejects(async () => retry(false), refused);
+  for (let i = 0; i < 2; i++) await assert.rejects(async () => retry(true), refused);
+  assert.equal(dump(), before);
+  assert.equal(readFileSync(file, "utf8"), "{坏的");
+  writeFileSync(file, saved);
+  assert.equal((await retry(true)).requiresConfirmation, true, "读不出来的那几次不作数");
+  assert.equal(previewOf(id).canDelete, false);
+  assert.equal((await retry(true)).state, "queued");
+  assert.equal(previewOf(id).canDelete, true);
+});
+
+test("ACC-delete-03 问过之后提交记录才读不出来，或者历史事件坏了，也不算核对过", async () => {
+  const { id, retry, file } = await askedDouyin();
+  assert.equal((await retry(false)).requiresConfirmation, true);
+  const saved = readFileSync(file);
+  const before = dump();
+  writeFileSync(file, "{坏的");
+  await assert.rejects(async () => retry(true), { code: "evidence_unreadable" });
+  writeFileSync(file, saved);
+  db().prepare("UPDATE event SET payload_json = '{坏' WHERE rowid = (SELECT MAX(rowid) FROM event WHERE publish_id = ? AND type = 'publish.state_changed')").run(id);
+  await assert.rejects(async () => retry(true), { code: "evidence_unreadable" });
+  assert.equal(dump(), before);
+});
+
+/** 在取得写锁的那一刻先做一件事，模拟别的进程抢在事务前面写入。 */
+async function beforeWriteLock(change, run) {
+  const conn = db();
+  const exec = conn.exec;
+  conn.exec = function (sql) {
+    if (sql === "BEGIN IMMEDIATE") {
+      delete conn.exec;
+      change();
+    }
+    return exec.call(conn, sql);
+  };
+  try { return await run(); } finally { delete conn.exec; }
+}
+
+test("ACC-delete-03 核对后、取得写锁前证据变了：拒绝，什么都不改，要重新核对", async () => {
+  const ledger = publishSubmissionLedger("youtube");
+  const id = fixture().draft("youtube");
+  attempt(id);
+  applyPublishError(id, new AdapterError("result_unconfirmed", "没确认到结果"));
+  const retry = (again) => handlers["publish.retry"]({ publishId: id, again });
+  const changes = {
+    "多了提交记录": () => ledger.recordPublishClick(id, 1000),
+    "又开始过一次": () => core.emit({ type: "publish.state_changed", publishId: id, payload: { from: "queued", to: "auto_running" } }),
+  };
+  for (const [name, change] of Object.entries(changes)) {
+    assert.equal((await retry(false)).requiresConfirmation, true, name);
+    const before = dump();
+    let seen;
+    await assert.rejects(() => beforeWriteLock(() => { change(); seen = counts().event; }, async () => retry(true)), { code: "publish_changed" }, name);
+    assert.ok(seen, `${name}：确实走到了写事务`);
+    assert.equal(dump(), before, name);
+    assert.equal(counts().event, seen, `${name}：没写事件`);
+    assert.equal(ledger.hasPublishClick(id), true, `${name}：后来的记录还在`);
+    assert.equal(previewOf(id).canDelete, false, name);
+    assert.equal((await retry(true)).requiresConfirmation, true, `${name}：旧的确认作废`);
+  }
+});
+
+test("ACC-delete-03 核对后点击记录文件变了：不管在取得写锁前还是清除前，都不清新记录、不排队", async () => {
+  for (const click of [false, true]) {
+    for (const when of ["取得写锁前", "取得写锁前读不出来", "清除前"]) {
+      const name = `${click ? "原来有记录" : "原来没有记录"}，${when}`;
+      let change = () => {};
+      const { id, retry, file } = await askedDouyin({ click, onClear: () => { if (when === "清除前") change(); } });
+      assert.equal((await retry(false)).requiresConfirmation, true, name);
+      const original = readFileSync(file, "utf8");
+      const data = JSON.parse(original);
+      data.publishClicks[id] = 2000;
+      const newer = when === "取得写锁前读不出来" ? "{坏的" : JSON.stringify(data);
+      let changed = 0;
+      change = () => { changed++; writeFileSync(file, newer); };
+      const before = [dump(), counts()];
+      const code = when === "取得写锁前读不出来" ? "evidence_unreadable" : "publish_changed";
+      const run = async () => retry(true);
+      await assert.rejects(() => when === "清除前" ? run() : beforeWriteLock(change, run), { code }, name);
+      assert.equal(changed, 1, name);
+      assert.deepEqual([dump(), counts()], before, name);
+      assert.equal(readFileSync(file, "utf8"), newer, `${name}：新记录还在`);
+      writeFileSync(file, original);
+    }
+  }
+});
+
+test("ACC-delete-03 入队失败时整次退回，点击记录也不清", async () => {
+  const { id, ledger, retry } = await askedDouyin();
+  await retry(false);
+  const before = [dump(), counts()];
+  db().exec("CREATE TEMP TRIGGER fail_run BEFORE INSERT ON main.run BEGIN SELECT RAISE(ABORT, '磁盘满了'); END;");
+  try {
+    await assert.rejects(async () => retry(true), /磁盘满了/);
+  } finally {
+    db().exec("DROP TRIGGER fail_run");
+  }
+  assert.deepEqual([dump(), counts()], before);
+  assert.equal(ledger.hasPublishClick(id), true);
+});
+
+test("ACC-delete-03 点击记录和重新排队用同一把写锁：别的连接占着写锁时写不进去", () => {
+  const ledger = publishClickLedger("douyin", "抖音");
+  const id = fixture().draft("douyin");
+  db().exec("BEGIN IMMEDIATE");
+  try {
+    const script = `const { publishClickLedger } = await import(${JSON.stringify(new URL("../src/publish-flow.mjs", import.meta.url).href)});
+      try { publishClickLedger("douyin", "抖音").recordPublishClick(${JSON.stringify(id)}, 1); } catch (err) { process.exit(err.message.includes("本次未提交") ? 75 : 1); }`;
+    const child = spawnSync(process.execPath, ["--input-type=module", "--eval", script], { env: process.env, encoding: "utf8" });
+    assert.equal(child.status, 75, child.stderr);
+  } finally {
+    db().exec("ROLLBACK");
+  }
+  assert.equal(ledger.hasPublishClick(id), false);
+  assert.equal(ledger.recordPublishClick(id, 1), true);
+});
+
+test("ACC-delete-03 没有开始事件：可以人工确认重发，但不记成核对过，仍然不能删", async () => {
+  const id = fixture().draft("xiaohongshu");
+  move(id, "queued", ["notify_pending", "result_unconfirmed"]);
+  db().prepare("UPDATE publish SET error_code = 'result_unconfirmed' WHERE id = ?").run(id);
+  assert.equal(store.submissionEvidence(row(id)).attempt, null);
+  await checkedRetry(id);
+  const last = JSON.parse(events("publish.state_changed").findLast((e) => e.publish_id === id).payload_json);
+  assert.deepEqual([last.to, Object.hasOwn(last, "checkedAttempt")], ["queued", false]);
+  assert.equal(previewOf(id).blocked[0].code, "unconfirmed");
+  // 之前的版本可能已经写下 checkedAttempt: null，读到也不能当核对过。
+  db().prepare("UPDATE event SET payload_json = json_set(payload_json, '$.checkedAttempt', NULL) WHERE rowid = (SELECT MAX(rowid) FROM event WHERE publish_id = ?)").run(id);
+  assert.equal(previewOf(id).blocked[0].code, "unconfirmed");
 });
 
 test("ACC-delete-04 有已发布的：作品和已发布的留下，不清待改内容，采集照旧；其余删掉不能恢复", () => {

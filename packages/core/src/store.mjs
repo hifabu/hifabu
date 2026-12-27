@@ -3782,8 +3782,12 @@ export function recordConfirmedPublish(row, { reason, patch, collectAt }) {
   });
 }
 
-/** checkedAttempt：人核对过平台、确认这一次没发出去时才传，写进事件。普通重试不传。 */
-export function requeuePublish(row, patch, { clearSubmission, checkedAttempt } = {}) {
+/**
+ * checked：人核对过平台、确认没发出去时，传核对那一刻的 submissionEvidence；普通重试不传。
+ * 取得写锁后重新读一遍证据，和核对时完全一致才记 checkedAttempt、清提交记录、入队。
+ * clearSubmission 放在最后：它可能改数据库外的文件，前面任何一步失败都不能先把记录清掉。
+ */
+export function requeuePublish(row, patch, { clearSubmission, checked } = {}) {
   return inTransaction(() => {
     const current = getPublish(row.id);
     if (current?.state === "queued") return false;
@@ -3791,9 +3795,15 @@ export function requeuePublish(row, patch, { clearSubmission, checkedAttempt } =
         current.error_code !== row.error_code) {
       throw coded("publish_changed", "这条稿的状态已经变了，请刷新后查看");
     }
-    transitionPublish(row.id, "queued", { reason: "manual_retry", patch, checkedAttempt });
-    clearSubmission?.();
+    if (checked) {
+      const latest = submissionEvidence(current);
+      if (!latest.readable) throw evidenceUnreadable(current);
+      if (latest.mark !== checked.mark) throw coded("publish_changed", "核对之后这条的发布记录又变了，没有重新排队。请重新核对");
+    }
+    // 没有开始事件就说不清核对的是哪一次，照常重排，但不记成核对过。
+    transitionPublish(row.id, "queued", { reason: "manual_retry", patch, checkedAttempt: checked?.attempt ?? undefined });
     queuePublish(row);
+    clearSubmission?.(checked?.records);
     return true;
   }, { immediate: true });
 }
@@ -3942,16 +3952,23 @@ function submissionRecords(row) {
 /**
  * 人去平台核对的是哪一次发布。attempt 是最近一次开始发的事件；mark 是当时的全部提交证据，
  * 确认「没发出去」时再取一次，对不上就说明核对之后又有新情况，要重新核对。
+ * 读不出来时 readable 是 false，不给 mark：两次都读不出来不能算「没变」。
  */
 export function submissionEvidence(row) {
-  const attempt = open().prepare(
-    `SELECT id FROM event WHERE publish_id = ? AND type = 'publish.state_changed'
-        AND json_extract(payload_json, '$.to') IN ('auto_running', 'draft_running') ORDER BY rowid DESC LIMIT 1`,
-  ).get(row.id)?.id ?? null;
-  let records;
-  try { records = submissionRecords(row); } catch { records = "unreadable"; }
-  return { attempt, mark: JSON.stringify([row.updated_at, attempt, records]) };
+  try {
+    const attempt = open().prepare(
+      `SELECT id FROM event WHERE publish_id = ? AND type = 'publish.state_changed'
+          AND json_extract(payload_json, '$.to') IN ('auto_running', 'draft_running') ORDER BY rowid DESC LIMIT 1`,
+    ).get(row.id)?.id ?? null;
+    const records = submissionRecords(row);
+    return { readable: true, attempt, records, mark: JSON.stringify([row.updated_at, attempt, records]) };
+  } catch {
+    return { readable: false };
+  }
 }
+
+export const evidenceUnreadable = (row) =>
+  coded("evidence_unreadable", `${platformName(row.platform)}这条的发布记录读不出来，没有重新排队。请先修复记录，再重新核对`);
 
 /**
  * 「能不能确认没提交过」只在这里判断。读不懂或对不上的记录直接抛错，由调用方按「证据读不出来」处理。
@@ -3985,7 +4002,7 @@ function submissionHistory(conn, row) {
     }
     if (to === "notify_pending" && reason === "result_unconfirmed") doubt = "unconfirmed";
     else if ((to === "notify_pending" || (to === "queued" && row.mode === "manual")) && doubt !== "unconfirmed") doubt = "manual";
-    if (Object.hasOwn(payload, "checkedAttempt") && payload.checkedAttempt === attempt) doubt = null;
+    if (attempt !== null && payload.checkedAttempt === attempt) doubt = null;
   }
   // 状态和事件对不上：中间有没记下来的经过，不能当成没发过。
   if (state !== row.state) throw new Error("状态和事件对不上");

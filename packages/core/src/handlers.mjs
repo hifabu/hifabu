@@ -474,6 +474,8 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           message: "核对到了，已经发出去，没有重发" };
       }
     }
+    // 平台上查到已发出的上面已经记好。没查到又读不出本机记录，就不能让人确认重发。
+    if (!evidence.readable) throw store.evidenceUnreadable(row);
     retryReady.set(publishId, evidence);
     const platform = platformLabel(row.platform);
     const destination = row.platform === "shipinhao" ? store.publishReviewDestination(row.platform, platform) : platform;
@@ -531,13 +533,13 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       ...(unconfirmed ? { error_code: null, error_message: null } : {}),
     };
     // 旧草稿的状态迁移仍由 transitionPublish 拦截，不能清理本机点击记录。
-    if (!guarded && row.state !== "draft_pending") adapters.get(row.platform)?.adapter?.clearPublishClick?.(publishId);
-    const changed = store.requeuePublish(row, patch, {
-      clearSubmission: guarded && unconfirmed ? () => ledger.clearPublishClick(publishId) : undefined,
-      checkedAttempt: checked?.attempt,
-    });
+    const adapter = adapters.get(row.platform)?.adapter;
+    const clearSubmission = guarded
+      ? (unconfirmed ? () => ledger.clearPublishClick(publishId) : undefined)
+      : (records) => adapter?.clearPublishClick?.(publishId, records?.[0]);
+    retryReady.delete(publishId); // 一次核对只用一次，被拒绝了就要重新核对
+    const changed = store.requeuePublish(row, patch, { clearSubmission, checked });
     if (!changed) return { publishId, already: true, state: "queued" };
-    retryReady.delete(publishId);
     return { publishId, state: "queued" };
   }
 

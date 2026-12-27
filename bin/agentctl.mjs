@@ -232,7 +232,7 @@ function scopeProblem(issue, record, save, { start = false } = {}) {
   if (missing && start && INITIAL_STATES.includes(readState(issue).state)) return null;
   if (!missing && !added.length && !removed.length) return null;
   const diff = [added.length && `新增 ${added.join(", ")}`, removed.length && `删除 ${removed.join(", ")}`].filter(Boolean).join("，");
-  const why = missing ? "缺少口径基线，请核对本机记录和 scope-init 迁移结果" : `口径基线有差异（${diff}），新问题请另开单`;
+  const why = missing ? "缺少口径基线，请核对本机记录；已验收过的单用 scope-accept 补记" : `口径基线有差异（${diff}），新问题请另开单`;
   const key = JSON.stringify([missing, added, removed]);
   if (!(record.scopeNotices ?? []).includes(key)) {
     process.stderr.write(`[口径基线] #${issue.number} ${why}\n`);
@@ -2296,18 +2296,43 @@ async function cmdNewApproach(repo, { issue: number, cause, approach }) {
 
 async function cmdScopeAccept(repo, { issue: number, reason }) {
   if (!reason?.trim()) throw new Error("scope-accept 需要非空的 --reason");
+  let done = "已记录口径调整";
   await withFlowRecord(number, false, async (record, save) => {
-    if (!record.baseline) throw new Error(`#${number} 缺少口径基线，请核对本机流程记录`);
     const { data: issue } = await api(`/repos/${repo.full}/issues/${number}`);
     const { current, added, removed } = scopeDiff(issue, record);
-    if (!added.length && !removed.length) throw new Error(`#${number} 没有口径差异`);
-    const at = new Date().toISOString();
-    (record.scopeChanges ??= []).push({ previous: record.baseline.ids, current, added, removed, reason: reason.trim(), at });
-    record.baseline = { ids: current, source: "scope-accept", at };
+    const missing = !record.baseline;
+    let change = record.scopeChanges?.at(-1);
+    if (missing) {
+      // 只给升级时漏记的单补：已有未作废的验收结论。没验收过的单走首次开工。
+      const { pulls } = await loadBoard(repo, { allPages: true });
+      const pull = findPull(pulls, issue);
+      const verdict = pull && latestVerdict(await listComments(repo, pull.number), voidedCommentIds(record, pull.number));
+      if (!verdict) throw new Error(`#${number} 缺少口径基线，也没有有效的验收结论，请核对本机流程记录`);
+      if (!current.length) throw new Error(`#${number} 正文没有口径编号，不能补记基线`);
+    }
+    if (missing || added.length || removed.length) {
+      const at = new Date().toISOString();
+      change = { previous: record.baseline?.ids ?? null, current, added, removed, reason: reason.trim(), at, commentPending: true };
+      (record.scopeChanges ??= []).push(change);
+      record.baseline = { ids: current, source: "scope-accept", at };
+      save();
+    } else if (change?.commentPending) {
+      done = "已补发口径裁定评论";
+    } else {
+      throw new Error(`#${number} 没有口径差异`);
+    }
+    const summary = change.previous
+      ? `口径调整：新增 ${change.added.join("、") || "无"}，删除 ${change.removed.join("、") || "无"}。`
+      : `补记口径基线（原来缺失）：${change.current.join("、")}。`;
+    try {
+      await postComment(repo, number, `## 协调器裁定\n\n${summary}\n\n理由：${change.reason}`);
+    } catch (err) {
+      throw new Error(`#${number} 口径已记录，但裁定评论没发出去，请再运行一次同样的命令补发：${err.message}`);
+    }
+    delete change.commentPending;
     save();
-    await postComment(repo, number, `## 协调器裁定\n\n口径调整：新增 ${added.join("、") || "无"}，删除 ${removed.join("、") || "无"}。\n\n理由：${reason.trim()}`);
   });
-  process.stdout.write(`#${number} 已记录口径调整\n`);
+  process.stdout.write(`#${number} ${done}\n`);
   return 0;
 }
 
@@ -2653,7 +2678,7 @@ async function main(argv) {
             --dry-run
 
   new-approach --issue <n> --cause "..." --approach "..."   登记一次返工放行
-  scope-accept --issue <n> --reason "..."                 批准并记录口径基线修改
+  scope-accept --issue <n> --reason "..."                 批准并记录口径基线修改，或补记缺失的基线
   scope-init                                              一次性补记升级前在途基线及作废
 
   merge     脚本合并：verdict=PASS + head_sha 对齐 + ACC 逐条覆盖 + 五门禁全绿。

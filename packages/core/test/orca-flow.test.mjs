@@ -678,7 +678,7 @@ const passedChecks = () => requiredChecks.map((name) => ({ name, status: "comple
 async function offlineTick(t, {
   issues, pulls = [], prViews = {}, comments = {}, tasks = [], workers = [], worktrees = [],
   fail = {}, unknownStarts = {}, stopModes = {}, lanes = 2, acceptMax = 0, deepSeek = [], closedIssues = [], terminals = [], notePages = {},
-  checks = {}, ciRuns = {}, rerun, seedBaselines = true, rejectLabelDelete,
+  checks = {}, ciRuns = {}, rerun, seedBaselines = true, rejectLabelDelete, rejectComment,
 }) {
   const dir = mkdtempSync(join(testState, "tick-"));
   const fixture = join(dir, "orca.json");
@@ -772,6 +772,10 @@ esac
       const id = path.split("/")[2];
       retries.push(id);
       status = rerun?.(id) ?? 201;
+    } else if (req.method === "POST" && /^issues\/\d+\/comments$/.test(path) && rejectComment?.()) {
+      res.statusCode = 422;
+      res.end(JSON.stringify({ message: "测试：评论发不出去" }));
+      return;
     } else if (req.method === "POST" && /^issues\/\d+\/comments$/.test(path)) {
       let input = "";
       for await (const chunk of req) input += chunk;
@@ -2037,6 +2041,36 @@ test("ACC-harness-orca-29：冻结首次认领的编号，跨重启挡住认领�
   assert.deepEqual(record(1357).scopeChanges.map(({ added, removed, reason }) => ({ added, removed, reason })),
     [{ added: ["ACC-harness-orca-29"], removed: ["ACC-harness-route-06"], reason: "修正引用编号" }]);
   assert.match(comments[1357].at(-1).body, /修正引用编号/);
+});
+
+test("ACC-harness-orca-29：升级时已冻结的单用 scope-accept 补记基线，不解冻也不消耗许可", { skip: posixOnly }, async (t) => {
+  const frozen = boardIssue(1332, "blocked");
+  frozen.labels.push({ name: "hold:human" });
+  const issues = [frozen, boardIssue(1333, "blocked")];
+  const pulls = [{ number: 1348, body: "Closes #1332", head: { ref: "issue-1332", sha: testHead } }];
+  const comments = { 1348: [{ id: 20, body: `verdict: FAIL\nhead_sha: ${testHead}` }] };
+  let down = true;
+  const runner = await offlineTick(t, { issues, pulls, comments, seedBaselines: false, lanes: 0, acceptMax: 0, rejectComment: () => down });
+  const accept = (number) => runner.agentctl(["scope-accept", "--issue", String(number), "--reason", "升级时漏记"]);
+  const record = () => JSON.parse(readFileSync(runner.recordPath(1332), "utf8"));
+
+  await assert.rejects(accept(1333), /没有有效的验收结论/);
+  const body = frozen.body;
+  frozen.body = "没有编号";
+  await assert.rejects(accept(1332), /没有口径编号/);
+  frozen.body = body;
+
+  await assert.rejects(accept(1332), /裁定评论没发出去/);
+  assert.deepEqual(record().baseline.ids, ["ACC-harness-route-06"]);
+  assert.equal(record().scopeChanges[0].previous, null);
+  down = false;
+  await accept(1332);
+  assert.equal(record().scopeChanges.length, 1);
+  assert.match(comments[1332].at(-1).body, /原来缺失.*ACC-harness-route-06[\s\S]*升级时漏记/);
+  await assert.rejects(accept(1332), /没有口径差异/);
+  assert.equal(comments[1332].length, 1);
+  assert.equal(record().approaches, undefined);
+  assert.deepEqual(frozen.labels.map(({ name }) => name), ["s:blocked", "hold:human"]);
 });
 
 test("ACC-harness-orca-28/29：scope-init 一次补记在途基线和历史作废", { skip: posixOnly }, async (t) => {

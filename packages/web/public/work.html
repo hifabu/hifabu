@@ -164,6 +164,8 @@ details.hist[open] summary::before{transform:rotate(90deg)}
 .solo-delete>.more-menu{position:absolute;top:8px;right:12px}
 .solo-delete .sh{padding-right:42px}
 .solo-delete .more-pop{left:auto;right:0}
+[data-delete-slot]:empty{display:none}
+.delete-menu-note{display:block;padding:6px 8px;max-width:min(260px,70vw);white-space:normal;overflow-wrap:anywhere;font-size:13px;color:var(--ink2)}
 </style>
 </head>
 <body data-page="works">
@@ -245,13 +247,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   }
 
   async function load({ advance = false, canDraw } = {}) {
-    const [{ work }, deletion] = await Promise.all([
-      VK.work(id),
-      VK.request(`/api/works/${encodeURIComponent(id)}/delete`, { method: "POST", body: {} }).catch(() => null),
-    ]);
-    const deletablePublishes = new Set(deletion?.delete?.map(({ publishId }) => publishId));
-    work.canDeleteWork = Boolean(deletion?.removesWork || deletablePublishes.size);
-    for (const { p } of allEntries(work)) p.canDelete = deletablePublishes.has(p.id);
+    const { work } = await VK.work(id);
     if (canDraw && !canDraw()) return false;
     if (canDraw && JSON.stringify(state.work) === JSON.stringify(work)) return;
     state.work = work;
@@ -564,15 +560,60 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     return `<button class="covb" type="button" data-see-open="${esc(cut.id)}" title="看${esc(name)}用的视频和封面" aria-label="看${esc(name)}用的视频和封面">${inner}</button>`;
   }
 
-  const deleteDraftItem = (p) => p.canDelete
-    ? `<button class="more-item" type="button" data-delete-path="/api/publishes/${encodeURIComponent(p.id)}/delete">删除</button>` : "";
+  const draftDeletePath = (p) => ["pending_confirm", "queued", "failed", "blocked", "expired", "skipped", "canceled"].includes(p.state)
+    ? `/api/publishes/${encodeURIComponent(p.id)}/delete` : "";
 
-  function moreMenu(items, label = "更多操作") {
+  function moreMenu(items, label = "更多操作", deletePath = "", deleteLabel = "删除") {
     const clean = items.filter(Boolean);
-    if (!clean.length) return "";
-    return `<details class="more-menu"><summary class="more" aria-label="${esc(label)}">⋯</summary>` +
-      `<div class="more-pop">${clean.join("")}</div></details>`;
+    if (!clean.length && !deletePath) return "";
+    const check = deletePath ? ` data-delete-menu="${esc(deletePath)}" data-delete-label="${esc(deleteLabel)}"${clean.length ? "" : " data-delete-empty"}` : "";
+    return `<details class="more-menu"${check}><summary class="more" aria-label="${esc(label)}">⋯</summary>` +
+      `<div class="more-pop">${clean.join("")}${deletePath ? '<div data-delete-slot aria-live="polite"></div>' : ""}</div></details>`;
   }
+
+  const deletionChecks = new WeakMap();
+
+  async function checkDeletionMenu(menu, retry = false) {
+    const slot = menu.querySelector("[data-delete-slot]");
+    if (!menu.open) {
+      deletionChecks.delete(menu);
+      slot.replaceChildren();
+      return;
+    }
+    if (!menu.isConnected || (deletionChecks.has(menu) && !retry)) return;
+    const check = {};
+    deletionChecks.set(menu, check);
+    const anchor = menu.querySelector("summary");
+    if (retry) anchor.focus();
+    slot.innerHTML = '<span class="delete-menu-note">正在查能不能删…</span>';
+    const current = () => menu.isConnected && menu.open && deletionChecks.get(menu) === check;
+    const path = menu.dataset.deleteMenu;
+    try {
+      const list = await VK.request(path, { method: "POST", body: {} });
+      if (!current()) return;
+      if (!(list.removesWork || list.delete?.length)) {
+        slot.innerHTML = menu.hasAttribute("data-delete-empty")
+          ? '<span class="delete-menu-note">没有可删的内容</span>' : "";
+        return;
+      }
+      slot.innerHTML = `<button class="more-item" type="button" data-delete-path="${esc(path)}">${esc(menu.dataset.deleteLabel)}</button>`;
+      if (retry && document.activeElement === anchor) slot.querySelector("button").focus();
+    } catch (err) {
+      if (!current()) return;
+      slot.innerHTML = `<span class="delete-menu-note">没查到删除清单：${esc(err.message)}</span>` +
+        '<button class="more-item" type="button">重试</button>';
+      const retryButton = slot.querySelector("button");
+      retryButton.addEventListener("click", () => void checkDeletionMenu(menu, true));
+      if (retry && document.activeElement === anchor) retryButton.focus();
+    }
+  }
+
+  document.addEventListener("toggle", ({ target }) => {
+    if (target.matches?.("details[data-delete-menu]")) void checkDeletionMenu(target);
+  }, true);
+  window.addEventListener("pagehide", () => {
+    for (const menu of document.querySelectorAll("details[data-delete-menu][open]")) menu.open = false;
+  });
 
   let showDelete;
   function openDelete(button) {
@@ -676,6 +717,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     const enTrim = String(enTitle ?? "").trim();
     const rows = restEntries.map(({ p, cut, cutIndex }) => {
       const name = pfName(p.platform);
+      const menu = (items) => moreMenu(items, `更多：${name}`, draftDeletePath(p));
       const isPub = PUBLISHED.has(p.state);
       const isDup = (pfCounts.get(p.platform) ?? 0) > 1;
       const bad = (canDrop(p) && !p.coveredBy) || (p.state === "pending_confirm" && blocked(p)) || nowBlocked(p);
@@ -699,30 +741,30 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       } else if (p.waitingForLogin) {
         statusHtml = `<span class="say wait"><i class="dot wait"></i>${esc(reloginText(p.platform))} ${reloginLink(loginAccountId(p))}</span>`;
         actsHtml = (isEditable(p) ? editBtn : "") +
-          moreMenu([openDetItem, deleteDraftItem(p), `<button class="more-item" type="button" data-withdraw="${esc(p.id)}">不发了</button>`], `更多：${name}`);
+          menu([openDetItem, `<button class="more-item" type="button" data-withdraw="${esc(p.id)}">不发了</button>`]);
       } else if (probs) {
         statusHtml = `<span class="say bad pbk" role="alert">${blockerHtml(p)}</span>`;
         actsHtml = (p.platform === "youtube" ? editBtn : "") +
-          moreMenu([openDetItem, deleteDraftItem(p), `<button class="more-item" type="button" data-skip-pub="${esc(p.id)}">不发</button>`], `更多：${name}`);
+          menu([openDetItem, `<button class="more-item" type="button" data-skip-pub="${esc(p.id)}">不发</button>`]);
       } else if (nowBlocked(p)) {
         statusHtml = `<span class="say bad pbk" role="alert">${nowBlockHtml(p)}</span>`;
         actsHtml = editBtn +
-          moreMenu([openDetItem, deleteDraftItem(p), `<button class="more-item" type="button" data-skip-pub="${esc(p.id)}">不发</button>`], `更多：${name}`);
+          menu([openDetItem, `<button class="more-item" type="button" data-skip-pub="${esc(p.id)}">不发</button>`]);
       } else if (p.state === "pending_confirm") {
         // 暂停中原定时间已过时，时间格本身就是原定时间，不再带顺延说明。
         const late = p.shifted && !missed && !(stopped && p.originalAt <= Date.now()) ? `（原定${esc(when(p.originalAt).text)}，已顺延）` : "";
         const vis = directPublicPlatform(p) ? " · 公开发布" : "";
         statusHtml = `<span class="say wait"><i class="dot wait"></i>${rowTime(p, stopped)}${late}${vis}</span>`;
         actsHtml = editBtn +
-          moreMenu([openDetItem, deleteDraftItem(p), `<button class="more-item" type="button" data-skip-pub="${esc(p.id)}">不发</button>`], `更多：${name}`);
+          menu([openDetItem, `<button class="more-item" type="button" data-skip-pub="${esc(p.id)}">不发</button>`]);
       } else if (p.state === "queued") {
         const tm = !stopped && sendingNow(p) ? "正在发" : rowTime(p, stopped, "已确认 · ");
         statusHtml = `<span class="say">${tm}</span>`;
         actsHtml = (isEditable(p) ? editBtn : "") +
-          moreMenu([openDetItem, deleteDraftItem(p), `<button class="more-item" type="button" data-withdraw="${esc(p.id)}">不发了</button>`], `更多：${name}`);
+          menu([openDetItem, `<button class="more-item" type="button" data-withdraw="${esc(p.id)}">不发了</button>`]);
       } else if (["auto_running", "draft_running"].includes(p.state)) {
         statusHtml = `<span class="say">正在发，停不下来了</span>`;
-        actsHtml = moreMenu([openDetItem, deleteDraftItem(p)], `更多：${name}`);
+        actsHtml = menu([openDetItem]);
       } else if (isPub) {
         if (forcedPrivate(p) && p.ackedAt == null) {
           statusHtml = `<span class="say bad"><i class="dot bad"></i>已发出，但被锁成了私享</span>`;
@@ -733,7 +775,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
         }
         const openBtn = /^https?:\/\//i.test(p.url ?? "")
           ? `<a class="btn sm" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">${publishedLinkLabel(p, "打开")}</a>` : "";
-        actsHtml = openBtn + moreMenu([openDetItem, deleteDraftItem(p)], `更多：${name}`);
+        actsHtml = openBtn + menu([openDetItem]);
       } else if (p.state === "skipped") {
         statusHtml = skippedRow(p);
       } else if (p.state === "canceled") {
@@ -747,14 +789,12 @@ details.hist[open] summary::before{transform:rotate(90deg)}
         statusHtml = p.coveredBy
           ? `<span class="say">已用另一支发</span>`
           : `<span class="say bad"><i class="dot bad"></i>出了问题</span>`;
-        actsHtml = moreMenu([openDetItem, deleteDraftItem(p)], `更多：${name}`);
+        actsHtml = menu([openDetItem]);
       } else if (p.state === "notify_pending") {
         statusHtml = `<span class="say wait"><i class="dot wait"></i>待人工确认</span>`;
       }
 
-      if (p.canDelete && !actsHtml.includes("data-delete-path")) {
-        actsHtml += moreMenu([deleteDraftItem(p)], `更多：${name}`);
-      }
+      if (!actsHtml) actsHtml = menu([]);
 
       // 标题只在与主标题（及已展示的英文标题）不同、且不是成片默认回退名时才在行上注明；正常行绝不出现横屏/竖屏（同一平台有两条时除外）。
       const pTitle = String(p.title ?? "").trim();
@@ -802,7 +842,8 @@ details.hist[open] summary::before{transform:rotate(90deg)}
 
     const soloBlocks = soloEntries.map(({ p }) => {
       const card = tkHtml(p, work);
-      return p.canDelete ? `<div class="solo-delete">${moreMenu([deleteDraftItem(p)], "更多：TikTok")}${card}</div>` : card;
+      const menu = moreMenu([], "更多：TikTok", draftDeletePath(p));
+      return menu ? `<div class="solo-delete">${menu}${card}</div>` : card;
     }).join("");
     const panelHtml = (rows || missRows) ? `<div class="plat-list" data-platform-list>${rows}${missRows}</div>` : "";
     return panelHtml + soloBlocks;
@@ -924,8 +965,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     const aiLabel = aiGenerated ? "AI 生成，发布时各平台会标注" : "不是 AI 生成";
     const aiChange = aiGenerated ? "改为不是 AI 生成" : "改为 AI 生成";
     const aiButton = `<button class="link" type="button" data-ai-generated="${!aiGenerated}" title="${aiChange}" aria-label="${aiLabel}，点击${aiChange}">${aiLabel}</button>`;
-    const title = `<div class="wh-title"><h1>${esc(work.title)}</h1>${moreMenu([panel.settleWorkButton(work.id), work.canDeleteWork
-      ? `<button class="more-item" type="button" data-delete-path="/api/works/${encodeURIComponent(work.id)}/delete">删除作品</button>` : ""], "作品更多操作")}</div>`;
+    const title = `<div class="wh-title"><h1>${esc(work.title)}</h1>${moreMenu([panel.settleWorkButton(work.id)], "作品更多操作", `/api/works/${encodeURIComponent(work.id)}/delete`, "删除作品")}</div>`;
     document.title = `${work.title} · 作品详情 · Hifabu`;
     if (!(work.cuts ?? []).length) {
       main.innerHTML = `<a class="crumb" href="/works">← 作品</a><div class="wh"><div class="wh-body">${title}${aiButton}</div></div>` +

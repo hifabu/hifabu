@@ -25,6 +25,8 @@
 .work-more{flex:none;position:relative;margin-right:12px}
 .work-more summary{list-style:none;display:grid;place-content:center;min-width:34px;cursor:pointer}
 .work-more summary::-webkit-details-marker{display:none}
+.work-more .more-item{border:0;border-radius:6px;background:var(--paper);padding:7px 10px;min-height:34px;text-align:left}
+.work-more .more-item:hover{background:var(--hover)}
 .work-more>div{position:absolute;right:0;top:calc(100% + 4px);z-index:10;padding:4px;background:var(--paper);border:1px solid var(--ctl);border-radius:9px;white-space:nowrap}
 .wrow .cv{width:96px;height:54px;border-radius:8px;object-fit:cover;background:#e3e3df;flex:none}
 .wrow .grow{flex:1;min-width:0}
@@ -189,6 +191,8 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
 .delete-dialog .acts{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
 .delete-dialog .btn{min-height:44px}
 .delete-dialog [data-delete-confirm],.more-item[data-delete-path]{color:var(--bad)}
+[data-delete-slot]:empty{display:none}
+.delete-menu-note{display:block;padding:6px 8px;max-width:min(260px,70vw);white-space:normal;overflow-wrap:anywhere;font-size:13px;color:var(--ink2)}
 </style>
 </head>
 <body data-page="works">
@@ -728,40 +732,57 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
           return `<div class="work-line"><a class="wrow" href="/work?id=${encodeURIComponent(w.id)}">${cover(w.coverVersionId, 96, 54)}` +
             `<div class="grow"><div class="t">${esc(w.title)}</div>${uploaded ? `<div class="faint">${esc(uploaded)}</div>` : ""}</div>` +
             `${badges ? `<div class="pfs">${badges}</div>` : ""}${sayHtml(cls, txt)}</a>` +
-            `<div data-work-actions="${esc(w.id)}"></div></div>`;
+            `<details class="work-more" data-delete-menu="/api/works/${encodeURIComponent(w.id)}/delete" data-delete-label="删除作品" data-delete-empty><summary class="btn" aria-label="${esc(w.title)}的更多操作">⋯</summary><div><div data-delete-slot aria-live="polite"></div></div></details></div>`;
         }).join("")}</div>`
       : `<div class="panel empty">${
           !state.works.length ? "这个账号组里还没有作品。新作品送到后会出现在这里。"
             : state.q ? `没有标题里带"${esc(state.q)}"的作品。` : "这个状态下没有作品。"
         } ${state.works.length ? '<button class="link" type="button" data-f="all">看全部</button>' : ""}</div>`;
-    const list = document.getElementById("list");
-    const workById = new Map(rows.map((work) => [work.id, work]));
-    const actions = [...list.querySelectorAll("[data-work-actions]")];
-    if (actions.length) void loadDeletionMenus(actions, workById);
   }
 
-  const deletionPreviews = new WeakMap();
+  const deletionChecks = new WeakMap();
 
-  async function loadDeletionMenus(actions, workById) {
-    for (let i = 0; i < actions.length; i += 6) {
-      const batch = actions.slice(i, i + 6).filter((node) => node.isConnected);
-      await Promise.all(batch.map(async (node) => {
-        const id = node.dataset.workActions;
-        const work = workById.get(id);
-        const path = `/api/works/${encodeURIComponent(id)}/delete`;
-        if (!deletionPreviews.has(work)) {
-          deletionPreviews.set(work, VK.request(path, { method: "POST", body: {} }).catch(() => {
-            deletionPreviews.delete(work);
-            return null;
-          }));
-        }
-        const list = await deletionPreviews.get(work);
-        if (!node.isConnected || !(list?.removesWork || list?.delete?.length)) return;
-        node.innerHTML = `<details class="work-more"><summary class="btn" aria-label="${esc(work.title)}的更多操作">⋯</summary><div><button class="btn more-item" type="button" data-delete-path="${esc(path)}">删除作品</button></div></details>`;
-      }));
+  async function checkDeletionMenu(menu, retry = false) {
+    const slot = menu.querySelector("[data-delete-slot]");
+    if (!menu.open) {
+      deletionChecks.delete(menu);
+      slot.replaceChildren();
+      return;
+    }
+    if (!menu.isConnected || (deletionChecks.has(menu) && !retry)) return;
+    const check = {};
+    deletionChecks.set(menu, check);
+    const anchor = menu.querySelector("summary");
+    if (retry) anchor.focus();
+    slot.innerHTML = '<span class="delete-menu-note">正在查能不能删…</span>';
+    const current = () => menu.isConnected && menu.open && deletionChecks.get(menu) === check;
+    const path = menu.dataset.deleteMenu;
+    try {
+      const list = await VK.request(path, { method: "POST", body: {} });
+      if (!current()) return;
+      if (!(list.removesWork || list.delete?.length)) {
+        slot.innerHTML = menu.hasAttribute("data-delete-empty")
+          ? '<span class="delete-menu-note">没有可删的内容</span>' : "";
+        return;
+      }
+      slot.innerHTML = `<button class="more-item" type="button" data-delete-path="${esc(path)}">${esc(menu.dataset.deleteLabel)}</button>`;
+      if (retry && document.activeElement === anchor) slot.querySelector("button").focus();
+    } catch (err) {
+      if (!current()) return;
+      slot.innerHTML = `<span class="delete-menu-note">没查到删除清单：${esc(err.message)}</span>` +
+        '<button class="more-item" type="button">重试</button>';
+      const retryButton = slot.querySelector("button");
+      retryButton.addEventListener("click", () => void checkDeletionMenu(menu, true));
+      if (retry && document.activeElement === anchor) retryButton.focus();
     }
   }
 
+  document.addEventListener("toggle", ({ target }) => {
+    if (target.matches?.("details[data-delete-menu]")) void checkDeletionMenu(target);
+  }, true);
+  window.addEventListener("pagehide", () => {
+    for (const menu of document.querySelectorAll("details[data-delete-menu][open]")) menu.open = false;
+  });
 
   let showDelete;
   function openDelete(button) {

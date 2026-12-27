@@ -1068,6 +1068,67 @@ test("ACC-delete-07 数据库只多了记录表、索引和触发器；旧库重
   assert.throws(() => db().prepare("UPDATE publish SET state = 'queued' WHERE id = ?").run(id), /已经删除/);
 });
 
+test("ACC-delete-08 两页只在展开菜单时查询，处理空结果、重试和迟到回执", async () => {
+  for (const page of ["work", "works"]) {
+    const f = fixture();
+    const sent = f.draft("youtube");
+    const safe = f.draft("bilibili");
+    move(sent, "queued", "auto_running", "published");
+    const path = `/api/works/${f.workId}/delete`;
+    const html = readFileSync(new URL(`../../web/public/${page}.html`, import.meta.url), "utf8");
+    const script = html.slice(html.indexOf("  const deletionChecks"), html.indexOf("  let showDelete;"));
+    const requests = [];
+    let onToggle;
+    let retry;
+    const document = { addEventListener(_type, fn) { onToggle = fn; } };
+    const anchor = { focus() { document.activeElement = anchor; } };
+    const button = { focus() { document.activeElement = button; }, addEventListener(_type, fn) { retry = fn; } };
+    const slot = { innerHTML: "", replaceChildren() { this.innerHTML = ""; }, querySelector: () => button };
+    const menu = { open: false, isConnected: true, dataset: { deleteMenu: path, deleteLabel: "删除作品" },
+      matches: () => true, hasAttribute: () => true, querySelector: (selector) => selector === "summary" ? anchor : slot };
+    const toggle = (open) => { menu.open = open; onToggle({ target: menu }); };
+    const tick = () => new Promise(setImmediate);
+    runInNewContext(script, { document, window: { addEventListener() {} }, esc: String, VK: {
+      request: (path, { method, body }) => {
+        const pending = Promise.withResolvers();
+        requests.push({ path, method, body: JSON.stringify(body), ...pending });
+        return pending.promise;
+      },
+    } });
+    assert.equal(requests.length, 0);
+    anchor.focus();
+    toggle(true);
+    toggle(true);
+    assert.equal(requests.length, 1);
+    assert.deepEqual([requests[0].path, requests[0].method, requests[0].body], [path, "POST", "{}"]);
+    assert.match(slot.innerHTML, /正在查能不能删/);
+    const before = handlers["work.delete"]({ workId: f.workId });
+    assert.deepEqual(before.delete.map(({ publishId }) => publishId), [safe]);
+    requests[0].reject(new Error("发布机暂时连不上"));
+    await tick();
+    assert.match(slot.innerHTML, /没查到删除清单：发布机暂时连不上/);
+    button.focus();
+    retry();
+    assert.equal(document.activeElement, anchor);
+    requests[1].resolve(before);
+    await tick();
+    assert.match(slot.innerHTML, /data-delete-path=.*>删除作品/);
+    assert.equal(document.activeElement, button);
+    toggle(false);
+    toggle(true);
+    const stale = requests[2];
+    toggle(false);
+    remove({ publishId: safe });
+    toggle(true);
+    requests[3].resolve(handlers["work.delete"]({ workId: f.workId }));
+    await tick();
+    assert.match(slot.innerHTML, /没有可删的内容/);
+    stale.resolve(before);
+    await tick();
+    assert.doesNotMatch(slot.innerHTML, /data-delete-path/);
+  }
+});
+
 test("ACC-delete-09 两个页面显示更新后的清单，收到拒绝后由人再次确认", async () => {
   for (const page of ["work", "works"]) {
     const f = fixture();

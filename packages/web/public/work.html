@@ -567,13 +567,13 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     const clean = items.filter(Boolean);
     if (!clean.length && !deletePath) return "";
     const check = deletePath ? ` data-delete-menu="${esc(deletePath)}" data-delete-label="${esc(deleteLabel)}"${clean.length ? "" : " data-delete-empty"}` : "";
-    return `<details class="more-menu"${check}><summary class="more" aria-label="${esc(label)}">⋯</summary>` +
+    return `<details class="more-menu"><summary${check} class="more" aria-label="${esc(label)}">⋯</summary>` +
       `<div class="more-pop">${clean.join("")}${deletePath ? '<div data-delete-slot aria-live="polite"></div>' : ""}</div></details>`;
   }
 
   const deletionChecks = new WeakMap();
 
-  async function checkDeletionMenu(menu, retry = false) {
+  async function checkDeletionMenu(menu, anchor, retry = false) {
     const slot = menu.querySelector("[data-delete-slot]");
     if (!menu.open) {
       deletionChecks.delete(menu);
@@ -583,36 +583,36 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     if (!menu.isConnected || (deletionChecks.has(menu) && !retry)) return;
     const check = {};
     deletionChecks.set(menu, check);
-    const anchor = menu.querySelector("summary");
     if (retry) anchor.focus();
     slot.innerHTML = '<span class="delete-menu-note">正在查能不能删…</span>';
     const current = () => menu.isConnected && menu.open && deletionChecks.get(menu) === check;
-    const path = menu.dataset.deleteMenu;
+    const path = anchor.dataset.deleteMenu;
     try {
       const list = await VK.request(path, { method: "POST", body: {} });
       if (!current()) return;
       if (!(list.removesWork || list.delete?.length)) {
-        slot.innerHTML = menu.hasAttribute("data-delete-empty")
+        slot.innerHTML = anchor.hasAttribute("data-delete-empty")
           ? '<span class="delete-menu-note">没有可删的内容</span>' : "";
         return;
       }
-      slot.innerHTML = `<button class="more-item" type="button" data-delete-path="${esc(path)}">${esc(menu.dataset.deleteLabel)}</button>`;
+      slot.innerHTML = `<button class="more-item" type="button" data-delete-path="${esc(path)}">${esc(anchor.dataset.deleteLabel)}</button>`;
       if (retry && document.activeElement === anchor) slot.querySelector("button").focus();
     } catch (err) {
       if (!current()) return;
       slot.innerHTML = `<span class="delete-menu-note">没查到删除清单：${esc(err.message)}</span>` +
         '<button class="more-item" type="button">重试</button>';
       const retryButton = slot.querySelector("button");
-      retryButton.addEventListener("click", () => void checkDeletionMenu(menu, true));
+      retryButton.addEventListener("click", () => void checkDeletionMenu(menu, anchor, true));
       if (retry && document.activeElement === anchor) retryButton.focus();
     }
   }
 
   document.addEventListener("toggle", ({ target }) => {
-    if (target.matches?.("details[data-delete-menu]")) void checkDeletionMenu(target);
+    const anchor = target.matches?.("details") && target.querySelector(":scope > summary[data-delete-menu]");
+    if (anchor) void checkDeletionMenu(target, anchor);
   }, true);
   window.addEventListener("pagehide", () => {
-    for (const menu of document.querySelectorAll("details[data-delete-menu][open]")) menu.open = false;
+    for (const anchor of document.querySelectorAll("details[open] > summary[data-delete-menu]")) anchor.parentElement.open = false;
   });
 
   let showDelete;

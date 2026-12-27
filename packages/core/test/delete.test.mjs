@@ -1081,11 +1081,12 @@ test("ACC-delete-08 两页只在展开菜单时查询，处理空结果、重试
     let onToggle;
     let retry;
     const document = { addEventListener(_type, fn) { onToggle = fn; } };
-    const anchor = { focus() { document.activeElement = anchor; } };
+    const anchor = { focus() { document.activeElement = anchor; }, dataset: { deleteMenu: path, deleteLabel: "删除作品" },
+      hasAttribute: () => true };
     const button = { focus() { document.activeElement = button; }, addEventListener(_type, fn) { retry = fn; } };
     const slot = { innerHTML: "", replaceChildren() { this.innerHTML = ""; }, querySelector: () => button };
-    const menu = { open: false, isConnected: true, dataset: { deleteMenu: path, deleteLabel: "删除作品" },
-      matches: () => true, hasAttribute: () => true, querySelector: (selector) => selector === "summary" ? anchor : slot };
+    const menu = { open: false, isConnected: true, matches: () => true,
+      querySelector: (selector) => selector === "[data-delete-slot]" ? slot : anchor };
     const toggle = (open) => { menu.open = open; onToggle({ target: menu }); };
     const tick = () => new Promise(setImmediate);
     runInNewContext(script, { document, window: { addEventListener() {} }, esc: String, VK: {

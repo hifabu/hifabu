@@ -2,12 +2,39 @@
 // 假 Chrome：只实现驱动用到的 CDP HTTP 端点 + 最小 WebSocket 握手；收到 Browser.close 就退出。
 // FAKE_CHROME_PAGES（JSON 数组，URL 列表）决定 /json/list 里有哪些页面。
 // FAKE_CHROME_PAGE_ERROR 指定当前这页的 Chromium 网络错误码。
-import { createServer } from "node:http";
+import { createServer, request } from "node:http";
 import { createHash } from "node:crypto";
 import { appendFileSync } from "node:fs";
 
 const arg = (n) => process.argv.find((a) => a.startsWith(`--${n}=`))?.split("=")[1];
-const port = Number(arg("remote-debugging-port"));
+let port = Number(arg("remote-debugging-port"));
+const probe = port === 0;
+const echoOrigin = process.env.FAKE_CHROME_ECHO_ORIGIN;
+const probeLog = process.env.FAKE_CHROME_PROBE_LOG;
+const probeProxy = probe && arg("proxy-server");
+const proxyBypass = (arg("proxy-bypass-list") ?? "").split(";");
+async function echoResponse(url) {
+  if (probeProxy && !proxyBypass.includes(url.hostname)) {
+    return new Promise((resolve, reject) => {
+      const req = request(probeProxy, { path: url.href }, async (res) => {
+        try {
+          const chunks = [];
+          for await (const data of res) chunks.push(data);
+          resolve({ status: res.statusCode, body: Buffer.concat(chunks) });
+        } catch (err) {
+          reject(err);
+        }
+      });
+      req.on("error", reject);
+      req.end();
+    });
+  }
+  const endpoint = new URL(echoOrigin);
+  endpoint.pathname = `/${url.hostname}${url.pathname}`;
+  endpoint.search = url.search;
+  const response = await fetch(endpoint, { redirect: "error" });
+  return { status: response.status, body: Buffer.from(await response.arrayBuffer()) };
+}
 // Chrome's second launch exits successfully when it hands off to the profile's live process.
 const existingPid = Number(process.env.FAKE_CHROME_EXISTING_PID);
 if (existingPid) {
@@ -22,6 +49,8 @@ const exitOnLastTab = process.env.FAKE_CHROME_EXIT_ON_LAST_TAB === "1";
 let failNewTab = process.env.FAKE_CHROME_FAIL_FIRST_NEW_TAB === "1";
 let nextTab = 1;
 let exiting = false;
+const streams = new Map();
+let streamId = 0;
 const target = (id, url) => ({ id, type: "page", url, webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/${id}` });
 const pageError = process.env.FAKE_CHROME_PAGE_ERROR;
 const cdpLog = process.env.FAKE_CHROME_CDP_LOG;
@@ -60,7 +89,7 @@ server.on("upgrade", (req, socket) => {
     const header = out.length < 126 ? Buffer.from([0x81, out.length]) : Buffer.from([0x81, 126, out.length >> 8, out.length & 0xff]);
     socket.write(Buffer.concat([header, out]));
   };
-  socket.on("data", (buf) => {
+  socket.on("data", async (buf) => {
     // 客户端帧一律带掩码。假 Chrome 的 CDP 消息都是单帧文本。
     if ((buf[0] & 0x0f) !== 1) return; // 关闭帧等非文本帧忽略
     const extended = (buf[1] & 0x7f) === 126;
@@ -70,7 +99,7 @@ server.on("upgrade", (req, socket) => {
     const text = Buffer.from(buf.subarray(start + 4, start + 4 + len).map((b, i) => b ^ mask[i % 4])).toString();
     const msg = JSON.parse(text);
     if (cdpLog) appendFileSync(cdpLog, `${JSON.stringify({ target: req.url, method: msg.method, params: msg.params })}\n`);
-    if (browser && msg.method === "Browser.close") process.exit(0);
+    if (browser && msg.method === "Browser.close" && !process.argv.includes("--fake-hang-close")) process.exit(0);
     // .invalid 像断网/DNS 失败；domReady 模拟 DOM 就绪、资源还在加载。
     const failNav = msg.method === "Page.navigate" && String(msg.params?.url).includes(".invalid");
     let result = {};
@@ -88,8 +117,31 @@ server.on("upgrade", (req, socket) => {
     }
     if (msg.method === "Storage.getCookies") result = { cookies: [] };
     if (msg.method === "Page.getFrameTree") {
-      result = { frameTree: { frame: pageError ? { url: "chrome-error://chromewebdata/", unreachableUrl: pages[0] } : { url: pages[0] } } };
+      result = { frameTree: { frame: pageError ? { url: "chrome-error://chromewebdata/", unreachableUrl: pages[0] } : { id: "frame", url: pages[0] } } };
     }
+    if (probe && msg.method === "Network.loadNetworkResource") {
+      try {
+        if (msg.params.options.includeCredentials !== false || msg.params.options.disableCache !== true || msg.params.frameId !== "frame") {
+          throw new Error("probe did not disable credentials and cache");
+        }
+        const { status, body } = await echoResponse(new URL(msg.params.url));
+        const resource = { success: status >= 200 && status < 300, httpStatusCode: status };
+        if (resource.success) {
+          resource.stream = String(++streamId);
+          streams.set(resource.stream, body);
+        }
+        result = { resource };
+      } catch (err) {
+        result = { resource: { success: false, netErrorName: err.message } };
+      }
+    }
+    if (msg.method === "IO.read") {
+      const data = streams.get(msg.params.handle);
+      const chunk = data.subarray(0, msg.params.size);
+      streams.set(msg.params.handle, data.subarray(chunk.length));
+      result = { data: chunk.toString("base64"), base64Encoded: true, eof: chunk.length === data.length };
+    }
+    if (msg.method === "IO.close") streams.delete(msg.params.handle);
     if (msg.method === "Runtime.evaluate") result = { result: { value: pageError ?? "loading" } };
     writeMessage({ id: msg.id, result });
   });
@@ -100,6 +152,13 @@ if (Number.isNaN(port) || process.argv.includes("--fake-no-listener")) {
   process.send?.("ready");
   setInterval(() => {}, 60_000);
 } else {
-  server.listen(port, "127.0.0.1", () => process.send?.(server.address().port));
+  server.listen(port, "127.0.0.1", () => {
+    port = server.address().port;
+    if (probe) {
+      if (probeLog) appendFileSync(probeLog, `${JSON.stringify({ pid: process.pid, profile: arg("user-data-dir") })}\n`);
+      process.stderr.write(`DevTools listening on ws://127.0.0.1:${port}/devtools/browser/x\n`);
+    }
+    process.send?.(port);
+  });
 }
 process.on("SIGTERM", () => process.exit(0));

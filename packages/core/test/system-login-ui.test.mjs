@@ -16,6 +16,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { chromeUnder } from "../../../scripts/ci/test-cleanup.mjs";
+import { buildMmdb, city } from "./fixtures/mmdb.mjs";
 
 const HOME = mkdtempSync(join(tmpdir(), "vk-sys-login-"));
 process.env.HIFABU_HOME = HOME;
@@ -24,7 +25,7 @@ const core = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
 const { startDaemon } = await import("../src/daemon.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
-const { browserPageText, setPageText } = await import("../src/egress.mjs");
+const { browserPageText, setPageText, geoDir, GEO_FILES, LINES } = await import("../src/egress.mjs");
 const driver = await import("../../driver-browser/src/index.mjs");
 
 const missing = driver.browserReady();
@@ -150,6 +151,7 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     },
   };
   const logs = [];
+  const localEchoIp = "11.0.113.42";
   const releaseNotes = "## 更新内容\n- 通用文案按字段覆盖\n- 现在发和预约发\n<em>保留原文</em>";
   const markOk = (id) => db.prepare("UPDATE account SET state='ok', last_checked_at=? WHERE id=?").run(Date.now(), id);
   const qrAdapter = (scanWith, sms) => ({
@@ -169,7 +171,7 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
       return core_["platform.list"]();
     },
     "component.list": () => ({ components: [{ name: "biliup", installed: true }] }),
-    "machine.status": (args) => ({ echo: "203.0.113.42", ...core_["machine.status"](args), name: "书房的 Mac" }), // 本地 IP 回显，截图里不放真实主机名
+    "machine.status": (args) => ({ echo: localEchoIp, ...core_["machine.status"](args), name: "书房的 Mac" }), // 本地 IP 回显，截图里不放真实主机名
     "account.login.qr": async ({ accountId }) => {
       script.qrCalls++;
       script.qr = "waiting";
@@ -227,7 +229,12 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
 
   const daemon = await startDaemon({ handlers, runQueue: false, port: 0, socketPath: join(HOME, "sys.sock"), log: (l) => logs.push(String(l)) });
   const base = `http://127.0.0.1:${daemon.port}`;
-  setPageText(() => browserPageText(`${base}/api/machine`));
+  const probeReads = [];
+  setPageText(async (url) => {
+    const { echo } = JSON.parse(await browserPageText(`${base}/api/machine`));
+    probeReads.push(url);
+    return url === LINES[0].echo ? JSON.stringify({ code: 0, data: { addr: echo } }) : echo;
+  });
   t.after(async () => {
     try {
       await Promise.all([driver.closeAllAccounts({ shutdown: true }), daemon.close()]);
@@ -483,6 +490,8 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     await watch();
 
     // ── ACC-ytapp-02 / 04：内置凭证走授权入口，自己的项目从账号菜单展开 ──
+    mkdirSync(geoDir(), { recursive: true });
+    writeFileSync(join(geoDir(), GEO_FILES.city), buildMmdb([{ cidr: "11.0.113.0/24", data: city("US", "United States", "Los Angeles") }]));
     youtube.configured = true;
     youtube.source = "builtin";
     youtube.authorize = true;
@@ -525,8 +534,9 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     assert.doesNotMatch(await rowText(ytId), /Google 还在审核/);
     youtube.authorize();
     await waitNormal(ytId, "改用内置应用授权完成");
-    assert.ok(chromeUnder([driver.accountProfile("egress-probe")]).length, "授权成功时启动了探测 Chrome");
-    assert.deepEqual(store.getEgress()?.lines.map(({ ip }) => ip), ["203.0.113.42", "203.0.113.42"], "两条线路都通过 Chrome 读取本地回显");
+    assert.deepEqual(probeReads.slice(-2), LINES.map(({ echo }) => echo), "授权成功时两条线路都通过探测 Chrome 读取了回显");
+    assert.equal(existsSync(driver.accountProfile("egress-probe")), false, "探测不再创建固定的浏览器目录");
+    assert.deepEqual(store.getEgress()?.lines.map(({ ip }) => ip), [localEchoIp, localEchoIp], "两条线路都记录了 Chrome 读取的本地回显");
 
     // ── ACC-layout-07（走查 A2）：网页上移除账号，行内确认一次后移除 ──
     await click(`${row(ytId)} [data-accmenu]`);

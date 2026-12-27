@@ -15,10 +15,11 @@
 import { readEnv } from "../../core/src/env.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { spawn, execFile, execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readFile, readlink, rm } from "node:fs/promises";
 import { createServer } from "node:net";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 
@@ -338,9 +339,9 @@ export function cookiePersistenceCheck({ env = process.env, managername } = {}) 
 
 const base = (port) => `http://127.0.0.1:${port}`;
 
-async function probeVersion(port, expectedSocket = null) {
+async function probeVersion(port, expectedSocket = null, timeout = 1500) {
   try {
-    const r = await fetch(`${base(port)}/json/version`, { signal: AbortSignal.timeout(1500) });
+    const r = await fetch(`${base(port)}/json/version`, { signal: AbortSignal.timeout(timeout) });
     if (r.ok && expectedSocket) {
       const { webSocketDebuggerUrl } = await r.json();
       return webSocketDebuggerUrl === expectedSocket ? "ok" : "occupied";
@@ -999,12 +1000,15 @@ async function ensureInstance(accountId, opts = {}) {
 }
 
 async function browserSocket(port) {
-  const webSocketDebuggerUrl = await localBrowserDebuggerUrl(port);
+  return connectBrowserSocket(await localBrowserDebuggerUrl(port));
+}
+
+async function connectBrowserSocket(webSocketDebuggerUrl, timeout = 5000) {
   const ws = new WebSocket(webSocketDebuggerUrl);
   try {
     await new Promise((resolveOpen, rejectOpen) => {
       const failed = () => rejectOpen(new Error("连不上 Chrome 浏览器目标"));
-      const timer = setTimeout(failed, 5000);
+      const timer = setTimeout(failed, timeout);
       timer.unref?.();
       ws.onopen = () => {
         clearTimeout(timer);
@@ -1177,12 +1181,13 @@ async function createBackgroundTarget(port) {
   }
 }
 
-async function createForegroundTarget(port) {
+async function createForegroundTarget(port, signal = AbortSignal.timeout(10e3), probe = false) {
   let res;
   try {
     res = await fetch(`${base(port)}/json/new?${encodeURIComponent("about:blank")}`, {
       method: "PUT",
-      signal: AbortSignal.timeout(10e3),
+      signal,
+      ...(probe ? { redirect: "error" } : {}),
     });
   } catch (err) {
     throw new Error(`连不上端口 ${port} 的 Chrome：${err.message}`);
@@ -1200,10 +1205,10 @@ class NavigationDialogError extends AdapterError {
   }
 }
 
-async function newTab(instance, { background, platformLabel, onNote, signal }) {
+async function newTab(instance, { background, platformLabel, onNote, signal, probe = false }) {
   clearTimeout(instance.idleTimer);
   instance.idleTimer = null;
-  const target = await (background ? createBackgroundTarget(instance.port) : createForegroundTarget(instance.port));
+  const target = await (background ? createBackgroundTarget(instance.port) : createForegroundTarget(instance.port, probe ? signal : undefined, probe));
   const closeTarget = async () => {
     if (instances.get(instance.accountId) !== instance) return;
     await fetch(`${base(instance.port)}/json/close/${encodeURIComponent(target.id)}`, { signal: AbortSignal.timeout(5000) }).catch(() => {});
@@ -1212,6 +1217,9 @@ async function newTab(instance, { background, platformLabel, onNote, signal }) {
   try {
     signal?.throwIfAborted();
     if (!target.webSocketDebuggerUrl) throw new Error(`Chrome 没有返回 tab 调试地址（端口 ${instance.port}）`);
+    if (probe && !target.webSocketDebuggerUrl.startsWith(`ws://127.0.0.1:${instance.port}/devtools/page/`)) {
+      throw new Error("Chrome 没有返回本机探测页调试地址");
+    }
     ws = new WebSocket(target.webSocketDebuggerUrl);
     await new Promise((resolveOpen, rejectOpen) => {
       const failed = () => finish(new Error("连不上 Chrome 调试端口"));
@@ -1836,7 +1844,7 @@ async function newTab(instance, { background, platformLabel, onNote, signal }) {
     },
   });
 
-  if (!background) {
+  if (!background && !probe) {
     const abort = () => void tab.close();
     signal?.addEventListener("abort", abort, { once: true });
     try {
@@ -1858,6 +1866,217 @@ async function newTab(instance, { background, platformLabel, onNote, signal }) {
 }
 
 // ------------------------------------------------------------------ 对外入口
+
+const probeClosers = new Set();
+const PROBE_OWNER = ".vk-egress-owner";
+
+async function probeProcess(pid, profile, timeout) {
+  const options = { ...processQueryOptions, timeout };
+  let created, executable, args;
+  if (isWindows) {
+    const { stdout } = await execFileAsync(windowsTool("WindowsPowerShell", "v1.0", "powershell.exe"), [
+      "-NoProfile", "-NonInteractive", "-Command",
+      "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; " +
+      `Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}' | Select-Object ProcessId, ExecutablePath, CommandLine, @{Name='Created';Expression={[string]$_.CreationDate.Ticks}} | ConvertTo-Json -Compress`,
+    ], options);
+    const info = JSON.parse(stdout);
+    if (info.ProcessId !== pid || !info.CommandLine) return null;
+    ({ Created: created, ExecutablePath: executable } = info);
+    args = windowsCommandArgs(info.CommandLine);
+  } else if (process.platform === "linux") {
+    const proc = `/proc/${pid}`;
+    const [stat, exe, cmdline] = await Promise.all([
+      readFile(`${proc}/stat`, "utf8"),
+      readlink(`${proc}/exe`),
+      readFile(`${proc}/cmdline`, "utf8"),
+    ]);
+    created = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+    executable = exe;
+    args = cmdline.split("\0");
+  } else {
+    const { stdout } = await execFileAsync("ps", ["-ww", "-p", String(pid), "-o", "lstart=", "-o", "command="], {
+      ...options, env: { ...process.env, LC_ALL: "C" },
+    });
+    const command = stdout.trimStart();
+    created = command.slice(0, 24);
+    ({ stdout: executable } = await execFileAsync("ps", ["-ww", "-p", String(pid), "-o", "comm="], options));
+    executable = executable.trim();
+    // ps combines argv on macOS. Match the full directory up to the next launch switch.
+    args = [...command.slice(24).matchAll(/(?:^|\s)(--user-data-dir=.*?)(?=\s--[\w-]+|\s*$)/g)].map((m) => m[1]);
+  }
+  const directories = args.filter((arg) => /^--user-data-dir(?:=|$)/i.test(arg));
+  if (!created || !executable || directories.length !== 1 || directories[0] !== `--user-data-dir=${profile}`) return null;
+  return { pid, created, executable, profile };
+}
+
+export function sameProbeProcess(original, current) {
+  return Boolean(original && current && original.pid === current.pid && original.created === current.created &&
+    original.executable === current.executable && original.profile === current.profile);
+}
+
+const probeChildAlive = (child) => Boolean(child?.pid && child.exitCode === null && child.signalCode === null);
+
+async function waitForProbeExit(child, timeout) {
+  if (!probeChildAlive(child)) return;
+  await new Promise((resolveExit) => {
+    const finished = () => {
+      clearTimeout(timer);
+      child.off("exit", finished);
+      resolveExit();
+    };
+    const timer = setTimeout(finished, timeout);
+    child.once("exit", finished);
+  });
+}
+
+/**
+ * A fresh profile and random debugging port per round. Account profiles, the account pool,
+ * and previous probe profiles are never consulted.
+ */
+export async function openProbeBrowser({ startBy = performance.now() + 8000, closeBy = performance.now() + 45e3 } = {}) {
+  checkNotShuttingDown();
+  const chrome = configuredChrome();
+  if (!chrome) throw new Error(browserReady());
+  const profile = mkdtempSync(join(realpathSync(tmpdir()), "vk-egress-profile-"));
+  const directory = lstatSync(profile);
+  const owner = randomUUID();
+  const marker = join(profile, PROBE_OWNER);
+  writeFileSync(marker, owner, { flag: "wx", mode: 0o600 });
+  const stillOwned = () => {
+    const current = lstatSync(profile);
+    return current.isDirectory() && !current.isSymbolicLink() && current.dev === directory.dev && current.ino === directory.ino &&
+      realpathSync(profile) === profile && lstatSync(marker).isFile() && readFileSync(marker, "utf8") === owner;
+  };
+  const fixture = process.env.NODE_TEST_CONTEXT && chrome.endsWith(".mjs");
+  const args = [
+    ...chromeArgs({ port: 0, profile, headless: true, network: "system" }),
+    "--disable-background-networking", "--disable-extensions", "--disable-sync", "about:blank",
+  ];
+  const child = spawn(fixture ? process.execPath : chrome, fixture ? [chrome, ...args] : args, {
+    detached: true, windowsHide: true, stdio: ["ignore", "ignore", "pipe"],
+  });
+  child.unref();
+  child.stderr.unref();
+  child.stderr.setEncoding("utf8");
+  let startupLog = "";
+  let debuggerUrl;
+  let spawnError;
+  let tab;
+  let closing;
+  child.on("error", (error) => { spawnError = error; });
+  child.stderr.on("data", (chunk) => {
+    if (debuggerUrl) return;
+    startupLog = (startupLog + chunk).slice(-4096);
+    debuggerUrl = startupLog.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[\w-]+)\s/)?.[1];
+  });
+  const remaining = (deadline) => Math.max(1, Math.floor(deadline - performance.now()));
+  const identity = child.pid
+    ? probeProcess(child.pid, profile, Math.min(2000, remaining(startBy))).catch(() => null)
+    : Promise.resolve(null);
+  let startedIdentity;
+  const close = () => closing ??= (async () => {
+    tab?.__dispose();
+    if (!stillOwned()) throw new Error(`跳过探测清理：目录归属已变化（${profile}）`);
+    if (probeChildAlive(child) && debuggerUrl) {
+      let ws;
+      try {
+        ws = await connectBrowserSocket(debuggerUrl, Math.min(500, remaining(closeBy)));
+        if (probeChildAlive(child)) ws.send(JSON.stringify({ id: 1, method: "Browser.close" }));
+      } catch {
+        // The child may already have disconnected; check its exit before forcing anything.
+      } finally {
+        ws?.close();
+      }
+      await waitForProbeExit(child, Math.min(1000, remaining(closeBy)));
+    }
+    if (probeChildAlive(child)) {
+      const original = startedIdentity ?? await identity;
+      const current = await probeProcess(child.pid, profile, Math.min(2000, remaining(closeBy))).catch(() => null);
+      if (probeChildAlive(child)) {
+        if (performance.now() >= closeBy || !sameProbeProcess(original, current) || !stillOwned()) {
+          throw new Error(`跳过探测清理：无法核对 Chrome 进程归属（PID ${child.pid}，${profile}）`);
+        }
+        // Signal only the launched browser, never the PID's whole process tree.
+        child.kill("SIGKILL");
+        await waitForProbeExit(child, Math.min(1000, remaining(closeBy)));
+      }
+    }
+    if (probeChildAlive(child) || !stillOwned()) throw new Error(`跳过清理未确认可删除的探测目录（${profile}）`);
+    await rm(profile, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 });
+  })().finally(() => probeClosers.delete(close));
+  probeClosers.add(close);
+
+  try {
+    while (!debuggerUrl && probeChildAlive(child) && !closing && performance.now() < startBy) {
+      // Some Windows Chrome builds only write their debugging address in the profile.
+      try {
+        const [port, path] = readFileSync(join(profile, "DevToolsActivePort"), "utf8").trim().split(/\r?\n/);
+        if (/^\d+$/.test(port) && /^\/devtools\/browser\/[\w-]+$/.test(path)) debuggerUrl = `ws://127.0.0.1:${port}${path}`;
+      } catch (err) {
+        if (err.code !== "ENOENT") throw err;
+      }
+      if (!debuggerUrl) await sleep(50);
+    }
+    if (!debuggerUrl || !probeChildAlive(child) || closing) {
+      throw spawnError ?? new Error(`Chrome 探测启动失败（${child.exitCode ?? child.signalCode ?? "超时"}）：${startupLog}`);
+    }
+    const port = Number(new URL(debuggerUrl).port);
+    if (await probeVersion(port, debuggerUrl, Math.min(1500, remaining(startBy))) !== "ok" ||
+        !probeChildAlive(child) || closing || performance.now() >= startBy) {
+      throw new Error("Chrome 探测调试地址没有在限时内通过核对");
+    }
+    const [openedTab, processInfo] = await Promise.all([
+      newTab({ port, tabs: new Set(), network: "system" }, { probe: true, signal: AbortSignal.timeout(remaining(startBy)) }),
+      identity.then((info) => info ?? probeProcess(child.pid, profile, Math.min(2000, remaining(startBy))).catch(() => null)),
+    ]);
+    startedIdentity = processInfo;
+    tab = openedTab;
+    if (closing) {
+      tab.__dispose();
+      throw new Error("服务正在关闭，不能启动 Chrome");
+    }
+    return {
+      async getText(url, timeout = 5000) {
+        const until = performance.now() + timeout;
+        const send = (method, params) => {
+          if (performance.now() >= until) throw new Error("回显请求超时");
+          return tab.send(method, params, remaining(until));
+        };
+        const { frameTree } = await send("Page.getFrameTree");
+        const { resource } = await send("Network.loadNetworkResource", {
+          frameId: frameTree.frame.id, url, options: { disableCache: true, includeCredentials: false },
+        });
+        try {
+          if (!resource.success || !(resource.httpStatusCode >= 200 && resource.httpStatusCode < 300) || !resource.stream) {
+            throw new Error(`回显请求失败（${resource.netErrorName ?? resource.httpStatusCode ?? "无有效响应"}）`);
+          }
+          const limit = 16 * 1024;
+          const chunks = [];
+          let size = 0;
+          while (size <= limit) {
+            const { data, base64Encoded, eof } = await send("IO.read", { handle: resource.stream, size: limit + 1 - size });
+            const chunk = Buffer.from(data, base64Encoded ? "base64" : "utf8");
+            size += chunk.length;
+            if (size > limit) break;
+            chunks.push(chunk);
+            if (eof) return Buffer.concat(chunks).toString("utf8");
+          }
+          throw new Error("回显响应过长");
+        } finally {
+          if (resource.stream) void tab.send("IO.close", { handle: resource.stream }, 500).catch(() => {});
+        }
+      },
+      close,
+    };
+  } catch (error) {
+    try {
+      await close();
+    } catch (cleanup) {
+      throw new AggregateError([error, cleanup], `${error.message}；${cleanup.message}`);
+    }
+    throw error;
+  }
+}
 
 /**
  * 用该账号的 profile 打开（或复用）一个 tab。
@@ -2025,7 +2244,9 @@ export async function closeAllAccounts({ shutdown = false } = {}) {
     // 等空位的启动任务要先退出，否则下面会一直等它们，而它们又在等实例关闭。
     for (const { reject } of slotWaiters.splice(0)) reject(new Error("服务正在关闭，不能启动 Chrome"));
   }
-  await Promise.allSettled([...starting.values()].map(({ task }) => task));
+  await Promise.allSettled([...starting.values()].map(({ task }) => task).concat(
+    [...probeClosers].map((close) => close().catch((err) => console.warn(`[egress] ${err.message}`))),
+  ));
   const ids = [...instances.keys()];
   const results = await Promise.allSettled(ids.map((id) => closeAccount(id)));
   return ids.filter((_, i) => results[i].status === "fulfilled").length;

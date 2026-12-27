@@ -279,6 +279,7 @@ test("ACC-cloud-10: 首页中英文两版页头都有登录，手机宽度不收
   }
   const css = readFileSync(join(REPO, "site/home/page.css"), "utf8");
   assert.match(css, /\.nav:not\(\.is-open\) \.nav__actions>\.login\{display:inline-flex\}/);
+  assert.match(css, /\.nav:not\(\.is-open\) \.nav__actions>\.lang\{display:inline-flex\}/, "平板和手机宽度的页头也能切换语言");
 });
 
 test("首页中英文互相指向，引用的本地文件都在", () => {

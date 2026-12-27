@@ -223,22 +223,26 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   const retryButton = (p, cls) => `<button class="${cls}" type="button" data-retry="${esc(p.id)}"${canRetryFailure(p) ? ` data-failure-revision="${esc(p.failureRevision)}"` : ""}>再试一次</button>`;
   const reviewLink = (p) => openPublished(/^https?:\/\//i.test(p.url ?? "") ? p.url : reviewDestinations[p.platform], "去平台核对");
 
-  const filePathStart = /file:\/{1,3}|[a-z]:[\\/]|[\\/]|~\/|\.{1,2}[\\/]/i;
-  const relativePathStart = /[^\s\\/:：，。；！？、（）()<>[\]"'`“‘][^\\/:：，。；！？、（）()<>[\]]*?(?<!\s)[\\/](?=\S|$)/u;
-  const mediaFilename = /[\w\p{L}\p{N}][^\r\n:：，。；！？、/\\<>()（）]*\.(?:mp4|m4v|mov|webm|mkv|avi|jpg|jpeg|png|webp|gif|heic|bmp|tiff?)\b/iu;
-  const webUrl = /https?:\/\/[^\s<>"'，。；：！？、（）]+/i;
-  // Keep a URL's public part. For a suspected file path, hide the entire tail, including
-  // anything after a space, a closing quote, or a truncated filename.
-  const sensitiveRun = new RegExp(
-    webUrl.source + String.raw`|(^|[\s：:（(，,；;、【\[])(?:["'\x60“‘][ \t]*)?(?:` +
-    [filePathStart, relativePathStart, mediaFilename].map((pattern) => pattern.source).join("|") + String.raw`)[\s\S]*`,
-    "giu",
-  );
+  // 网址到中文、引号、括号、反斜杠为止；查询参数和片段整段丢掉。
+  const webUrl = /https?:\/\/[\w\-.~:/@!$&*+=%]+(?:[?#][^\s<>"'，。；：！？、（）]*)?/gi;
+
+  // 不猜路径在哪里结束：网址以外一出现斜杠或媒体文件名，就一直遮到末尾。
+  function hidePaths(message) {
+    const text = message.replace(webUrl, (url) => url.split(/[?#]/, 1)[0]);
+    const masked = text.replace(webUrl, (url) => "_".repeat(url.length));
+    const found = masked.search(/[\\/]|\.(?:mp4|m4v|mov|webm|mkv|avi|jpg|jpeg|png|webp|gif|heic|bmp|tiff?)(?![a-z0-9])/i);
+    if (found < 0) return text;
+    // 取第一个消息冒号：靠后的冒号可能是目录名的一部分。盘符后的冒号不算。
+    const colon = /(?<!(?<![a-z])[a-z](?=.[\\/]))(?:：|: )/i.exec(masked.slice(0, found));
+    if (colon) return text.slice(0, colon.index + colon[0].length) + "文件";
+    // 没有冒号时，只认这几种起点：开头的绝对或点号路径、盘符、网络共享、file://、引号紧跟绝对路径。
+    const start = /^(?=[\\/]|~[\\/]|\.{1,2}[\\/])|(?<![a-z])(?=[a-z]:[\\/]|file:\/)|(?<=^|[\s（(])(?=\\\\|["'`“‘](?:[\\/]|~[\\/]|[a-z]:[\\/]))/i.exec(masked);
+    return start && start.index <= found ? text.slice(0, start.index) + "文件" : noFailureReason;
+  }
 
   function failureReason(p, message = p.error?.message ?? p.failureMessage) {
     const code = p.error?.code;
-    let display = String(message ?? "").replace(sensitiveRun,
-      (match, boundary) => boundary === undefined ? match.split(/[?#]/, 1)[0] : boundary + "文件");
+    let display = hidePaths(String(message ?? ""));
     display = display.replace(/(?:错误码|\berror[_ ]?code|\bcode)\s*[:：=]\s*["']?[\w-]+["']?/gi, "");
     if (/^[a-z0-9_-]+$/i.test(code ?? "")) {
       display = display.replace(new RegExp(`(?<![\\w-])${code}(?![\\w-])`, "gi"), "");

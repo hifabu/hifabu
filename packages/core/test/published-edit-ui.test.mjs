@@ -186,12 +186,15 @@ test("ACC-fail-row-01 行上展示两行以内的失败原因，经过保留全�
     "素材/没有后缀的文件",
     "素材/",
     "file:///Users/demo/原片.mp4",
+    "私人（第二版）目录/原片.mp4",
+    "素材 Folder /剪辑/原片.mp4",
   ];
   const unknown = (id, message) => ({ id, platform: "youtube", state: "failed", error: { code: "unknown", message } });
   const publishes = [
     ...paths.map((path, i) => unknown(`path-${i}`, "读取素材失败：" + path)),
     unknown("url", "[unknown] ENOENT 上传停止。帮助 https://example.invalid/help/index.html?token=local#debug"),
     unknown("path-after-url", "帮助 https://example.invalid/?token=local；读取素材失败：/Users/demo/原片.mp4"),
+    unknown("path-after-url-short", "帮助 https://example.invalid/?token=local；读取素材失败：/Users/demo/a.mp4"),
     { id: "missing", platform: "xiaohongshu", state: "blocked" },
     { id: "long", platform: "tiktok-api", state: "expired", error: { code: "timeout", message: long } },
     { ...unknown("covered", "这支成片的失败原因"), coveredBy: { cutTitle: "竖屏", state: "published" } },
@@ -204,6 +207,7 @@ test("ACC-fail-row-01 行上展示两行以内的失败原因，经过保留全�
   assert.match(url, /上传停止。帮助 https:\/\/example\.invalid\/help\/index\.html/);
   assert.doesNotMatch(url, /unknown|ENOENT|token=local|#debug|出了问题/);
   assert.match(platformRow(main.innerHTML, "path-after-url"), /https:\/\/example\.invalid\/；读取素材失败：文件<\/p>/);
+  assert.match(platformRow(main.innerHTML, "path-after-url-short"), /failure-reason">帮助 https:\/\/example\.invalid\/；读取素材失败：文件<\/p>/);
   assert.match(platformRow(main.innerHTML, "missing"), /没发出去，原因没记下来/);
   assert.match(platformRow(main.innerHTML, "long"), /class="say bad failure-reason"/);
   assert.match(source("work.html"), /\.plat-row \.failure-reason\{[^}]*-webkit-line-clamp:2;[^}]*overflow:hidden/);
@@ -213,6 +217,68 @@ test("ACC-fail-row-01 行上展示两行以内的失败原因，经过保留全�
   const history = main.innerHTML.split('<details class="panel hist" id="history" open>')[1];
   assert.ok(history?.includes(long));
   for (const path of paths) assert.ok(history?.includes(path), path);
+});
+
+test("ACC-fail-row-01 路径从消息冒号遮到末尾，起点拿不准时用通用说明", async () => {
+  const generic = "没发出去，原因没记下来";
+  const cases = [
+    // 相对路径、空格、括号、引号、中英文标点
+    ["读取素材失败：秘档/甲片.mov", "读取素材失败：文件"],
+    ["读取素材失败：秘档 一号 /甲片 终版.mov，请重试", "读取素材失败：文件"],
+    ["读取素材失败：秘档(二)[备份]/甲片（终）.mov", "读取素材失败：文件"],
+    ["读取素材失败：“秘档”/‘甲片’.mov 不存在", "读取素材失败：文件"],
+    ["读取素材失败：秘档。一，二；三！四？/甲片、乙.mov", "读取素材失败：文件"],
+    ["上传停止: 秘档/甲片.mov", "上传停止: 文件"],
+    ["读取素材失败：..\\秘档\\甲片.mov", "读取素材失败：文件"],
+    // Windows 与 UNC
+    ["读取素材失败：D:\\秘档 一号\\甲片.mov", "读取素材失败：文件"],
+    ["读取素材失败：d:/秘档/甲片.mov", "读取素材失败：文件"],
+    ["读取素材失败：\\\\秘机\\秘档\\甲片.mov", "读取素材失败：文件"],
+    // 路径里带冒号、多个冒号
+    ["读取素材失败：秘档/第一: 花絮/甲片：终.mov", "读取素材失败：文件"],
+    ["读取素材失败：第一集：花絮/甲片.mov", "读取素材失败：文件"],
+    ["上传失败：读取素材失败: /Users/demo/甲片.mov", "上传失败：文件"],
+    ["ENOENT: no such file or directory, open '/Users/demo/甲片.mov'", "文件"],
+    // 网址在前或在后
+    ["帮助 https://example.invalid/a/b?path=/Users/demo#x。读取素材失败：秘档/甲片.mov", "帮助 https://example.invalid/a/b。读取素材失败：文件"],
+    ["读取素材失败：秘档/甲片.mov；帮助 https://example.invalid/help", "读取素材失败：文件"],
+    ["帮助 https://example.invalid/help看秘档/甲片.mov", generic],
+    ["帮助 https://example.invalid/help?a=1,token=local。稍后再试", "帮助 https://example.invalid/help。稍后再试"],
+    // 只有文件名
+    ["读取素材失败：甲片 终版.MOV", "读取素材失败：文件"],
+    ["读取素材失败：甲片.jpeg已损坏", "读取素材失败：文件"],
+    // 没有消息冒号：起点能确定就从起点遮
+    ["/Users/demo/甲片.mov 读不到", "文件"],
+    ["~/秘档/甲片.mov", "文件"],
+    ["./秘档/甲片.mov", "文件"],
+    ["打不开 D:\\秘档\\甲片.mov", "打不开 文件"],
+    ["打不开 \\\\秘机\\秘档\\甲片.mov", "打不开 文件"],
+    ["打不开 file:///Users/demo/甲片.mov", "打不开 文件"],
+    ["打不开 '/Users/demo/甲片.mov' 了", "打不开 文件"],
+    ["打不开（“D:\\秘档\\甲片.mov”）", "打不开（文件"],
+    // 没有消息冒号：起点拿不准就整句换掉
+    ["秘档 一号/甲片.mov 读不到", generic],
+    ["打不开 /Users/demo/甲片.mov", generic],
+    ["甲片 终版.mov 读不到", generic],
+    ["秘档 D:x/甲片.mov", generic],
+  ];
+  // 没有路径的失败原因原样显示
+  const plain = [
+    "平台上传后一直没有返回结果。",
+    "标题 120 字，YouTube 最多 100 字：改短后再发（没有上传）",
+    "小红书只认了 2 张图（要发 3 张）: 图片可能有一张没上传成功",
+    "登录过期了，请重新登录；时间 21:30。",
+  ];
+  const all = [...cases, ...plain.map((message) => [message, message])];
+  const publishes = all.map(([message], i) =>
+    ({ id: `case-${i}`, platform: "youtube", state: "failed", error: { code: "unknown", message } }));
+  const { main } = await openPage("work", { "/api/works/w1": failedWork(publishes) });
+  for (const [i, [message, expected]] of all.entries()) {
+    const shown = platformRow(main.innerHTML, `case-${i}`).match(/failure-reason">([\s\S]*?)<\/p>/)?.[1]
+      .replaceAll("&#39;", "'").replaceAll("&quot;", '"');
+    assert.equal(shown, expected, message);
+    assert.doesNotMatch(shown, /秘档|秘机|甲片|花絮|第一|Users|demo|token/, message);
+  }
 });
 
 test("ACC-fail-row-02/03 真实短标题错误入库截断，旧按钮不能越过后来出现的提交证据", async (t) => {

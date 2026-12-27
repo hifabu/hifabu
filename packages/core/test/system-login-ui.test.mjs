@@ -124,7 +124,7 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
   store.recordHeartbeat();
 
   // ── 脚本化的假发布机 ──────────────────────────────────────────────────
-  const script = { qr: "waiting", polls: 0, qrCalls: 0, seen: [], opened: 0, updating: 0, updated: false };
+  const script = { qr: "waiting", polls: 0, qrCalls: 0, seen: [], opened: 0, updating: 0, updated: false, lastCheckAt: null, updateChecks: 0 };
   // YouTube 官方接口的假适配器：应用凭证齐全与否由测试拨，connect 一被调用就记下来（缺凭证时不该调用）。
   const youtube = { configured: false, connectCalls: 0, platformsFail: false, source: null };
   const ytAdapter = {
@@ -209,11 +209,15 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     "account.logout": async ({ accountId }) => { db.prepare("UPDATE account SET state='expired' WHERE id=?").run(accountId); return { accountId, state: "expired" }; },
     "update.status": () => script.updated
       ? { version: "0.9.2", display: "0.9.2+bbbbbbb", commit: "b".repeat(40), short: "bbbbbbb", auto: true, intervalHours: 6, lastCheckAt: Date.now(), lastCheck: { latestVersion: "0.9.2", up_to_date: true, message: "已是最新" }, notes: releaseNotes, lastFailure: null, lastUpdate: script.lastUpdate, inProgress: false }
-      : { version: "0.9.1", display: "0.9.1+aaaaaaa", commit: "a".repeat(40), short: "aaaaaaa", auto: true, intervalHours: 6, lastCheckAt: Date.now() - 600e3, lastCheck: { latestVersion: "0.9.2", up_to_date: false, message: "有新版本：0.9.2", notes: releaseNotes }, lastUpdate: null, lastFailure: null, waiting: script.updateWaiting, inProgress: script.updating > 0 },
+      : { version: "0.9.1", display: "0.9.1+aaaaaaa", commit: "a".repeat(40), short: "aaaaaaa", auto: true, intervalHours: 6, lastCheckAt: script.lastCheckAt, lastCheck: script.lastCheckAt ? { latestVersion: "0.9.2", up_to_date: false, message: "有新版本：0.9.2", notes: releaseNotes } : null, lastUpdate: null, lastFailure: null, waiting: script.updateWaiting, inProgress: script.updating > 0 },
     update: async (args) => {
       if (args?.auto) return { auto: args.auto === "on" };
       // 只查不装：打开系统页会自动查一次（ACC-update-12），不能当成点了「现在更新」。
-      if (args?.check) return { latestVersion: "0.9.2", up_to_date: false, message: "有新版本：0.9.2" };
+      if (args?.check) {
+        script.lastCheckAt = Date.now();
+        script.updateChecks++;
+        return { latestVersion: "0.9.2", up_to_date: false, message: "有新版本：0.9.2" };
+      }
       script.seen.push({ cmd: "update" });
       script.updateWaiting = { started: false, queued: true, waitUntil: Date.now() + 30 * 60e3, message: "等抖音「出海合规」这条发完就更新" };
       return script.updateWaiting;
@@ -566,10 +570,13 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     store.recordHeartbeat();
 
     // ── 这台发布机：现在更新 ──
+    script.lastCheckAt = null;
+    script.updateChecks = 0;
     await tab.goto(`${base}/system?r=3#tab=devices&pollms=200`);
     await tab.waitFor(`document.querySelector(".pub")`, [], { timeout: 15e3, what: "这台发布机" });
     await watch();
     await waitText(/有新版本 0\.9\.2/, "有新版本");
+    assert.equal(script.updateChecks, 1, "打开系统页自动查到新版本");
     assert.equal(await tab.eval(`document.querySelector("[role=switch]").getAttribute("aria-checked")`), "true");
     assert.equal(await tab.eval(`document.querySelector(".pub-more").open`), false, "详情默认收起");
     assert.doesNotMatch(await text(), /通用文案按字段覆盖/, "更新内容默认收起");
@@ -577,6 +584,14 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     await waitText(/0\.9\.2 · 更新内容/, "升级前可查看本版 CHANGELOG");
     await click("[data-notes]");
     await shot("system-devices.png");
+    await click("[data-details]");
+    const manualCheckVisible = `Boolean(document.querySelector(".pub-more[open] [data-updcheck]:enabled")?.getClientRects().length)`;
+    await tab.waitFor(manualCheckVisible, [], { timeout: 15e3, what: "已有新版时，详情里的检查更新可用" });
+    await click("[data-updcheck]");
+    await tab.waitFor(manualCheckVisible, [], { timeout: 15e3, what: "手动检查完成" });
+    assert.equal(script.updateChecks, 2);
+    assert.equal(script.seen.some((s) => s.cmd === "update"), false);
+    await click("[data-details]");
     await click("[data-updnow]");
     await waitText(/等抖音「出海合规」这条发完就更新/, "ACC-update-09 等发布完成");
     await waitText(/更新已排上/, "版本行显示排队");

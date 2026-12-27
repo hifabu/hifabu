@@ -1268,6 +1268,9 @@
     return pubRow("这台发布机", `<div class="say">${name}${who}</div>${inboxSentence(m?.inbox)}`, online + login);
   }
 
+  const checkInVersionRow = () => Boolean(ui.update && !updateBusy() && !updateAvailable(ui.update) && !updFailure() && !waitingForPublisherUpdate());
+  const checkButton = () => B("data-updcheck", ui.checking ? "正在检查…" : "检查更新", "btn", ` id="upd-check"${ui.checking ? " disabled" : ""}`);
+
   function versionRow() {
     const u = ui.update;
     const waiting = waitingForPublisherUpdate();
@@ -1279,9 +1282,8 @@
     const status = state ? `<div class="say">${state}</div>` : "";
     const pending = waiting ? `<div class="say">有 ${esc(waiting)} 期新内容要更新后才能收</div>${offlineWhy()}` : "";
     const result = ui.updNote && !busy ? `<div class="say" role="status">${esc(ui.updNote)}</div>` : "";
-    const idle = !behind && !busy && !updFailure();
     const side = waiting && !busy ? notesButton() + updateButton()
-      : idle ? notesButton() + B("data-updcheck", ui.checking ? "正在检查…" : "检查更新", "btn", ` id="upd-check"${ui.checking ? " disabled" : ""}`) : "";
+      : checkInVersionRow() ? notesButton() + checkButton() : "";
     const notes = (!behind || waiting) && notesBody() ? `<div class="pub-row"><div class="grow">${notesBody()}</div></div>` : "";
     return pubRow(u ? `版本 ${esc(versionOf(u))}` : "版本", status + pending + result, side) + notes;
   }
@@ -1309,9 +1311,11 @@
     const failedCheck = latestCheckError(ui.update);
     const check = failedCheck ? `上次检查更新没连上（${esc(whenText(failedCheck.at))}），会自动再试`
       : ui.checkError ? `没查到有没有新版本：${esc(ui.checkError)}` : "";
+    const manual = ui.detailsOpen && ui.update && !updateBusy() && !checkInVersionRow() ? checkButton() : "";
+    const result = check ? `<span class="sub" role="status">${check}</span>` : "";
     return `<details class="pub-more"${ui.detailsOpen ? " open" : ""}><summary id="pub-details" data-details>详情</summary><dl class="pub-kv">` +
       `<dt>网络位置</dt><dd>${placeRows()}</dd><dt>接收成片</dt><dd>${relayRows()}</dd><dt>登录的账号</dt><dd>${cloudContent()}</dd>${relayAction()}` +
-      `${check ? `<dt>检查更新</dt><dd><span class="sub" role="status">${check}</span></dd>` : ""}</dl></details>`;
+      `${manual || result ? `<dt>版本检查</dt><dd>${manual}${result}</dd>` : ""}</dl></details>`;
   }
 
   /** 「这台发布机」分段计入页头的件数：不在线，加上每条等人处理的提示。 */
@@ -2175,7 +2179,7 @@
     if (!autoCheckArmed || !ui.update) return;
     autoCheckArmed = false;
     const lastAt = Math.max(ui.update.lastCheckAt ?? 0, ui.update.lastCheckError?.at ?? 0);
-    if (ui.machine?.online && Date.now() - lastAt > AUTO_CHECK_AFTER) void checkUpdate({ auto: true });
+    if (ui.machine?.online && !ui.update.checking && Date.now() - lastAt > AUTO_CHECK_AFTER) void checkUpdate({ auto: true });
   }
 
   /** auto：打开页面时自己查的，失败不展开详情，也不先抹掉上一次更新的结果。 */

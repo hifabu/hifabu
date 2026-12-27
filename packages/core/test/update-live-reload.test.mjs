@@ -2,11 +2,14 @@
 // shell.js 是浏览器脚本：这里用最小的假 window/document 载入它，只测检测与提示的逻辑。
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { request } from "node:http";
-import { mkdtempSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 function loadShell(fields = []) {
@@ -101,7 +104,7 @@ const NOW = Date.UTC(2026, 11, 27, 4);
 const MIN = 60e3;
 const NEW_CHECK = { latestVersion: "0.4.0", up_to_date: false, notes: "修了几个问题" };
 
-async function openSystem({ update = {}, online = true, checkFails = false, history: saved = null, tab = "devices", unreadable = 0 } = {}) {
+async function openSystem({ update = {}, online = true, checkFails = false, history: saved = null, tab = "devices", unreadable = 0, updateUrl } = {}) {
   let state = { version: "0.3.9", auto: true, ...update };
   let html = "";
   const posts = [];
@@ -133,8 +136,12 @@ async function openSystem({ update = {}, online = true, checkFails = false, hist
     clearTimeout,
     setInterval: (fn, ms) => setInterval(fn, ms).unref(),
     clearInterval,
-    async fetch(path, { method = "GET", body } = {}) {
+    async fetch(path, { method = "GET", body, headers } = {}) {
       const ok = (data) => ({ ok: true, status: 200, json: async () => structuredClone(data) });
+      if (path === "/api/update" && updateUrl) {
+        if (method === "POST") posts.push(JSON.parse(body));
+        return fetch(updateUrl, { method, body, headers });
+      }
       if (method === "POST") {
         const args = body ? JSON.parse(body) : {};
         if (path !== "/api/update") return ok({});
@@ -188,6 +195,10 @@ test("ACC-update-12 从没检查过：打开就只查一次，当场出现「现
   assert.deepEqual(page.posts, [{ check: true }], "只查，不更新、不改设置、不装东西");
   assert.match(page.html, /有新版本 0\.4\.0/);
   assert.match(page.html, /data-updnow[^>]*>现在更新</);
+  await page.click({ details: "" });
+  assert.match(page.html, /<details class="pub-more" open>.*<button class="btn" data-updcheck id="upd-check">检查更新</s);
+  await page.click({ updcheck: "" });
+  assert.deepEqual(page.posts, [{ check: true }, { check: true }]);
 });
 
 test("ACC-update-12 距上次检查超过 10 分钟才查，恰好 10 分钟和不到都不查", async () => {
@@ -206,8 +217,9 @@ test("ACC-update-12 成功和失败取较新的那个时间：刚失败过不查
   assert.equal(recent.checks(), 0);
 });
 
-test("ACC-update-12 正在更新、更新排队中、发布机不在线：不查", async () => {
+test("ACC-update-12 正在检查、正在更新、更新排队中、发布机不在线：不查", async () => {
   const cases = {
+    正在检查: { update: { checking: true } },
     正在更新: { update: { inProgress: true } },
     排队中: { update: { waiting: { message: "等这条发完就更新" } } },
     重载前发起的更新还在跟: { history: { systemUpdate: { running: { since: NOW }, result: "" } } },
@@ -215,6 +227,74 @@ test("ACC-update-12 正在更新、更新排队中、发布机不在线：不查
   };
   for (const [name, options] of Object.entries(cases)) {
     assert.equal((await openSystem(options)).checks(), 0, name);
+  }
+});
+
+test("ACC-update-12 离线服务已在查：打开系统页不发第二次检查", { timeout: 20e3 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "vk-system-update-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const cli = fileURLToPath(new URL("../../cli/src/vk.mjs", import.meta.url));
+  const env = { ...process.env, VK_HOME: home, HIFABU_HOME: home };
+  const seed = spawn(process.execPath, [cli, "demo", "seed"], { env, stdio: "ignore" });
+  assert.deepEqual(await once(seed, "close"), [0, null]);
+
+  const firstRequest = Promise.withResolvers();
+  const releaseFirst = Promise.withResolvers();
+  let requests = 0;
+  const source = createServer(async (req, res) => {
+    assert.equal(req.url, "/latest.json");
+    if (++requests === 1) {
+      firstRequest.resolve();
+      await releaseFirst.promise;
+    }
+    res.end("{}"); // 无效的版本指针，顺带验证失败后清除「正在检查」。
+  });
+  source.listen(0, "127.0.0.1");
+  await once(source, "listening");
+  const service = spawn(process.execPath, [cli, "serve", "--offline", "--port", "0"], {
+    env: {
+      ...env,
+      HIFABU_UPDATE_API: `http://127.0.0.1:${source.address().port}`,
+      HIFABU_UPDATE_START_DELAY_MS: "600000",
+    },
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  const exited = once(service, "close");
+  let log = "";
+  service.stderr.setEncoding("utf8").on("data", (chunk) => { log += chunk; });
+  let check;
+  try {
+    const deadline = Date.now() + 10e3;
+    let base;
+    while (!(base = log.match(/守护进程已启动：(http:\/\/127\.0\.0\.1:\d+)/)?.[1])) {
+      assert.ok(service.exitCode === null && Date.now() < deadline, log || "离线服务未启动");
+      await delay(25);
+    }
+    const updateUrl = base + "/api/update";
+    const postUpdate = (args) => fetch(updateUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(args),
+    });
+    assert.equal((await postUpdate({ auto: "off" })).ok, true);
+    check = postUpdate({ check: true });
+    await Promise.race([firstRequest.promise, check.then(() => assert.fail("检查没到达本地发布源"))]);
+    const page = await openSystem({ updateUrl });
+    assert.deepEqual(page.posts, []);
+    assert.equal(requests, 1);
+    assert.equal((await (await fetch(updateUrl)).json()).checking, true);
+
+    releaseFirst.resolve();
+    assert.equal((await check).ok, false);
+    const view = await (await fetch(updateUrl)).json();
+    assert.equal(view.checking, false);
+    assert.match(view.lastCheckError.message, /版本指针无效/);
+  } finally {
+    releaseFirst.resolve();
+    await check?.catch(() => {});
+    service.kill();
+    await exited;
+    source.close();
   }
 });
 

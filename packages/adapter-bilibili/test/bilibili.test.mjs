@@ -337,6 +337,15 @@ test("ACC-egress-pass-02 B 站在启动 biliup 前核对放行，启动后撤销
   assert.deepEqual(calls().filter((command) => command === "upload"), ["upload"]);
   assert.ok(ledger.read(beforeLaunch.publishId));
   assert.equal(db().prepare("SELECT error_code FROM publish WHERE id=?").get(beforeLaunch.publishId).error_code, "result_unconfirmed");
+
+  writeFileSync(callLog, "");
+  process.env.STYLE = "ok";
+  const successful = createHeld();
+  assert.equal(await afterLaunch.tick(), 1);
+  assert.equal(await afterLaunch.tick(), 0);
+  assert.deepEqual(calls().filter((command) => command === "upload"), ["upload"]);
+  assert.ok(ledger.read(successful.publishId));
+  assert.equal(db().prepare("SELECT state FROM publish WHERE id=?").get(successful.publishId).state, "published");
 });
 
 test("ACC-net-route-11 B 站记录冲突或写入失败时不启动投稿", { skip: posixOnly }, async () => {

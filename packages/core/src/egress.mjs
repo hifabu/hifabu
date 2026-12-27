@@ -850,7 +850,7 @@ function passConfirmation(snapshot, paused, { groupId, line, action }) {
   return {
     code: digest ? `egp1_${digest}` : null,
     accounts,
-    effect: action === "revoke" ? "撤销后，位置仍查不到的账号将继续暂停发布。" : PASS_EFFECT,
+    effect: action === "revoke" ? "撤销后，位置仍查不到的账号会暂停发布。" : PASS_EFFECT,
   };
 }
 

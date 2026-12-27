@@ -71,6 +71,7 @@ test("ACC-egress-pass-01/03 按类别一次放行，预览不写入，代码不�
   assert.match(notice().title, /位置仍查不到，发布已临时放行/);
   assert.equal(notice().reason, null);
   assert.equal(notice().publishPass.label, "撤销放行");
+  assert.doesNotMatch(notice().publishPass.detail, /继续暂停/);
   assert.throws(() => change("grant", "cn", preview.code), { code: "egress_pass_stale" });
   const revoke = notice().publishPass.code;
   assert.deepEqual(change("revoke", "cn", revoke), { revoked: [domestic] });

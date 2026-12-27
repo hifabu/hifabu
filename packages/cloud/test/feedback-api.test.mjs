@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import childProcess, { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import fs, { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { syncBuiltinESMExports } from "node:module";
+import { Socket } from "node:net";
 import { buffer, text } from "node:stream/consumers";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -493,6 +494,61 @@ test("ACC-userfb-board-03 / ACC-userfb-board-06 CLI 放回并撤销，补写经�
   assert.equal((await s.call("feedback.show", { id })).declineReason, reason);
 });
 
+test("ACC-userfb-board-03 已补充的反馈不做后放回，撤销恢复有效原因，再放回仍是已收到", async (t) => {
+  const s = await service(t);
+  const { id } = await s.submit("supplemented-return");
+  const asked = await s.ask(id, 1);
+  const provisional = await s.move(id, asked.revision, "scheduled");
+  const waiting = await s.call("feedback.admin.undo", { id, revision: provisional.revision }, s.owner);
+  assert.equal(waiting.status, "needs_info");
+  const reply = { ...draft("supplemented-answer"), id, revision: waiting.revision, round: asked.round };
+  const received = await s.call("feedback.reply", reply);
+  const declined = await s.move(id, received.revision, "declined", { reason: "演示原原因" });
+  const reason = "演示更新原因";
+  const noted = await s.call("feedback.admin.note", { id, revision: declined.revision, evidence: { reason } }, s.owner);
+
+  const firstReturn = await s.call("feedback.admin.return", { id, revision: noted.revision }, s.owner);
+  assert.equal(firstReturn.status, "received");
+  const undone = await s.call("feedback.admin.undo", { id, revision: firstReturn.revision }, s.owner);
+  assert.equal(undone.status, "declined");
+  assert.equal((await s.call("feedback.show", { id })).declineReason, reason);
+  const events = (await s.show(id)).events;
+  assert.equal(events.at(-1).undoesEventId, events.find(({ revision }) => revision === firstReturn.revision).id);
+
+  const secondReturn = await s.call("feedback.admin.return", { id, revision: undone.revision }, s.owner);
+  assert.equal(secondReturn.status, "received");
+  const current = await s.show(id);
+  assert.equal(current.supplemented, true);
+  assert.deepEqual(current.messages.filter(({ sender }) => sender === "submitter").map(({ body }) => body), [reply.body]);
+});
+
+test("ACC-userfb-board-03 放回后提交人已补充或撤回，所有者不能再撤销放回", async (t) => {
+  const s = await service(t);
+  const { id } = await s.submit("reply-after-return");
+  const asked = await s.ask(id, 1);
+  const scheduled = await s.move(id, asked.revision, "scheduled");
+  const returned = await s.call("feedback.admin.return", { id, revision: scheduled.revision }, s.owner);
+  assert.equal(returned.status, "needs_info");
+  const reply = { ...draft("answer-after-return"), id, revision: returned.revision, round: asked.round };
+  const received = await s.call("feedback.reply", reply);
+  await assert.rejects(s.call("feedback.admin.undo", { id, revision: received.revision }, s.owner),
+    { status: 409, code: "feedback_state_conflict" });
+  const supplemented = await s.show(id);
+  assert.equal(supplemented.status, "received");
+  assert.equal(supplemented.revision, received.revision);
+  assert.equal(supplemented.messages.at(-1).body, reply.body);
+
+  const withdrawn = await s.submit("withdraw-after-return");
+  const declined = await s.move(withdrawn.id, 1, "declined");
+  const pending = await s.call("feedback.admin.return", { id: withdrawn.id, revision: declined.revision }, s.owner);
+  assert.equal((await s.call("feedback.withdraw", { id: withdrawn.id, revision: pending.revision })).withdrawn, true);
+  // Withdrawal advances the revision. Supply that revision to rule out a stale-write-only rejection.
+  await assert.rejects(s.call("feedback.admin.undo", { id: withdrawn.id, revision: pending.revision + 1 }, s.owner),
+    { status: 404, code: "feedback_not_found" });
+  await assert.rejects(s.show(withdrawn.id), { status: 404, code: "feedback_not_found" });
+  await assert.rejects(s.call("feedback.show", { id: withdrawn.id }), { status: 404, code: "feedback_not_found" });
+});
+
 test("ACC-userfb-api-02 隐私版本默认关闭，关停后仍可查看撤回删除和到期清理", async (t) => {
   const privacy = readFileSync(new URL("../../../site/privacy/index.html", import.meta.url), "utf8");
   assert.equal(/name="feedback-policy-version" content="([^"]+)"/.exec(privacy)?.[1], feedbackPolicyVersion);
@@ -543,6 +599,61 @@ function rawImage(s, args, bytes, identity = s.maker, headers = {}) {
     headers: { Origin: s.origin, "Content-Type": args.mediaType, ...identity?.headers, ...headers },
   });
 }
+
+test("ACC-userfb-board-03 撤销放回不恢复删除材料、不解除工单暂停或重启 worker", async (t) => {
+  const s = await service(t);
+  const requestId = "erase-before-undo";
+  const { id } = await s.call("feedback.submit", { ...draft(requestId), expectedImages: 1 });
+  const upload = await rawImage(s, imageArgs(id, requestId), demoPng());
+  assert.equal(upload.status, 200);
+  const { clientId } = (await s.show(id)).imageRequests[0].images[0];
+  const image = { id, clientId };
+  assert.equal((await s.raw(imageGet, image, { identity: s.owner })).status, 200);
+  const asked = await s.ask(id, 1);
+  const reply = await s.call("feedback.reply", { ...draft("erase-this-reply"), id, revision: asked.revision, round: asked.round });
+  const evidence = { basis: "#999999" }; // Demo issue reference for the coordinator to review.
+  const scheduled = await s.move(id, reply.revision, "scheduled", evidence);
+  const returned = await s.call("feedback.admin.return", { id, revision: scheduled.revision }, s.owner);
+  assert.equal(returned.status, "received");
+  assert.equal((await s.call("feedback.erase", { id })).erased, true);
+  const erased = await s.show(id);
+  assert.equal(erased.body, null);
+  assert.equal((await s.raw(imageGet, image, { identity: s.owner })).status, 404);
+
+  // Allow only the loopback request into the account service. A GitHub or Orca
+  // connection or child process would be an attempt to act outside feedback.
+  const origin = new URL(s.origin);
+  const connect = Socket.prototype.connect;
+  const socket = t.mock.method(Socket.prototype, "connect", function (...args) {
+    const options = Array.isArray(args[0]) ? args[0][0] : args[0];
+    assert.equal(options?.host, origin.hostname);
+    assert.equal(Number(options?.port), Number(origin.port));
+    return connect.apply(this, args);
+  });
+  const refuseProcess = () => assert.fail("反馈撤销不能调用工单或 worker 进程");
+  const processes = [t.mock.method(childProcess.ChildProcess.prototype, "spawn", refuseProcess),
+    ...["spawnSync", "execSync", "execFileSync"].map((method) => t.mock.method(childProcess, method, refuseProcess))];
+  syncBuiltinESMExports();
+  try {
+    const undone = await s.call("feedback.admin.undo", { id, revision: erased.revision }, s.owner);
+    assert.equal(undone.status, "scheduled");
+    assert.equal(undone.revision, erased.revision + 1);
+    assert.deepEqual(socket.mock.calls.filter(({ error }) => error).map(({ error }) => error.message), []);
+    assert.ok(processes.every(({ mock }) => mock.callCount() === 0));
+  } finally {
+    socket.mock.restore();
+    for (const method of processes) method.mock.restore();
+    syncBuiltinESMExports();
+  }
+
+  const current = await s.show(id);
+  assert.deepEqual(current.evidence, evidence);
+  assert.equal(current.body, null);
+  assert.deepEqual(current.messages, []);
+  assert.equal(current.imageRequests, undefined);
+  assert.equal((await s.raw(imageGet, image, { identity: s.owner })).status, 404);
+  assert.equal((await s.raw(imageGet, image, { identity: s.alice })).status, 404);
+});
 
 test("ACC-userfb-image-01 独立上传、并发补传、CLI 二进制输出及身份限制", async (t) => {
   const s = await service(t);

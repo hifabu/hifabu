@@ -212,6 +212,8 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
       : { version: "0.9.1", display: "0.9.1+aaaaaaa", commit: "a".repeat(40), short: "aaaaaaa", auto: true, intervalHours: 6, lastCheckAt: Date.now() - 600e3, lastCheck: { latestVersion: "0.9.2", up_to_date: false, message: "有新版本：0.9.2", notes: releaseNotes }, lastUpdate: null, lastFailure: null, waiting: script.updateWaiting, inProgress: script.updating > 0 },
     update: async (args) => {
       if (args?.auto) return { auto: args.auto === "on" };
+      // 只查不装：打开系统页会自动查一次（ACC-update-12），不能当成点了「现在更新」。
+      if (args?.check) return { latestVersion: "0.9.2", up_to_date: false, message: "有新版本：0.9.2" };
       script.seen.push({ cmd: "update" });
       script.updateWaiting = { started: false, queued: true, waitUntil: Date.now() + 30 * 60e3, message: "等抖音「出海合规」这条发完就更新" };
       return script.updateWaiting;

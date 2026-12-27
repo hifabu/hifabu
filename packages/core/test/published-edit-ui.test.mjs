@@ -342,7 +342,7 @@ test("ACC-fail-row-02/03 真实短标题错误入库截断，旧按钮不能越�
   assert.equal(requests.find(({ path }) => path.endsWith(`/${early.id}/retry`))?.args.failureRevision, earlyView.failureRevision);
 
   for (const [body, origin] of [[{}, "cli"], [{ failureRevision: "" }, "web"], [{ again: true }, "web"],
-    [{ again: true, failureRevision: earlyView.failureRevision }, "web"], [{ failureRevision: earlyView.failureRevision }, "web"]]) {
+    [{ again: true, failureRevision: null }, "web"], [{ again: true, failureRevision: earlyView.failureRevision }, "web"], [{ failureRevision: earlyView.failureRevision }, "web"]]) {
     const response = await postRetry(early.id, body, origin);
     assert.ok(!response.ok, JSON.stringify(body));
     assert.match((await response.json()).error.message, /刷新/);

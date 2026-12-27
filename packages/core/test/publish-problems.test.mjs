@@ -152,7 +152,7 @@ test("ACC-problems-06 知道了只作用于被锁成私享的稿，记时间、�
   assert.equal(db().prepare("SELECT COUNT(*) AS n FROM event WHERE publish_id = ? AND type = 'publish.acked'").get(limited).n, 1);
 });
 
-test("ACC-problems-04/05/06/11 CLI 和 HTTP 派生同样的重试、取消、知道了、不发和恢复", async () => {
+test("ACC-problems-04/05/06/11 CLI 保留覆盖稿防重，网页拒绝旧重试，其他操作三端一致", async () => {
   const f = fixture();
   const account = f.account("xiaohongshu");
   const replaced = f.publish(account);
@@ -192,11 +192,16 @@ test("ACC-problems-04/05/06/11 CLI 和 HTTP 派生同样的重试、取消、知
   try {
     const refused = await post(`publishes/${replaced}/retry`);
     assert.equal(refused.status, 400);
-    assert.deepEqual(refused.data.error, { code: "already_covered", message: "这个作品在小红书已经用「中文竖屏」发了；真要再发一条，加 --again" });
+    assert.equal(refused.data.error.code, "publish_changed");
+    assert.match(refused.data.error.message, /刷新/);
+    assert.equal(store.getPublish(replaced).state, "failed");
     await cliError("already_covered", "retry", replaced);
     assert.equal((await command("retry", replaced, "--again")).state, "queued");
     setState(replaced, "failed");
-    assert.equal((await post(`publishes/${replaced}/retry`, { again: true })).data.state, "queued");
+    const refusedAgain = await post(`publishes/${replaced}/retry`, { again: true });
+    assert.equal(refusedAgain.status, 400);
+    assert.equal(refusedAgain.data.error.code, "publish_changed");
+    assert.equal(store.getPublish(replaced).state, "failed");
     assert.equal((await command("drop", drop)).state, "canceled");
     assert.equal((await post(`publishes/${queued}/drop`)).data.state, "canceled");
     assert.equal((await post(`publishes/${manual}/confirm`, { url: "javascript:alert(1)" })).data.error.code, "invalid_publish_url");

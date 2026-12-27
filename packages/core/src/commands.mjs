@@ -1791,7 +1791,7 @@ export const remoteCommands = () => COMMANDS.filter((c) => c.remote);
  */
 // 空字符串本身是有意义的值的参数：publish.edit 的 body 给 "" 表示清空正文（ACC-v2-copy-04）。
 // 其他可选参数仍把 "" 当成没填，避免表单里的空输入框变成"改成空"。
-const EMPTY_STRING_MEANS_VALUE = { "publish.edit": ["body"], "publish.retry": ["failureRevision"] };
+const EMPTY_STRING_MEANS_VALUE = { "publish.edit": ["body"] };
 
 export function parseArgs(command, input = {}) {
   const args = command.args ?? {};

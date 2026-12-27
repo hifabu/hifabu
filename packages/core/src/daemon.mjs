@@ -655,7 +655,12 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
     try {
       const body = req.method === "GET" || req.method === "DELETE" ? {} : await readBody(req);
       const query = Object.fromEntries(url.searchParams.entries());
-      args = parseArgs(command, coerceArgs(command, { ...query, ...body, ...hit.params }));
+      const input = { ...query, ...body, ...hit.params };
+      args = parseArgs(command, coerceArgs(command, input));
+      // An explicit empty revision must not fall through to the manual review flow.
+      if (command.name === "publish.retry" && Object.hasOwn(input, "failureRevision") && args.failureRevision === undefined) {
+        args.failureRevision = "";
+      }
     } catch (err) {
       audit({ command, origin, actor, result: "rejected", reason: err.message });
       return send(res, err.status ?? 400, { ok: false, error: { code: err.status === 413 ? "too_large" : "bad_request", message: err.message } });

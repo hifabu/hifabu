@@ -49,6 +49,11 @@ export function publishClickLedger(platform, label) {
     return Object.hasOwn(readAll().publishClicks, publishId);
   }
 
+  function readPublishClick(publishId) {
+    const { publishClicks } = readAll();
+    return Object.hasOwn(publishClicks, publishId) ? JSON.stringify(publishClicks[publishId]) : null;
+  }
+
   /** 在发出鼠标点击前占位。进程在点击前后任意时刻中断，都不会再次点击。 */
   function recordPublishClick(publishId, at) {
     const data = readAll();
@@ -65,7 +70,7 @@ export function publishClickLedger(platform, label) {
     writeAll(data);
   }
 
-  return { hasPublishClick, recordPublishClick, clearPublishClick };
+  return { hasPublishClick, readPublishClick, recordPublishClick, clearPublishClick };
 }
 
 export const INTERNATIONAL_SUBMISSION_PLATFORMS = ["youtube", "tiktok", "tiktok-api"];

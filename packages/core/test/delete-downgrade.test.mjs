@@ -5,7 +5,9 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { extractOldRelease, runOld } from "./old-release.mjs";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { extractOldRelease, runOld, useLegacyPublishTable } from "./old-release.mjs";
 
 process.env.HIFABU_OFFLINE = "1";
 const ROOT = mkdtempSync(join(tmpdir(), "vk-dd-"));
@@ -106,6 +108,72 @@ test("ACC-delete-07 退回旧版后，删掉的平台稿不能恢复、确认、
   assert.notEqual(store.getPublish(waiting).state, "canceled");
   assert.throws(() => mk()["publish.restore"]({ publishId: deleted }), { code: "publish_deleted" });
   for (const [table, n] of Object.entries(before)) assert.ok(count(table) >= n, `${table} 不能变少`);
+});
+
+// 重建 publish 表时出事，然后不再打开新版，直接用旧版打开。
+const REBUILD_FAILURES = {
+  "删掉旧表后进程被杀": { kill: "DROP TABLE publish" },
+  "改名后进程被杀": { kill: "ALTER TABLE publish_new" },
+  "补建触发器失败": { fail: "CREATE TRIGGER trg_deleted_publish_state" },
+  "刚提交完进程被杀": { kill: "COMMIT", committed: true },
+};
+for (const [i, [name, fault]] of Object.entries(REBUILD_FAILURES).entries()) {
+  test(`ACC-delete-07 重建 publish 时${name}，直接用旧版打开，删掉的稿还是不能恢复`, async () => {
+    const home = useHome(`rebuild-${i}`);
+    const groupId = store.addGroup({ name: "重建组" }).id;
+    const work = store.upsertWork({ title: "重建测试", source: video("r.mp4"), cuts: [{ title: "长片", versions: [{ language: "zh", asset: video("r.mp4") }] }] });
+    const cutId = store.showWork(work.id).cuts[0].id;
+    const [deleted, plain] = ["bilibili", "xiaohongshu"].map((platform) => store.createPublish({ workId: work.id, cutId, mode: "auto", timeSource: "user", scheduledAt: Date.now() + 1e7,
+      accountId: store.addAccount({ platform, handle: `@${platform}`, groupId }).id }).id);
+    core.transitionPublish(plain, "canceled", { reason: "你选了不发了" });
+    remove(mk(), "publish.delete", { publishId: deleted });
+    useLegacyPublishTable(core.open());
+    core.close();
+
+    const crashed = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
+      const core = await import(${JSON.stringify(new URL("../src/index.mjs", import.meta.url).href)});
+      const { kill, fail } = ${JSON.stringify(fault)};
+      const conn = core.open();
+      const exec = conn.exec.bind(conn);
+      let rebuilding = false;
+      conn.exec = (sql) => {
+        rebuilding ||= sql.includes("CREATE TABLE publish_new");
+        if (rebuilding && fail && sql.startsWith(fail)) throw new Error("磁盘满了");
+        exec(sql);
+        if (rebuilding && kill && sql.startsWith(kill)) process.kill(process.pid, "SIGKILL");
+      };
+      core.migrate();
+    `], { env: { ...process.env, HIFABU_HOME: home } }).then(() => null, (err) => err);
+    assert.ok(crashed, "迁移确实中断了");
+    if (fault.fail) assert.match(crashed.stderr, /磁盘满了/);
+
+    const restore = `return { deleted: await attempt(() => handlers["publish.restore"]({ publishId: args.deleted })),
+      raw: await attempt(() => core.open().prepare("UPDATE publish SET state = 'queued' WHERE id = ?").run(args.deleted)),
+      state: store.getPublish(args.deleted).state, plain: await attempt(() => handlers["publish.restore"]({ publishId: args.plain })) };`;
+    const check = (result) => {
+      assert.match(result.deleted.error, DELETED);
+      assert.match(result.raw.error, DELETED);
+      assert.equal(result.state, "canceled");
+      assert.equal(result.plain.ok?.state, "pending_confirm", JSON.stringify(result.plain));
+    };
+    if (fault.committed) return check(await old(home, restore, { deleted, plain }));
+
+    // 旧版也会重建这张表。它不认识保护触发器，所以要让它整个退回、打不开，而不是丢掉保护继续跑。
+    await assert.rejects(old(home, restore, { deleted, plain }), /trg_deleted_publish_rebuild/);
+    const conn = core.open();
+    assert.equal(conn.prepare("SELECT state FROM publish WHERE id = ?").get(deleted).state, "canceled");
+    assert.throws(() => conn.prepare("UPDATE publish SET state = 'pending_confirm' WHERE id = ?").run(deleted), DELETED);
+    // 新版重新打开就能做完迁移，之后退回旧版照常能用。
+    core.migrate();
+    assert.throws(() => mk()["publish.restore"]({ publishId: deleted }), { code: "publish_deleted" });
+    check(await old(home, restore, { deleted, plain }));
+  });
+}
+
+test("ACC-delete-07 没有删除记录的库，重建中断后照常能退回旧版", async () => {
+  const home = useHome("rebuild-plain");
+  useLegacyPublishTable(core.open());
+  assert.equal(await old(home, "return 'ok';"), "ok");
 });
 
 const cut = (title, name, platforms) => {

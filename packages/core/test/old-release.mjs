@@ -31,6 +31,18 @@ export function extractOldRelease(dir) {
   return dir;
 }
 
+/** 把 publish 换回带旧唯一约束的样子：新旧两版一打开都会重建它。 */
+export function useLegacyPublishTable(conn) {
+  const triggers = conn.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'publish'").all();
+  const { sql } = conn.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'publish'").get();
+  const cols = conn.prepare("PRAGMA table_info(publish)").all().map(({ name }) => name).join(", ");
+  conn.exec("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON;");
+  conn.exec(`BEGIN; ${sql.replace(/CREATE TABLE "?publish"? \(/, "CREATE TABLE publish_legacy (").replace(/\)\s*$/, ", UNIQUE (work_id, account_id))")};
+    INSERT INTO publish_legacy (${cols}) SELECT ${cols} FROM publish;
+    DROP TABLE publish; ALTER TABLE publish_legacy RENAME TO publish; ${triggers.map((t) => `${t.sql};`).join("\n")} COMMIT;`);
+  conn.exec("PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;");
+}
+
 /**
  * 起一个新进程跑旧版代码。body 是异步函数体，能用 core / store / runner / handlers / args，返回值按 JSON 带回来。
  * 每次都是新进程，等于旧版重启一次。

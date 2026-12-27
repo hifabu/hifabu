@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { useLegacyPublishTable } from "./old-release.mjs";
 
 process.env.HIFABU_OFFLINE = "1";
 const home = mkdtempSync(join(tmpdir(), "vk-del-"));
@@ -22,9 +23,10 @@ const { startDaemon } = await import("../src/daemon.mjs");
 const { findCommand } = await import("../src/commands.mjs");
 const { ROUTES } = await import("../src/routes.mjs");
 const { applyApproval, signApproval } = await import("../src/approval.mjs");
-const { publishClickLedger, publishSubmissionLedger } = await import("../src/publish-flow.mjs");
+const { AdapterError } = await import("../src/errors.mjs");
+const { applyPublishError, publishClickLedger, publishSubmissionLedger } = await import("../src/publish-flow.mjs");
 
-const PLATFORMS = ["bilibili", "xiaohongshu", "douyin", "shipinhao", "youtube", "tiktok"];
+const PLATFORMS = ["bilibili", "xiaohongshu", "douyin", "shipinhao", "youtube", "tiktok", "tiktok-api"];
 const handlers = createCoreHandlers({ adapters: PLATFORMS.map((platform) => ({ platform, adapter: { ready: () => null } })), log: () => {} });
 const db = () => core.open();
 const asset = join(home, "a.mp4");
@@ -158,6 +160,15 @@ test("ACC-delete-02/07 状态、排队任务、删除记录、事件在一个事
   assert.deepEqual(db().prepare("SELECT DISTINCT state FROM run WHERE target_id = ?").all(ids[0]).map(({ state }) => state), ["canceled"]);
 });
 
+/** 真的走一遍核对入口：先问一次，人看过平台再确认没发出去。 */
+async function checkedRetry(id, run = handlers) {
+  if (row(id).state === "pending_confirm") attempt(id);
+  if (row(id).state === "auto_running") applyPublishError(id, new AdapterError("result_unconfirmed", "没确认到结果"));
+  assert.equal((await run["publish.retry"]({ publishId: id })).requiresConfirmation, true);
+  const result = await run["publish.retry"]({ publishId: id, again: true });
+  assert.equal(result.state, "queued");
+}
+
 // 每一类不能删的：怎么造出来、应该给什么原因码。
 const attempt = (id, ...rest) => move(id, "queued", "auto_running", ...rest);
 const UNSAFE = {
@@ -183,19 +194,68 @@ const UNSAFE = {
   "YouTube 提交过": ["youtube", "submitted", (id) => publishSubmissionLedger("youtube").recordPublishClick(id, Date.now())],
   "TikTok 提交过": ["tiktok", "submitted", (id) => publishSubmissionLedger("tiktok").recordPublishClick(id, Date.now())],
   "TikTok 用另一个后端提交过": ["tiktok", "submitted", (id) => publishSubmissionLedger("tiktok-api").recordPublishClick(id, Date.now())],
-  "小红书发到一半中断": ["xiaohongshu", "attempt_interrupted", (id) => {
+  "小红书发到一半中断": ["xiaohongshu", "attempted", (id) => {
     attempt(id);
     core.emit({ type: "run.interrupted", severity: "warn", payload: { kind: "publish", target: id } });
     move(id, ["failed", "network_unreachable"]);
   }],
-  "生成草稿时超时": ["douyin", "attempt_interrupted", (id) => move(id, "queued", "draft_running", ["failed", "timeout"])],
+  "生成草稿时超时": ["douyin", "attempted", (id) => move(id, "queued", "draft_running", ["failed", "timeout"])],
+  // 错误码不是证据：同一个错误码可能发生在提交前，也可能在提交后。
+  "发过，只有素材错误码": ["xiaohongshu", "attempted", (id) => attempt(id, ["failed", "asset_invalid"])],
+  "发过，只有超时错误码": ["bilibili", "attempted", (id) => attempt(id, ["failed", "timeout"])],
+  "发过，只有登录失效错误码": ["douyin", "attempted", (id) => attempt(id, ["blocked", "auth"])],
+  // 平台收下后处理失败，适配器会清掉提交账本。
+  "提交账本清掉了": ["tiktok-api", "attempted", (id) => {
+    const ledger = publishSubmissionLedger("tiktok-api");
+    attempt(id);
+    ledger.reject(id, ledger.reserve(id));
+    applyPublishError(id, new AdapterError("asset_invalid", "TikTok 处理失败"));
+  }],
+  "失败后不发了又恢复": ["bilibili", "attempted", (id) => { attempt(id, ["failed", "timeout"], "canceled"); handlers["publish.restore"]({ publishId: id }); }],
+  "普通重试过": ["xiaohongshu", "attempted", async (id) => { attempt(id, ["failed", "timeout"]); await handlers["publish.retry"]({ publishId: id }); }],
+  "普通重试清掉了点击记录": ["douyin", "attempted", async (id) => {
+    const ledger = publishClickLedger("douyin", "抖音");
+    const adapter = { ready: () => null, clearPublishClick: ledger.clearPublishClick };
+    attempt(id);
+    ledger.recordPublishClick(id, Date.now());
+    move(id, ["failed", "timeout"]);
+    await createCoreHandlers({ adapters: [{ platform: "douyin", adapter }], log: () => {} })["publish.retry"]({ publishId: id });
+    assert.equal(ledger.hasPublishClick(id), false);
+    assert.equal(row(id).state, "queued");
+  }],
+  "转给人处理后点了重试": ["bilibili", "awaiting_manual", async (id) => { attempt(id, ["notify_pending", "platform_reject"]); await handlers["publish.retry"]({ publishId: id }); }],
+  "链接批准重试过": ["bilibili", "attempted", (id) => { attempt(id, ["failed", "timeout"]); applyApproval(signApproval({ publishId: id }), "retry"); }],
+  "等配额重新排队": ["youtube", "attempted", (id) => {
+    attempt(id);
+    db().prepare("UPDATE publish SET error_code = 'quota' WHERE id = ?").run(id);
+    move(id, ["queued", core.WAITING_FOR_QUOTA_RESET]);
+  }],
+  "恢复后重新确认排队": ["xiaohongshu", "attempted", (id) => {
+    attempt(id, ["failed", "timeout"], "canceled");
+    handlers["publish.restore"]({ publishId: id });
+    handlers["publish.approve"]({ publishId: id });
+    assert.equal(row(id).state, "queued");
+  }],
+  "旧记录里的重发没有核对标记": ["xiaohongshu", "unconfirmed", (id) => { attempt(id, ["notify_pending", "result_unconfirmed"]); move(id, ["queued", "manual_retry"]); }],
+  "核对的是更早一次，后来又发过": ["xiaohongshu", "attempted", async (id) => { await checkedRetry(id); move(id, "auto_running", ["failed", "timeout"]); }],
+  "核对的是更早一次，后来又没确认到": ["xiaohongshu", "unconfirmed", async (id) => {
+    await checkedRetry(id);
+    move(id, "auto_running", ["notify_pending", "result_unconfirmed"], ["queued", "manual_retry"]);
+  }],
+  "核对标记指的不是最近一次": ["xiaohongshu", "unconfirmed", (id) => {
+    attempt(id);
+    const earlier = store.submissionEvidence(row(id)).attempt;
+    move(id, ["failed", "timeout"], "queued", "auto_running", ["notify_pending", "result_unconfirmed"]);
+    core.transitionPublish(id, "queued", { reason: "manual_retry", checkedAttempt: earlier });
+  }],
+  "状态和事件对不上": ["bilibili", "evidence_unreadable", (id) => db().prepare("UPDATE publish SET state = 'failed' WHERE id = ?").run(id)],
   "历史事件读不懂": ["bilibili", "evidence_unreadable", (id) => db().prepare("UPDATE event SET payload_json = '{坏' WHERE rowid = (SELECT MAX(rowid) FROM event WHERE publish_id = ?)").run((move(id, "skipped"), id))],
 };
 for (const [name, [platform, code, setup]] of Object.entries(UNSAFE)) {
-  test(`ACC-delete-03 不能删：${name}`, () => {
+  test(`ACC-delete-03 不能删：${name}`, async () => {
     const f = fixture();
     const id = f.draft(platform);
-    setup(id);
+    await setup(id);
     const list = previewOf(id);
     assert.deepEqual(list.blocked.map((b) => [b.publishId, b.code]), [[id, code]]);
     assert.equal(list.canDelete, false);
@@ -203,6 +263,7 @@ for (const [name, [platform, code, setup]] of Object.entries(UNSAFE)) {
     assert.match(reason, /[一-龥]/);
     assert.ok(nextStep);
     assert.doesNotMatch(reason + nextStep, /notify_pending|draft_pending|result_unconfirmed|canceled|undefined|null/);
+    assert.doesNotMatch(nextStep, /重发|重试/, "点了会真的发出去");
     const before = dump();
     assert.throws(() => handlers["publish.delete"]({ publishId: id, version: list.version }), (err) => err.code === "delete_blocked" && err.message.includes(reason) && err.blocked.length === 1);
     assert.equal(dump(), before);
@@ -223,23 +284,40 @@ test("ACC-delete-03 本机发布记录读不出来就拒绝，修好后可以删
   }
 });
 
-test("ACC-delete-03 能证明没提交过的都能删：没确认、先不发、排队、发前失败、登录失效、普通不发了；核对后重发过的也能删", () => {
+test("ACC-delete-03 能证明没提交过的都能删：没确认、先不发、排队、没开始就失败、普通不发了、核对过确认没发出去", async () => {
   const safe = {
     pending: ["bilibili", () => {}],
     skipped: ["bilibili", (id) => move(id, "skipped")],
     queued: ["youtube", (id) => move(id, "queued")],
-    failedBefore: ["xiaohongshu", (id) => attempt(id, ["failed", "asset_invalid"])],
-    failedTimeout: ["bilibili", (id) => attempt(id, ["failed", "timeout"])],
-    blocked: ["douyin", (id) => attempt(id, ["blocked", "auth"])],
+    // 没装投稿组件时，适配器还没被调用就失败了。
+    failedBeforeStart: ["bilibili", (id) => { move(id, "queued"); applyPublishError(id, new AdapterError("component_missing")); assert.equal(row(id).state, "failed"); }],
     dropped: ["shipinhao", (id) => move(id, "canceled")],
-    checked: ["xiaohongshu", (id) => { attempt(id, ["notify_pending", "result_unconfirmed"]); move(id, ["queued", "manual_retry"]); }],
+    rescheduled: ["bilibili", (id) => { move(id, "queued"); handlers["schedule.move"]({ workId: row(id).work_id, at: Date.now() + 9 * 3600e3, force: true }); }],
+    checked: ["xiaohongshu", (id) => checkedRetry(id)],
+    checkedWithLedger: ["youtube", (id) => { attempt(id); publishSubmissionLedger("youtube").recordPublishClick(id, Date.now()); return checkedRetry(id); }],
   };
   for (const [name, [platform, setup]] of Object.entries(safe)) {
     const id = fixture().draft(platform);
-    setup(id);
+    await setup(id);
     assert.deepEqual(previewOf(id).blocked, [], name);
     assert.equal(remove({ publishId: id }).state, "canceled", name);
   }
+});
+
+test("ACC-delete-03 问过之后又出现提交记录，旧的确认不算数，要重新核对", async () => {
+  const ledger = publishClickLedger("douyin", "抖音");
+  const own = createCoreHandlers({ adapters: [{ platform: "douyin", adapter: { ready: () => null, clearPublishClick: ledger.clearPublishClick } }], log: () => {} });
+  const id = fixture().draft("douyin");
+  attempt(id);
+  applyPublishError(id, new AdapterError("result_unconfirmed", "没确认到结果"));
+  await own["publish.retry"]({ publishId: id });
+  ledger.recordPublishClick(id, Date.now());
+  assert.equal((await own["publish.retry"]({ publishId: id, again: true })).requiresConfirmation, true);
+  assert.equal(row(id).state, "notify_pending");
+  assert.equal(ledger.hasPublishClick(id), true, "后来的记录还在");
+  assert.equal(previewOf(id).blocked[0].code, "submitted");
+  assert.equal((await own["publish.retry"]({ publishId: id, again: true })).state, "queued");
+  assert.equal(previewOf(id).canDelete, true);
 });
 
 test("ACC-delete-04 有已发布的：作品和已发布的留下，不清待改内容，采集照旧；其余删掉不能恢复", () => {
@@ -397,18 +475,12 @@ test("ACC-delete-07 数据库只多了记录表、索引和触发器；旧库重
   const f = fixture();
   const id = f.draft("bilibili");
   remove({ publishId: id });
-  // 造一个带旧唯一约束的库：迁移会重建 publish 表。
-  const { sql } = db().prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'publish'").get();
-  const cols = db().prepare("PRAGMA table_info(publish)").all().map(({ name }) => name).join(", ");
-  db().exec("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON;");
-  db().exec(`BEGIN; ${sql.replace(/CREATE TABLE "?publish"? \(/, "CREATE TABLE publish_legacy (").replace(/\)\s*$/, ", UNIQUE (work_id, account_id))")};
-    INSERT INTO publish_legacy (${cols}) SELECT ${cols} FROM publish;
-    DROP TABLE publish; ALTER TABLE publish_legacy RENAME TO publish; COMMIT;`);
-  db().exec("PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;");
+  useLegacyPublishTable(db()); // 迁移会重建 publish 表
   core.migrate();
   assert.doesNotMatch(db().prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'publish'").get().sql, /UNIQUE \(work_id, account_id\)/);
   const triggers = db().prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'trg_deleted_%'").all();
-  assert.equal(triggers.length, 8);
+  assert.equal(triggers.length, 9);
+  assert.throws(() => db().prepare("DELETE FROM publish_deletion WHERE publish_id = ?").run(id), /删除记录不能去掉/);
   assert.throws(() => db().prepare("UPDATE publish SET state = 'queued' WHERE id = ?").run(id), /已经删除/);
 });
 

@@ -3782,7 +3782,8 @@ export function recordConfirmedPublish(row, { reason, patch, collectAt }) {
   });
 }
 
-export function requeuePublish(row, patch, clearSubmission) {
+/** checkedAttempt：人核对过平台、确认这一次没发出去时才传，写进事件。普通重试不传。 */
+export function requeuePublish(row, patch, { clearSubmission, checkedAttempt } = {}) {
   return inTransaction(() => {
     const current = getPublish(row.id);
     if (current?.state === "queued") return false;
@@ -3790,7 +3791,7 @@ export function requeuePublish(row, patch, clearSubmission) {
         current.error_code !== row.error_code) {
       throw coded("publish_changed", "这条稿的状态已经变了，请刷新后查看");
     }
-    transitionPublish(row.id, "queued", { reason: "manual_retry", patch });
+    transitionPublish(row.id, "queued", { reason: "manual_retry", patch, checkedAttempt });
     clearSubmission?.();
     queuePublish(row);
     return true;
@@ -3925,75 +3926,79 @@ export function refusedRelayDeliveries(scope) {
     .map(({ key }) => key.slice(prefix.length)).filter((id) => /^dl_[0-9a-f]+$/.test(id));
 }
 
-/** 只有人从「等你处理」点重发，才算核对过平台、确认没发出去。 */
-const excludesSubmission = ({ from, to, reason }) => to === "queued" && reason === "manual_retry" && from === "notify_pending";
-
 const RUNNING_STATES = ["auto_running", "draft_running"];
 const CLICK_LEDGERS = { douyin: "抖音", shipinhao: "视频号" };
-// 草稿生成到一半失败时，只有这些原因能说明还没碰到平台。
-const BEFORE_PLATFORM = new Set(["asset_invalid", "component_missing", "auth", "route_unknown", "route_conflict"]);
 
-/** 事件里还有没有没排除的提交可能。读不懂的记录直接抛错，由调用方按「证据读不出来」处理。 */
-function submissionHistory(conn, row, interruptions) {
+/** 本机的提交记录原文。读不出来会抛错。 */
+function submissionRecords(row) {
+  const { platform, id } = row;
+  if (CLICK_LEDGERS[platform]) return [publishClickLedger(platform, CLICK_LEDGERS[platform]).readPublishClick(id)];
+  // TikTok 的两个后端可以换着用，国际平台的记录一起查。
+  const platforms = INTERNATIONAL_SUBMISSION_PLATFORMS.includes(platform) ? INTERNATIONAL_SUBMISSION_PLATFORMS
+    : platform === "bilibili" ? [platform] : [];
+  return platforms.map((name) => publishSubmissionLedger(name).read(id)?.revision ?? null);
+}
+
+/**
+ * 人去平台核对的是哪一次发布。attempt 是最近一次开始发的事件；mark 是当时的全部提交证据，
+ * 确认「没发出去」时再取一次，对不上就说明核对之后又有新情况，要重新核对。
+ */
+export function submissionEvidence(row) {
+  const attempt = open().prepare(
+    `SELECT id FROM event WHERE publish_id = ? AND type = 'publish.state_changed'
+        AND json_extract(payload_json, '$.to') IN ('auto_running', 'draft_running') ORDER BY rowid DESC LIMIT 1`,
+  ).get(row.id)?.id ?? null;
+  let records;
+  try { records = submissionRecords(row); } catch { records = "unreadable"; }
+  return { attempt, mark: JSON.stringify([row.updated_at, attempt, records]) };
+}
+
+/**
+ * 「能不能确认没提交过」只在这里判断。读不懂或对不上的记录直接抛错，由调用方按「证据读不出来」处理。
+ *
+ * 只认两种证据：
+ *  - 从来没开始发过。调用适配器之前一定先记「开始发」的事件，没有这条就没碰过平台。
+ *  - 人核对过平台并确认没发出去，而且核对的就是最近这一次（事件里的 checkedAttempt）。旧记录没有这个标记，按没核对算。
+ *
+ * 开始发过又失败的，错误码和错误文字都不算证据。本机没有提交记录也不算：普通重试会清掉点击记录，
+ * YouTube、TikTok 在平台收下后处理失败时也会清。#1283 的 failed_before_submission 合并后在这里接：
+ * 它只能排除最近一次，更早的疑点要留着。
+ */
+function submissionHistory(conn, row) {
   let published = false;
   let draftSent = false;
-  let started = null;
-  let doubt = row.error_code === "result_unconfirmed" ? "unconfirmed" : null;
-  let interrupted = false;
-  const events = conn.prepare("SELECT rowid, type, payload_json FROM event WHERE publish_id = ? ORDER BY rowid").all(row.id);
-  const history = [...events, ...interruptions].sort((a, b) => a.rowid - b.rowid);
-  for (const { type, payload_json: json } of history) {
+  let attempt = null;
+  let doubt = null;
+  let state = "pending_confirm";
+  for (const { id, type, payload_json: json } of conn.prepare("SELECT id, type, payload_json FROM event WHERE publish_id = ? ORDER BY rowid").all(row.id)) {
     const payload = json == null ? {} : JSON.parse(json);
     if (!payload || typeof payload !== "object") throw new Error("事件内容无法识别");
-    const { from, to, reason } = payload;
-    if (type === "run.interrupted") {
-      if (started == null || (payload.kind && payload.kind !== "publish")) continue;
-      interrupted = true;
-      // 没有提交记录的平台，进程中断在哪一步就说不清了。
-      if (!CLICK_LEDGERS[row.platform] && !hasSubmissionLedger(row.platform)) doubt ??= "interrupted";
-      continue;
-    }
+    const { to, reason } = payload;
     if (type === "publish.published" || PUBLISHED_STATES.has(to)) published = true;
     if (type === "publish.attempt_failed" && payload.error_code === "result_unconfirmed") doubt = "unconfirmed";
+    if (!Object.hasOwn(PUBLISH_TRANSITIONS, to ?? "")) continue; // 改时间的事件也有 from / to，不是状态
+    state = to;
     if (to === "draft_pending") draftSent = true;
-    if (to === "notify_pending") doubt = reason === "result_unconfirmed" ? "unconfirmed" : doubt ?? "manual";
-    if (to === "queued" && row.mode === "manual") doubt ??= "manual";
-    if (from === "draft_running" && to === "failed" && !BEFORE_PLATFORM.has(reason)) doubt ??= "interrupted";
-    // 只有定时清扫会用这个原因收尾：当时适配器已经不在了。
-    if (RUNNING_STATES.includes(from) && reason === "network_unreachable" && !hasSubmissionLedger(row.platform)) doubt ??= "interrupted";
-    if (RUNNING_STATES.includes(to)) started = to;
-    if (excludesSubmission(payload)) {
-      doubt = null;
-      interrupted = false;
-      started = null;
-    } else if (reason === "manual_retry" && interrupted) doubt ??= "interrupted"; // 普通重试会清掉本机的点击记录
+    if (RUNNING_STATES.includes(to)) {
+      attempt = id;
+      doubt ??= "attempted";
+    }
+    if (to === "notify_pending" && reason === "result_unconfirmed") doubt = "unconfirmed";
+    else if ((to === "notify_pending" || (to === "queued" && row.mode === "manual")) && doubt !== "unconfirmed") doubt = "manual";
+    if (Object.hasOwn(payload, "checkedAttempt") && payload.checkedAttempt === attempt) doubt = null;
   }
-  // 早期的国际平台没有执行记录，发过但查不到凭据的不能当成没发。
-  if (started && INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform)) {
-    const execution = conn.prepare("SELECT value FROM meta WHERE key = ?").get(intlExecutionKey(row.id));
-    if (!execution) doubt ??= "interrupted";
-    else JSON.parse(execution.value);
-  }
+  // 状态和事件对不上：中间有没记下来的经过，不能当成没发过。
+  if (state !== row.state) throw new Error("状态和事件对不上");
+  if (row.error_code === "result_unconfirmed") doubt = "unconfirmed";
   return { published, draftSent, doubt };
 }
 
-const hasSubmissionLedger = (platform) => ["bilibili", ...INTERNATIONAL_SUBMISSION_PLATFORMS].includes(platform);
-
-function hasSubmissionRecord(row) {
-  if (CLICK_LEDGERS[row.platform]) return publishClickLedger(row.platform, CLICK_LEDGERS[row.platform]).hasPublishClick(row.id);
-  // TikTok 的两个后端可以换着用，国际平台的记录一起查。
-  const platforms = INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform) ? INTERNATIONAL_SUBMISSION_PLATFORMS
-    : hasSubmissionLedger(row.platform) ? [row.platform] : [];
-  return platforms.some((platform) => publishSubmissionLedger(platform).hasPublishClick(row.id));
-}
-
 /** 这条能不能删：{ outcome: "delete" | "keep" | "blocked", code, reason, nextStep }。 */
-function deletionVerdict(conn, row, interruptions) {
+function deletionVerdict(conn, row) {
   const name = platformName(row.platform);
   const blocked = (code, reason, nextStep) => ({ outcome: "blocked", code, reason, nextStep });
-  const steps = row.state === "notify_pending" ? "" : ["pending_confirm", "skipped"].includes(row.state) ? "选「我自己发」，再"
-    : row.state === "canceled" ? "先恢复这条，选「我自己发」，再" : "先选「不发了」，恢复后选「我自己发」，再";
-  const check = `先到${name}核对有没有发出去。发出去了就留着；确认没发出去的，${steps}点「重发」，之后就能删`;
+  // 不能叫人为了删除去点「重发」：点了会马上排队，真的发出去。
+  const check = `先到${name}核对有没有发出去。发出去了就留着；没发出去的现在也不能删，${row.state === "canceled" ? "留着不会再发" : "可以选「不发了」，之后不会再发"}`;
   const stays = "这条留在发布机上。平台上的作品要撤下，请到平台处理";
   if (PUBLISHED_STATES.has(row.state)) return { outcome: "keep", code: "published", reason: `${name}这条已经发出去了` };
   if (row.state === "auto_running") return blocked("publishing", `${name}这条正在发布`, "等它发完再看");
@@ -4005,8 +4010,8 @@ function deletionVerdict(conn, row, interruptions) {
   let history;
   let submitted;
   try {
-    history = submissionHistory(conn, row, interruptions);
-    submitted = hasSubmissionRecord(row);
+    history = submissionHistory(conn, row);
+    submitted = submissionRecords(row).some((record) => record !== null);
   } catch {
     return blocked("evidence_unreadable", `${name}这条的发布记录读不出来，不能确认有没有发过`, "先在系统页检查发布机的记录文件，修好后再试");
   }
@@ -4020,7 +4025,7 @@ function deletionVerdict(conn, row, interruptions) {
   if (submitted) return blocked("submitted", `${name}这条在本机有提交记录，可能已经发出去了`, check);
   if (history.doubt === "unconfirmed") return blocked("unconfirmed", `${name}这条发过但结果没确认到`, check);
   if (row.state === "notify_pending" || history.doubt === "manual") return blocked("awaiting_manual", `${name}这条转给人处理过，可能已经手动发出去了`, check);
-  if (history.doubt) return blocked("attempt_interrupted", `${name}这条发到一半中断过，不能确认有没有发出去`, check);
+  if (history.doubt) return blocked("attempted", `${name}这条开始发过，不能确认有没有发出去`, check);
   return { outcome: "delete", code: null, reason: null };
 }
 
@@ -4037,18 +4042,12 @@ function deletionList(conn, { workId, publishId = null }) {
       WHERE p.work_id = ? AND (? IS NULL OR p.id = ?) ORDER BY c.position, p.created_at, p.id`,
   ).all(workId, publishId, publishId);
   const live = rows.filter((row) => !row.deleted);
-  const interruptions = Map.groupBy(live.length ? conn.prepare(
-    `SELECT rowid, type, payload_json, CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.target') END AS target
-       FROM event WHERE type = 'run.interrupted'`,
-  ).all() : [], ({ target }) => target);
-  // 读不懂的中断记录不知道是哪一条的，每条都按读不出来处理。
-  const unreadable = interruptions.get(null) ?? [];
   const groups = { delete: [], keep: [], blocked: [] };
   const facts = [];
   const runs = conn.prepare("SELECT id, state, attempts, run_after, last_error FROM run WHERE target_type = 'publish' AND target_id = ? ORDER BY id");
   const events = conn.prepare("SELECT COUNT(*) AS n, MAX(rowid) AS last FROM event WHERE publish_id = ?");
   for (const row of live) {
-    let { outcome, ...why } = deletionVerdict(conn, row, [...interruptions.get(row.id) ?? [], ...unreadable]);
+    let { outcome, ...why } = deletionVerdict(conn, row);
     if (publishId && outcome === "keep") {
       outcome = "blocked";
       why.nextStep = "已经发出去的留在发布机上。要撤下，请到平台处理";
@@ -4076,7 +4075,17 @@ const deletionResult = (conn, dedupeKey) => {
   return event ? JSON.parse(event.payload_json) : null;
 };
 
+/**
+ * 带旧唯一约束的库，旧版程序一打开就会重建 publish 表，保护触发器会跟着旧表一起没掉。
+ * 这个触发器引用了 publish：重建做到改名那一步会报错，整个事务退回，旧版打不开，删掉的稿也就恢复不了。
+ * 有删除记录才建：没有删除记录的库照常能退回旧版。新版重建时先摘下，做完在同一个事务里装回去。
+ */
+const DELETION_GUARD = `CREATE TRIGGER IF NOT EXISTS trg_deleted_publish_rebuild BEFORE DELETE ON publish_deletion
+WHEN EXISTS (SELECT 1 FROM publish WHERE id = OLD.publish_id)
+BEGIN SELECT RAISE(ABORT, '删除记录不能去掉'); END`;
+
 function deletePublishRow(conn, { publishId, workId, version, now }) {
+  conn.exec(DELETION_GUARD);
   const row = getPublish(publishId);
   if (row.state !== "canceled") transitionPublish(publishId, "canceled", { reason: DELETE_REASON });
   cancelQueuedPublishRuns(conn, publishId);

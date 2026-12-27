@@ -443,6 +443,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
   async function checkBeforeRetry(row) {
     const publishId = row.id;
+    const evidence = store.submissionEvidence(row); // 在核对之前取，核对期间新出现的提交不算核对过
     const adapter = byPlatform.get(row.platform)?.adapter;
     let check = offline ? "offline" : "unsupported";
     if (!offline && adapter?.capabilities?.verifyPublish === true) {
@@ -473,7 +474,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           message: "核对到了，已经发出去，没有重发" };
       }
     }
-    retryReady.set(publishId, row.updated_at);
+    retryReady.set(publishId, evidence);
     const platform = platformLabel(row.platform);
     const destination = row.platform === "shipinhao" ? store.publishReviewDestination(row.platform, platform) : platform;
     const prompt = check === "not_found" ? `在${platform}上没找到这一条` : `请先到${destination}核对`;
@@ -505,7 +506,8 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     const ledger = guarded ? publishSubmissionLedger(row.platform) : null;
     const unconfirmed = store.resultUnconfirmed(row) || Boolean(ledger &&
       (row.error_code === "result_unconfirmed" || ledger.hasPublishClick(publishId)));
-    if (unconfirmed && (!again || retryReady.get(publishId) !== row.updated_at)) {
+    const checked = unconfirmed && again ? retryReady.get(publishId) : null;
+    if (unconfirmed && (!checked || checked.mark !== store.submissionEvidence(row).mark)) {
       if (!checking.has(publishId)) {
         retryReady.delete(publishId);
         const result = checkBeforeRetry(row).finally(() => checking.delete(publishId));
@@ -530,7 +532,10 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     };
     // 旧草稿的状态迁移仍由 transitionPublish 拦截，不能清理本机点击记录。
     if (!guarded && row.state !== "draft_pending") adapters.get(row.platform)?.adapter?.clearPublishClick?.(publishId);
-    const changed = store.requeuePublish(row, patch, guarded && unconfirmed ? () => ledger.clearPublishClick(publishId) : undefined);
+    const changed = store.requeuePublish(row, patch, {
+      clearSubmission: guarded && unconfirmed ? () => ledger.clearPublishClick(publishId) : undefined,
+      checkedAttempt: checked?.attempt,
+    });
     if (!changed) return { publishId, already: true, state: "queued" };
     retryReady.delete(publishId);
     return { publishId, state: "queued" };

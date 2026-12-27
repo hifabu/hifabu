@@ -106,7 +106,7 @@ export function migrate() {
   addMissingColumns(conn);
   conn.exec(schema); // 幂等：补齐第一遍因缺列而没建成的索引
   backfillCuts(conn);
-  if (dropLegacyPublishUnique(conn)) conn.exec(schema); // 重建 publish 会一起丢掉它的触发器
+  dropLegacyPublishUnique(conn);
   backfillApprovedNow(conn);
   backfillTimeSource(conn);
   unsnapshotGenericCopy(conn);
@@ -263,11 +263,12 @@ function unsnapshotGenericCopy(conn) {
  *  - foreign_keys 必须在事务外关掉，否则 DROP TABLE 会因 snapshot/followup 仍引用而失败；
  *  - 行原样拷贝（id 不变），snapshot / followup / run 引用的 publish id 因此不变；
  *  - 索引随表一起删，必须重建；
+ *  - 触发器也随表一起删，必须在同一个事务里装回去：提交后再补，中断一次就没了保护（ACC-delete-07）；
  *  - 提交前 foreign_key_check，有违规就回滚，不留半成品。
  * 已经去掉约束的库直接返回，所以幂等。
  */
 function dropLegacyPublishUnique(conn) {
-  if (!hasLegacyPublishUnique(conn)) return false;
+  if (!hasLegacyPublishUnique(conn)) return;
   const create = readFileSync(SCHEMA, "utf8").match(/CREATE TABLE IF NOT EXISTS publish \([\s\S]*?\n\);/)?.[0];
   if (!create) throw new Error("schema.sql 里找不到 publish 表定义，无法迁移");
   const cols = conn.prepare("PRAGMA table_info(publish)").all().map((c) => c.name).join(", ");
@@ -276,6 +277,9 @@ function dropLegacyPublishUnique(conn) {
   try {
     conn.exec("BEGIN");
     try {
+      // publish_deletion 上的触发器引用了 publish，不先摘下，改名会失败。
+      const triggers = conn.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name IN ('publish', 'publish_deletion')").all();
+      for (const { name } of triggers) conn.exec(`DROP TRIGGER ${name}`);
       conn.exec("DROP TABLE IF EXISTS publish_new");
       conn.exec(create.replace("CREATE TABLE IF NOT EXISTS publish (", "CREATE TABLE publish_new ("));
       conn.exec(`INSERT INTO publish_new (${cols}) SELECT ${cols} FROM publish`);
@@ -285,6 +289,7 @@ function dropLegacyPublishUnique(conn) {
       conn.exec("CREATE INDEX IF NOT EXISTS idx_publish_work_account ON publish(work_id, account_id)");
       conn.exec("CREATE INDEX IF NOT EXISTS idx_publish_effective_at ON publish(COALESCE(published_at, scheduled_at), id)");
       conn.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_publish_cut_account ON publish(cut_id, account_id) WHERE cut_id IS NOT NULL");
+      for (const { sql } of triggers) conn.exec(sql);
       const bad = conn.prepare("PRAGMA foreign_key_check").all();
       if (bad.length) throw new Error(`迁移 publish 表后外键检查失败（${bad.length} 处），已回滚`);
       conn.exec("COMMIT");
@@ -295,7 +300,6 @@ function dropLegacyPublishUnique(conn) {
   } finally {
     conn.exec("PRAGMA foreign_keys = ON");
   }
-  return true;
 }
 
 /** Preserve the old calendar exclusions once, including publishes that have since changed state. */
@@ -415,7 +419,7 @@ export const PUBLISH_TRANSITIONS = {
   skipped: ["pending_confirm", "queued", "notify_pending", "canceled"],
 };
 
-export function transitionPublish(publishId, to, { reason = null, patch = {}, input, screenshot } = {}) {
+export function transitionPublish(publishId, to, { reason = null, patch = {}, input, screenshot, checkedAttempt } = {}) {
   const conn = open();
   const row = conn.prepare("SELECT * FROM publish WHERE id = ?").get(publishId);
   if (!row) throw new Error(`没有这条发布：${publishId}`);
@@ -457,6 +461,7 @@ export function transitionPublish(publishId, to, { reason = null, patch = {}, in
     publishId,
     payload: {
       from: row.state, to, reason,
+      ...(checkedAttempt !== undefined ? { checkedAttempt } : {}),
       ...(to === "notify_pending" && reason === "result_unconfirmed" ? {
         message: fields.error_message,
         ...(screenshot ? { evidence: { screenshot } } : {}),

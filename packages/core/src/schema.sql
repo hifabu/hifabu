@@ -235,6 +235,7 @@ CREATE TABLE IF NOT EXISTS work_deletion (
 -- 作品那几个触发器的提示会被旧版原样记进投递的失败原因，升级后靠这一句认回来（store.mjs WORK_DELETED_IN_DATABASE）。
 -- run 只拦新建，不拦更新：拦更新会让领任务的整个循环一直报错。
 -- 除 publish 自己的触发器外都不能引用 publish 表，否则旧库重建 publish 时改名会失败。
+-- 唯一的例外是 trg_deleted_publish_rebuild，就是要让旧版重建失败；它在登记删除记录时才建（store.mjs）。
 CREATE TRIGGER IF NOT EXISTS trg_deleted_publish_state BEFORE UPDATE OF state ON publish
 WHEN NEW.state != 'canceled' AND EXISTS (SELECT 1 FROM publish_deletion WHERE publish_id = NEW.id)
 BEGIN SELECT RAISE(ABORT, '这条平台稿已经删除，不能恢复或发布'); END;

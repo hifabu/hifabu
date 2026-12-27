@@ -255,6 +255,23 @@ WHEN NEW.source GLOB '[A-Za-z]:\*' AND EXISTS (
    WHERE m.value = json_quote(substr(NEW.source, 3))
 )
 BEGIN SELECT RAISE(ABORT, '这个作品已经从发布机删除，没有更新。请先把发布机上的 Hifabu 更新到最新版本'); END;
+
+-- 保留被替代、拒收及上游已结束的投递，重放时仍能返回原结果。
+CREATE TABLE IF NOT EXISTS relay_deleted_delivery (
+  scope        TEXT NOT NULL,
+  delivery_id  TEXT NOT NULL,
+  work_id      TEXT NOT NULL REFERENCES work_deletion(work_id),
+  version      TEXT NOT NULL,
+  state        TEXT NOT NULL CHECK (state IN ('waiting', 'superseded', 'resolved', 'accepted', 'declined')),
+  PRIMARY KEY (scope, delivery_id)
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_relay_deleted_delivery_waiting
+  ON relay_deleted_delivery (scope, work_id) WHERE state = 'waiting';
+
+CREATE TABLE IF NOT EXISTS relay_work_successor (
+  work_id      TEXT PRIMARY KEY REFERENCES work_deletion(work_id),
+  successor_id TEXT NOT NULL UNIQUE REFERENCES work(id)
+) STRICT;
 CREATE TRIGGER IF NOT EXISTS trg_deleted_work_cut_insert BEFORE INSERT ON cut
 WHEN EXISTS (SELECT 1 FROM work_deletion WHERE work_id = NEW.work_id)
 BEGIN SELECT RAISE(ABORT, '这个作品已经从发布机删除，没有更新。请先把发布机上的 Hifabu 更新到最新版本'); END;

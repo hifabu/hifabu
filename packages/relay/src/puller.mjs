@@ -9,11 +9,12 @@ import { constants } from "node:fs";
 import { copyFile, link, mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import { downloadBlob, getDeliveryStatus, hashFile, listDeliveries, reportState, RelayError } from "./client.mjs";
 import { ACCEPTED_DELIVERY_SCHEMAS, DELIVERY_FEATURES, deliveryFileKey, deliveryFiles, deliveryTitle, isVersionedDelivery, validateDeliveryEnvelope } from "./delivery-v1.mjs";
-import { publisherDeclined, publisherWaitingMessage, waitsOnPublisher } from "./status.mjs";
+import { publisherDeclined, publisherWaitingMessage, supersededDelivery, waitsOnPublisher, WORK_DELETED_DELIVERY } from "./status.mjs";
 
 const safeName = (n) => String(n).replace(/[\\/]/g, "_").replace(/^\.+/, "_") || "file";
 const PROGRESS_REPORT_MS = 5000;
 const deliveryId = /^dl_[0-9a-f]{12,32}$/;
+const wellFormed = (d) => deliveryId.test(d?.id ?? "") && Array.isArray(d.blobs) && !d.blobs.some((b) => !/^[0-9a-f]{64}$/.test(b?.sha256 ?? "") || !Number.isInteger(b?.size));
 
 async function inspectDelivery({ url, token, id }, log) {
   try {
@@ -59,6 +60,31 @@ async function matchesBlob(path, sha, size) {
   return await isMatchingFile(path, size) && await hashFile(path).catch(() => null) === sha;
 }
 
+function deliveryEntries(delivery, inboxDir) {
+  const versioned = isVersionedDelivery(delivery.manifest);
+  if (versioned) validateDeliveryEnvelope(delivery);
+  return (versioned ? deliveryFiles(delivery.manifest) : delivery.blobs).map((file) => {
+    const sha = file.sha256.toLowerCase();
+    const dest = join(inboxDir, delivery.id, versioned ? sha : sha.slice(0, 12), versioned ? file.name : safeName(file.name));
+    return { file, sha, dest, key: versioned ? deliveryFileKey(file) : sha };
+  });
+}
+
+export function deliveryInboxPaths(delivery, inboxDir) {
+  return Object.fromEntries(deliveryEntries(delivery, inboxDir).map(({ key, dest }) => [key, dest]));
+}
+
+export async function verifyDeliveryInbox(delivery, inboxDir) {
+  const paths = {};
+  for (const { file, sha, dest, key } of deliveryEntries(delivery, inboxDir)) {
+    if (!await matchesBlob(dest, sha, file.size)) {
+      throw new RelayError(`本机留存的文件「${file.name}」不完整`, { code: "hash_mismatch" });
+    }
+    paths[key] = dest;
+  }
+  return paths;
+}
+
 async function reuseFile(dest, sha, size, candidates) {
   if (await matchesBlob(dest, sha, size)) return true;
   const tried = new Set([dest]);
@@ -88,6 +114,7 @@ async function reuseFile(dest, sha, size, candidates) {
  *   inboxDir                下载目录（每个投递一个子目录）
  *   localFiles(delivery)    当前作品使用的素材路径（由 core 查找）
  *   getRecord(id)           本机记着的这个投递的结果，或 null
+ *   observe(delivery)       在等待文件前，登记发布机首次看见投递的顺序
  *   ingest(delivery, paths) 入库；paths = { <sha256>: 本地绝对路径 }；不合格就抛带人话的错
  *   record(id, rec, delivery?) 记下结果；带 delivery 时留在本机等补齐设置或补报终态
  *   localRetries            已经下载的投递及其回报是否送达
@@ -103,7 +130,8 @@ async function reuseFile(dest, sha, size, candidates) {
 export async function pullOnce({
   url, token, inboxDir, groupSnapshot, getRecord, record, ingest, sourceBlobPath,
   isCurrent = () => true, localFiles = () => [], localRetries = [], localDeclines = [], localRefused = [],
-  isDeclined = () => false, retryOnly = false, onReported = () => {}, onResolved = () => {},
+  observe = () => {}, isDeclined = () => false, declineResult = () => publisherDeclined,
+  retryOnly = false, onReported = () => {}, onResolved = () => {},
   onDeclineReported = () => {}, onProgress = () => {}, onEvent = () => {}, log = () => {},
   retries = 3, backoffMs = 1000,
 }) {
@@ -115,7 +143,7 @@ export async function pullOnce({
     if (!isCurrent()) return out;
     if (upstream && !declineSettled(upstream)) {
       try {
-        await reportState({ ...cfg, state: "failed", ...publisherDeclined });
+        await reportState({ ...cfg, state: "failed", ...declineResult(id) });
         if (!isCurrent()) return out;
         upstream = await inspectDelivery(cfg, log);
       } catch (err) {
@@ -129,9 +157,20 @@ export async function pullOnce({
   }
 
   const excluded = new Set();
+  // 升级前已经留在本机的投递比本轮新看到的更早。
+  if (!isCurrent()) return out;
+  for (const { delivery } of localRetries) {
+    if (wellFormed(delivery) && !isDeclined(delivery.id) && getRecord(delivery.id)?.state === "waiting") observe(delivery);
+  }
   for (const { delivery: { id } } of localRetries) {
     if (!isCurrent()) return out;
-    if (isDeclined(id) || getRecord(id)?.state !== "waiting") continue;
+    if (isDeclined(id)) continue;
+    const known = getRecord(id);
+    if (known?.state === "resolved") {
+      onReported(id, "resolved");
+      continue;
+    }
+    if (known?.state !== "waiting") continue;
     const upstream = await inspectDelivery({ url, token, id }, log);
     if (!isCurrent()) return out;
     if (upstream?.state === "ingested" || upstream?.state === "missing") {
@@ -155,7 +194,7 @@ export async function pullOnce({
   }
   const recordOf = (id) => {
     const known = getRecord(id);
-    return reopened.has(id) && known?.state === "failed" ? null : known;
+    return reopened.has(id) && known?.state === "failed" && known.errorCode !== supersededDelivery.errorCode ? null : known;
   };
 
   let listError;
@@ -174,8 +213,12 @@ export async function pullOnce({
   const deliveries = [...combined.values()].filter((d) => !excluded.has(d?.id) && !isDeclined(d?.id));
   out.seen = deliveries.length;
 
-  const wellFormed = (d) => deliveryId.test(d?.id ?? "") && Array.isArray(d.blobs) && !d.blobs.some((b) => !/^[0-9a-f]{64}$/.test(b?.sha256 ?? "") || !Number.isInteger(b?.size));
-  const todo = deliveries.filter((d) => wellFormed(d) && !["ingested", "failed"].includes(recordOf(d.id)?.state));
+  if (!isCurrent()) return out;
+  // 先登记整批，再开始下载。
+  for (const d of deliveries) {
+    if (wellFormed(d) && !isDeclined(d.id) && !["ingested", "failed", "resolved"].includes(recordOf(d.id)?.state)) observe(d);
+  }
+  const todo = deliveries.filter((d) => wellFormed(d) && !["ingested", "failed", "resolved"].includes(recordOf(d.id)?.state));
   const waiting = Number.isSafeInteger(waitingForPublisherUpdateCount) && waitingForPublisherUpdateCount > 0;
   const batch = waiting && typeof waitingForPublisherUpdateBatch === "string" && /^[0-9a-f]{64}$/.test(waitingForPublisherUpdateBatch)
     ? waitingForPublisherUpdateBatch : null;
@@ -207,10 +250,21 @@ export async function pullOnce({
       // 本机已经处理过；中转还显示待拉取，说明上次的回报没送到：补报，不再入库。
       out.skipped.push(d.id);
       const { state, reason, summary, errorCode, nextStep } = saved;
-      await reportResult({ state, reason, summary, errorCode, nextStep }, local && state);
+      if (errorCode === supersededDelivery.errorCode) {
+        record(d.id, { ...saved, at: Date.now(), title: deliveryTitle(d.manifest) }, d);
+      }
+      await reportResult({ state, reason, summary, errorCode, nextStep }, (local || errorCode === supersededDelivery.errorCode) && state);
     };
     if (known?.state === "ingested" || known?.state === "failed") {
       await reportKnown(known);
+      continue;
+    }
+    if (known?.state === "resolved") continue;
+    if (local && known?.state === "waiting" && known.errorCode === WORK_DELETED_DELIVERY && known.action?.version) {
+      const { errorCode, reason, nextStep } = known;
+      out.waiting.push({ id: d.id, reason, errorCode });
+      onEvent({ type: "waiting", index: todo.indexOf(d) + 1, total: todo.length, id: d.id, title: known.title, reason });
+      if (!local.reported) await reportResult({ state: "failed", errorCode, reason, nextStep }, "waiting");
       continue;
     }
 
@@ -239,8 +293,6 @@ export async function pullOnce({
     };
     try {
       const versioned = isVersionedDelivery(d.manifest);
-      if (versioned) validateDeliveryEnvelope(d);
-      const files = versioned ? deliveryFiles(d.manifest) : d.blobs;
       const workFiles = local ? [] : new Set(localFiles(d));
       async function* candidates(sha) {
         const source = sourceBlobPath?.(sha);
@@ -250,11 +302,9 @@ export async function pullOnce({
         yield* inboxFiles(inboxDir, sha);
       }
       const downloads = new Map();
-      for (const b of files) {
+      for (const { file: b, sha, dest, key } of deliveryEntries(d, inboxDir)) {
         current = b;
-        const sha = b.sha256.toLowerCase();
-        const dest = join(inboxDir, d.id, versioned ? sha : sha.slice(0, 12), versioned ? b.name : safeName(b.name));
-        if (versioned) paths[deliveryFileKey(b)] = dest;
+        if (versioned) paths[key] = dest;
         if (local) {
           if (!await matchesBlob(dest, sha, b.size)) throw new RelayError("本机留存的文件不完整", { code: "hash_mismatch" });
           paths[sha] ??= dest;
@@ -341,11 +391,12 @@ export async function pullOnce({
       if (!isCurrent()) return out;
       if (isDeclined(d.id)) continue;
       // The local inbox and the relay may finish downloading the same delivery concurrently.
-      const accepted = getRecord(d.id);
-      if (accepted?.state === "ingested") {
+      const accepted = recordOf(d.id);
+      if (["ingested", "failed"].includes(accepted?.state)) {
         await reportKnown(accepted);
         continue;
       }
+      if (accepted?.state === "resolved") continue;
       let res;
       try {
         const result = ingest(d, paths);
@@ -357,19 +408,20 @@ export async function pullOnce({
       if (!isCurrent()) return out;
       if (isDeclined(d.id)) continue;
       if (!failure) {
-        record(d.id, { state: "ingested", at: Date.now(), title, ...(res ?? {}) }, local && d);
+        if (getRecord(d.id)?.state !== "ingested") record(d.id, { state: "ingested", at: Date.now(), title, ...(res ?? {}) }, local && d);
         out.ingested.push(d.id);
         onEvent({ type: "ingested", index, total: todo.length, id: d.id, title, drafts: res?.drafts ?? 0 });
-        await reportResult({ state: "ingested", reason: res?.reason, summary: res?.summary }, local && "ingested");
+        await reportResult({ state: "ingested", reason: res?.reason, summary: res?.summary }, "ingested");
         continue;
       }
     }
     if (isDeclined(d.id)) continue;
-    const accepted = getRecord(d.id);
-    if (accepted?.state === "ingested") {
+    const accepted = recordOf(d.id);
+    if (["ingested", "failed"].includes(accepted?.state)) {
       await reportKnown(accepted);
       continue;
     }
+    if (accepted?.state === "resolved") continue;
     const { errorCode, reason, action } = failure;
     if (waitsOnPublisher(errorCode)) {
       const nextStep = publisherWaitingMessage(errorCode, reason);

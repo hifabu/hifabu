@@ -869,7 +869,7 @@ function refreshRelayDrafts(conn, cutId, versionId, { copy, latest, now, draftTa
  * 整理后存进每个语言版本的 meta_json.copy。
  */
 export function upsertWork({ title, source = null, cuts, meta = null, ai_generated }, {
-  relay = false, deliveryKey, relayScope = "", relayTargetIds, applyRelayDrafts, relayDelivery,
+  relay = false, deliveryKey, relayScope = "", relayTargetIds, applyRelayDrafts, relayDelivery, reacceptWorkId,
 } = {}) {
   const deliveryV1 = deliveryKey != null;
   const { t, plan, sourceKey } = checkWorkPlan({ title, source, cuts, ai_generated }, { deliveryV1, allowCopyOverlimit: relay });
@@ -880,16 +880,21 @@ export function upsertWork({ title, source = null, cuts, meta = null, ai_generat
   const cutIds = [];
   const refreshed = [];
   const publishedChanged = [];
-  conn.exec(relay ? "BEGIN IMMEDIATE" : "BEGIN");
-  try {
-    let work = deliveryV1
-      ? conn.prepare("SELECT work_id AS id FROM relay_work_key WHERE scope = ? AND work_key = ?").get(relayScope, deliveryKey)
-      : conn.prepare("SELECT id FROM work WHERE source = ? AND title = ?").get(sourceKey, t);
-    if (relay) assertDeliveryWorkKept({ deliveryKey, relayScope, sourceKey, title: t });
-    if (relay && !deliveryV1 && !work) {
-      const matches = conn.prepare("SELECT id FROM work WHERE source = ? LIMIT 2").all(sourceKey);
-      if (matches.length > 1) fail(`同一来源有多个作品，无法确定要更新哪一个：请用已有作品的标题重新交付「${t}」`);
-      work = matches[0];
+  const save = () => {
+    let work;
+    if (relay) {
+      const identity = { deliveryKey, relayScope, sourceKey, title: t };
+      const matches = deliveryWorkMatches(identity);
+      const deleted = matches.find(({ id }) => isWorkDeleted(id));
+      if (reacceptWorkId) {
+        if (deleted?.id !== reacceptWorkId) throw staleDeletedDelivery();
+      } else {
+        if (deleted) assertWorkNotDeleted(deleted.id, true);
+        if (matches.length > 1) fail(`同一来源有多个作品，无法确定要更新哪一个：请用已有作品的标题重新交付「${t}」`);
+        work = matches[0];
+      }
+    } else {
+      work = conn.prepare("SELECT id FROM work WHERE source = ? AND title = ?").get(sourceKey, t);
     }
     if (work) assertWorkNotDeleted(work.id);
     const existed = Boolean(work);
@@ -898,8 +903,12 @@ export function upsertWork({ title, source = null, cuts, meta = null, ai_generat
       const id = newId("work");
       conn
         .prepare("INSERT INTO work (id, title, asset_path, meta_json, created_at, source) VALUES (?,?,?,?,?,?)")
-        .run(id, t, primary.asset, meta ? JSON.stringify(meta) : null, now, deliveryV1 ? null : sourceKey);
-      if (deliveryV1) conn.prepare("INSERT INTO relay_work_key (scope, work_key, work_id) VALUES (?,?,?)").run(relayScope, deliveryKey, id);
+        .run(id, t, primary.asset, meta ? JSON.stringify(meta) : null, now, deliveryV1 || reacceptWorkId ? null : sourceKey);
+      if (reacceptWorkId) {
+        conn.prepare("INSERT INTO relay_work_successor (work_id, successor_id) VALUES (?,?)").run(reacceptWorkId, id);
+        if (deliveryV1) conn.prepare("UPDATE relay_work_key SET work_id = ? WHERE scope = ? AND work_key = ?")
+          .run(id, relayScope, deliveryKey);
+      } else if (deliveryV1) conn.prepare("INSERT INTO relay_work_key (scope, work_key, work_id) VALUES (?,?,?)").run(relayScope, deliveryKey, id);
       work = { id };
     }
     const pathTail = !deliveryV1 ? windowsPathTail(sourceKey) : null;
@@ -987,12 +996,9 @@ export function upsertWork({ title, source = null, cuts, meta = null, ai_generat
     if (first) conn.prepare("UPDATE work SET asset_path = ? WHERE id = ?").run(first.asset_path, work.id);
     const changes = { cutIds, refreshed, ...(publishedChanged.length ? { publishedChanged } : {}) };
     applyRelayDrafts?.(work.id, submitted, changes);
-    conn.exec("COMMIT");
     return { id: work.id, existed, updated: existed, ...stats, ...changes };
-  } catch (err) {
-    conn.exec("ROLLBACK");
-    throw err;
-  }
+  };
+  return conn.isTransaction ? save() : inTransaction(save, { immediate: relay });
 }
 
 /** 一支成片的默认语言版本：最早建的那个。publish.create 的快捷方式靠它挂版本。 */
@@ -3903,6 +3909,12 @@ export const isWorkDeleted = (workId) =>
   Boolean(open().prepare("SELECT 1 FROM work_deletion WHERE work_id = ?").get(workId));
 export const deletedMessage = (row) => `${platformName(row.platform)}这条已经删除`;
 
+export function deletedDeliveryDrafts(cutId, groupId) {
+  return open().prepare(`SELECT p.id AS publishId, a.platform, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account
+    FROM publish p JOIN publish_deletion d ON d.publish_id = p.id JOIN account a ON a.id = p.account_id
+    WHERE p.cut_id = ? AND a.group_id = ? ORDER BY p.id`).all(cutId, groupId);
+}
+
 const windowsPathTail = (source) => /^[a-z]:\\/i.test(source ?? "") ? source.slice(2) : null;
 const legacyRootKey = (workId) => `relay.legacy-root.${workId}`;
 
@@ -3917,25 +3929,66 @@ export function assertWorkNotDeleted(workId, fromRelay = false) {
   throw coded("work_deleted", `作品「${title}」已经删除，不能再操作`);
 }
 
-/**
- * 这一期对上的作品删过就抛错，投递由拉取流程留住。v1 按期标识认；旧清单按来源认，
- * 改了标题又对上好几个作品时，只要其中有删过的也先留住，不当成失败丢掉。
- */
-export function assertDeliveryWorkKept({ deliveryKey, relayScope = "", sourceKey, title }) {
+function deliveryWorkMatches({ deliveryKey, relayScope = "", sourceKey, title }) {
   const conn = open();
-  let ids;
   if (deliveryKey != null) {
-    ids = conn.prepare("SELECT work_id AS id FROM relay_work_key WHERE scope = ? AND work_key = ?").all(relayScope, deliveryKey);
-  } else {
-    const exact = conn.prepare("SELECT id FROM work WHERE source = ? AND title = ?").all(sourceKey, title);
-    ids = exact.length ? exact : conn.prepare("SELECT id FROM work WHERE source = ?").all(sourceKey);
-    const root = windowsPathTail(sourceKey);
-    if (root != null) {
-      ids.push(...conn.prepare(`SELECT d.work_id AS id FROM work_deletion d
-        JOIN meta m ON m.key = 'relay.legacy-root.' || d.work_id WHERE m.value = ?`).all(JSON.stringify(root)));
-    }
+    return conn.prepare("SELECT work_id AS id FROM relay_work_key WHERE scope = ? AND work_key = ?").all(relayScope, deliveryKey);
   }
-  for (const { id } of ids) assertWorkNotDeleted(id, true);
+  const exact = conn.prepare("SELECT id FROM work WHERE source = ? AND title = ?").all(sourceKey, title);
+  const matches = exact.length ? exact : conn.prepare("SELECT id FROM work WHERE source = ?").all(sourceKey);
+  const root = windowsPathTail(sourceKey);
+  const historical = root == null ? [] : conn.prepare(`SELECT d.work_id AS id FROM work_deletion d
+    JOIN meta m ON m.key = 'relay.legacy-root.' || d.work_id WHERE m.value = ?`).all(JSON.stringify(root));
+  const successor = conn.prepare(`WITH RECURSIVE lineage(id) AS (
+    VALUES (?) UNION ALL SELECT s.successor_id FROM relay_work_successor s JOIN lineage l ON l.id = s.work_id
+  ) SELECT id FROM lineage WHERE id NOT IN (SELECT work_id FROM relay_work_successor)`);
+  const current = new Map(matches.map(({ id }) => { const row = successor.get(id); return [row.id, row]; }));
+  // 盘符变化只帮助识别删除记录及其明确收下的后继；保留已有精确来源的优先级。
+  for (const { id } of historical) {
+    const row = successor.get(id);
+    if (!current.size || isWorkDeleted(row.id)) current.set(row.id, row);
+  }
+  return [...current.values()];
+}
+
+export function deletedDeliveryWork(identity) {
+  return deliveryWorkMatches(identity).find(({ id }) => isWorkDeleted(id))?.id;
+}
+
+export function assertDeliveryWorkKept(identity) {
+  const workId = deletedDeliveryWork(identity);
+  if (workId) assertWorkNotDeleted(workId, true);
+}
+
+export function getDeletedDelivery(scope = "", id) {
+  return open().prepare("SELECT work_id AS workId, version, state FROM relay_deleted_delivery WHERE scope = ? AND delivery_id = ?")
+    .get(scope, id);
+}
+
+export function observeDeletedDelivery(scope = "", id, identity) {
+  if (getDeletedDelivery(scope, id) || !deletedDeliveryWork(identity)) return;
+  return inTransaction(() => {
+    if (getDeletedDelivery(scope, id)) return;
+    const workId = deletedDeliveryWork(identity);
+    if (!workId) return;
+    const conn = open();
+    const previous = conn.prepare(`UPDATE relay_deleted_delivery SET state = 'superseded'
+      WHERE scope = ? AND work_id = ? AND state = 'waiting' RETURNING delivery_id AS id`).get(scope, workId);
+    if (previous) emit({ type: "delivery.failed", payload: {
+      id: previous.id, workId, errorCode: "delivery_superseded", message: "这次投递已被同一期的新投递替代",
+    } });
+    conn.prepare("INSERT INTO relay_deleted_delivery VALUES (?,?,?,?,'waiting')")
+      .run(scope, id, workId, newId("ask"));
+  }, { immediate: true });
+}
+
+export const staleDeletedDelivery = () => coded("delivery_question_stale", "这条询问已经失效，请刷新后查看这期投递");
+
+export function decideDeletedDelivery(scope = "", { id, workId, version }, state) {
+  const result = open().prepare(`UPDATE relay_deleted_delivery SET state = ?
+    WHERE scope = ? AND delivery_id = ? AND work_id = ? AND version = ? AND state = 'waiting'
+    RETURNING work_id`).get(state, scope, id, workId, version);
+  if (!result) throw staleDeletedDelivery();
 }
 
 /** 旧版程序被数据库拦下、记成失败的投递号。scope 是投递记录的来源前缀。 */
@@ -3944,7 +3997,8 @@ export function refusedRelayDeliveries(scope) {
   return open().prepare(
     `SELECT key FROM meta WHERE substr(key, 1, ?) = ? AND json_valid(value)
         AND json_extract(value, '$.state') = 'failed' AND json_extract(value, '$.reason') = ?
-        AND json_extract(value, '$.errorCode') IS NOT ?`,
+        AND json_extract(value, '$.errorCode') IS NOT ?
+        ORDER BY json_extract(value, '$.at'), rowid`,
   ).all(prefix.length, prefix, WORK_DELETED_IN_DATABASE, WORK_DELETED_DELIVERY)
     .map(({ key }) => key.slice(prefix.length)).filter((id) => /^dl_[0-9a-f]+$/.test(id));
 }

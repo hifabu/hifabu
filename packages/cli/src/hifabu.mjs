@@ -2052,6 +2052,13 @@ async function cmdRelay() {
       for (const d of data.downloading) console.log(`正在下载：${d.id} ${d.name} ${d.percent}%`);
       console.log(`每 ${data.intervalMinutes} 分钟拉取一次；还没拉完的投递 ${data.pending} 个`);
       for (const f of data.failures) console.log(`没入库：${f.id}：${f.message}`);
+      for (const { id, title, reason, action } of data.waiting) {
+        if (!action?.version) continue;
+        const args = `${id} ${action.workId} ${action.version}`;
+        console.log(`「${title ?? id}」${reason}`);
+        console.log(`  重新收下  hifabu relay accept ${args}`);
+        console.log(`  不要了    hifabu relay decline ${args}`);
+      }
     } else out(data);
     return data;
   }
@@ -2084,6 +2091,15 @@ async function cmdRelay() {
     if (!pos[2] || pos.length !== 3) throw new Error(command.cli.usage);
     const data = await send(command.name, { id: pos[2] }, { log });
     if (human) console.log("这台发布机不再收这一期。");
+    else out(data);
+    return data;
+  }
+  if (sub === "accept" || sub === "decline") {
+    const command = findCommand(`relay.${sub}`);
+    const [, , id, workId, version] = pos;
+    if (pos.length !== 5 || !id || !workId || !version) throw new Error(command.cli.usage);
+    const data = await send(command.name, { id, workId, version }, { log, timeout: 3 * 3600e3 });
+    if (human) console.log(data.state === "ingested" ? "已重新收下，到「今天」确认新平台稿" : data.reason);
     else out(data);
     return data;
   }
@@ -2962,6 +2978,8 @@ function usage() {
       "  hifabu relay status | pull | token push|pull                中转连接状态 / 立刻拉一轮 / 在云端取 token",
       `  ${findCommand("relay.retry").cli.usage}`,
       `  ${findCommand("relay.dismiss").cli.usage}`,
+      `  ${findCommand("relay.accept").cli.usage}`,
+      `  ${findCommand("relay.decline").cli.usage}`,
       `  ${findCommand("inbox.status").cli.usage}`,
       ...COMMANDS.filter(({ name }) => name.startsWith("cloud.")).map(({ cli }) => `  ${cli.usage}`),
       ...COMMANDS.filter(({ name }) => name.startsWith("samples.")).map(({ cli }) => `  ${cli.usage}`),

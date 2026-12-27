@@ -32,6 +32,12 @@ export const publisherSetupMessage = (reason) => `发布机上还差一步：${r
 
 /** 这一期的作品在发布机上整个删过：投递留在发布机，定时拉取和手动重试都不会把它收下。 */
 export const WORK_DELETED_DELIVERY = "delivery_work_deleted";
+export const deletedDeliveryQuestion = "这一期你删过，要重新收下吗";
+export const supersededDelivery = {
+  state: "failed",
+  errorCode: "delivery_superseded",
+  reason: "这次投递已被同一期的新投递替代",
+};
 export const waitsOnPublisher = (code) => code === WORK_DELETED_DELIVERY || waitsForPublisherSetup(code);
 export const publisherWaitingMessage = (code, reason) => code === WORK_DELETED_DELIVERY
   ? "这一期在发布机上删过，等发布机确认要不要重新收下" : publisherSetupMessage(reason);
@@ -41,6 +47,8 @@ export const publisherDeclined = {
   reason: "发布机选了不收这一期",
   nextStep: "需要的话重新交一次",
 };
+
+export const deletedDeliveryDeclined = { ...publisherDeclined, reason: "发布机上已删除" };
 
 export function deliveryStatusView(row, { lastPullAt = null, downloadBytesPerSecond, now = Date.now() } = {}) {
   const title = deliveryTitle(row.manifest);
@@ -54,7 +62,8 @@ export function deliveryStatusView(row, { lastPullAt = null, downloadBytesPerSec
   }
   if (row.state === "failed") {
     if (row.error_code === publisherDeclined.errorCode) {
-      return { ...meta, state: "failed", label: "没交成", ...publisherDeclined, message: publisherDeclined.reason };
+      const decline = row.reason === deletedDeliveryDeclined.reason ? deletedDeliveryDeclined : publisherDeclined;
+      return { ...meta, state: "failed", label: "没交成", ...decline, message: decline.reason };
     }
     const reason = row.reason ?? "发布机没说原因";
     if (waitsOnPublisher(row.error_code)) {

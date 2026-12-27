@@ -287,12 +287,15 @@ for (const [format, firstOnOld] of [["v1", false], ["旧清单", false], ["旧�
     const upgraded = mk();
     assert.deepEqual((await upgraded["relay.pull"]()).ingested, []);
     const waiting = upgraded["relay.status"]().waiting;
-    assert.deepEqual(new Set(waiting.map(({ id }) => id)), new Set(ids));
+    assert.deepEqual(waiting.map(({ id }) => id), [ids.at(-1)]);
     assert.ok(waiting.every(({ errorCode }) => errorCode === "delivery_work_deleted"));
-    assert.equal((await read(ids[0])).error_code, "delivery_work_deleted");
+    for (const id of ids.slice(0, -1)) assert.equal((await read(id)).error_code, "delivery_superseded");
+    assert.equal((await read(ids.at(-1))).error_code, "delivery_work_deleted");
     await upgraded["relay.pull"]();
-    assert.equal(upgraded["relay.status"]().waiting.length, ids.length);
+    assert.equal(upgraded["relay.status"]().waiting.length, 1);
     assert.deepEqual(snapshot(), before);
-    assert.ok(Object.values(store.getRelayState().retries).every(({ delivery }) => delivery.manifest && delivery.blobs.length), "投递内容完整留在本机");
+    assert.ok(Object.values(store.getRelayState().retries).every(({ delivery }) => delivery.manifest && delivery.blobs.length), "留在本机的投递内容完整");
+    const { delivery } = store.getRelayState().retries[ids.at(-1)];
+    assert.ok(delivery.manifest && delivery.blobs.length, "当前询问的投递内容完整留在本机");
   });
 }

@@ -1,7 +1,7 @@
 // 删除待发稿和整个作品（ACC-delete-01 至 05、07、13，ACC-problems-10，ACC-restore-01）。
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
-import { execFile, spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -440,20 +440,42 @@ test("ACC-delete-03 入队失败时整次退回，点击记录也不清", async 
   assert.equal(ledger.hasPublishClick(id), true);
 });
 
-test("ACC-delete-03 点击记录和重新排队用同一把写锁：别的连接占着写锁时写不进去", () => {
-  const ledger = publishClickLedger("douyin", "抖音");
-  const id = fixture().draft("douyin");
-  db().exec("BEGIN IMMEDIATE");
+test("ACC-delete-03 点击记录清掉后数据库提交失败：重开后仍是结果待确认，没有排队，不能删，重发要重新核对", async () => {
+  let failCommit = true;
+  // 清除是提交前最后一步。在这里留一条推迟检查的外键错误，让 SQLite 真的在 COMMIT 时失败。
+  const { id, ledger, retry } = await askedDouyin({ onClear: () => {
+    if (!failCommit) return;
+    db().exec("PRAGMA defer_foreign_keys = ON");
+    db().prepare("UPDATE publish SET account_id = 'acc_missing' WHERE id = ?").run(id);
+  } });
+  assert.equal((await retry(false)).requiresConfirmation, true);
+  const before = [dump(), counts()];
+  const conn = db();
+  const exec = conn.exec;
+  const sqls = [];
+  conn.exec = (sql) => { sqls.push(sql); return exec.call(conn, sql); };
   try {
-    const script = `const { publishClickLedger } = await import(${JSON.stringify(new URL("../src/publish-flow.mjs", import.meta.url).href)});
-      try { publishClickLedger("douyin", "抖音").recordPublishClick(${JSON.stringify(id)}, 1); } catch (err) { process.exit(err.message.includes("本次未提交") ? 75 : 1); }`;
-    const child = spawnSync(process.execPath, ["--input-type=module", "--eval", script], { env: process.env, encoding: "utf8" });
-    assert.equal(child.status, 75, child.stderr);
+    await assert.rejects(async () => retry(true), /FOREIGN KEY constraint failed/);
   } finally {
-    db().exec("ROLLBACK");
+    delete conn.exec;
   }
-  assert.equal(ledger.hasPublishClick(id), false);
-  assert.equal(ledger.recordPublishClick(id, 1), true);
+  assert.deepEqual(sqls.slice(-2), ["COMMIT", "ROLLBACK"], "失败发生在提交这一步");
+  assert.equal(ledger.hasPublishClick(id), false, "点击文件已经清掉，退不回来");
+
+  core.close();
+  assert.notEqual(db(), conn, "换了新的数据库连接");
+  assert.deepEqual([dump(), counts()], before);
+  assert.deepEqual([row(id).state, row(id).error_code], ["notify_pending", "result_unconfirmed"]);
+  assert.equal(db().prepare("SELECT COUNT(*) AS n FROM run WHERE target_id = ? AND state IN ('queued', 'running')").get(id).n, 0);
+  assert.ok(events("publish.state_changed").filter((e) => e.publish_id === id).every((e) => !Object.hasOwn(JSON.parse(e.payload_json), "checkedAttempt")));
+  const list = previewOf(id);
+  assert.equal(list.blocked[0].code, "unconfirmed");
+  assert.throws(() => handlers["publish.delete"]({ publishId: id, version: list.version }), { code: "delete_blocked" });
+
+  failCommit = false;
+  assert.equal((await retry(true)).requiresConfirmation, true, "上次的确认已经用掉，要重新核对");
+  assert.equal(row(id).state, "notify_pending");
+  assert.equal((await retry(true)).state, "queued");
 });
 
 test("ACC-delete-03 没有开始事件：可以人工确认重发，但不记成核对过，仍然不能删", async () => {

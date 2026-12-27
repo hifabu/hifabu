@@ -22,6 +22,18 @@
 .app .acc-add-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .app .acc-add-row input[type=text]{flex:1 1 200px;max-width:280px}
 .app .acc-add-row .acts{margin-left:auto}
+.app .pfsel{position:relative;min-width:0;max-width:100%}
+.app .pfsel-btn{display:flex;align-items:center;gap:8px;min-height:44px;max-width:100%;padding:0 12px;border:1px solid var(--ctl);border-radius:7px;background:var(--paper);color:var(--ink);font-size:14px;text-align:left}
+.app .pfsel-btn:hover:not(:disabled){background:var(--hover)}
+.app .pfsel-btn:disabled{opacity:.45;cursor:default}
+.app .pfsel-btn::after{content:"";width:6px;height:6px;border-right:1.5px solid var(--ink2);border-bottom:1.5px solid var(--ink2);transform:rotate(45deg);margin:-3px 2px 0 4px;flex:none}
+.app .pfsel-list{position:absolute;left:0;top:calc(100% + 4px);z-index:10;min-width:100%;width:max-content;max-width:calc(100vw - 72px);list-style:none;background:var(--paper);border:1px solid var(--ctl);border-radius:10px;padding:4px;display:grid;gap:2px}
+.app .pfsel-opt{display:flex;align-items:center;gap:8px;min-height:44px;padding:0 10px;border-radius:6px;cursor:pointer;scroll-margin:8px}
+.app .pfsel-opt[aria-selected=true]{font-weight:600}
+.app .pfsel-opt:hover:not([aria-disabled=true]){background:var(--hover)}
+.app .pfsel-opt.active{background:var(--hover);outline:2px solid var(--ink);outline-offset:-2px}
+.app .pfsel-opt[aria-disabled=true]{color:var(--ink2);cursor:default}
+.app .pfsel-opt .taken{margin-left:auto;padding-left:12px;font-size:12px;font-weight:400;white-space:nowrap}
 .app .acc-item{border-top:1px solid var(--line2)}
 .app .acc-item:first-child{border-top:0}
 .app .acc-row{display:flex;align-items:center;gap:12px;padding:12px 16px;min-height:56px}
@@ -45,7 +57,7 @@
 .app .more-menu button:disabled{opacity:.45;cursor:default}
 .app .more-menu button.bad{color:var(--bad)}
 .app .sysrow{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px}
-.app .sysrow select,.app .acc-add-row select{height:34px;border:1px solid var(--ctl);border-radius:7px;padding:0 9px;font:inherit;font-size:14px;background:var(--paper);color:var(--ink);min-width:0}
+.app .sysrow select{height:34px;border:1px solid var(--ctl);border-radius:7px;padding:0 9px;font:inherit;font-size:14px;background:var(--paper);color:var(--ink);min-width:0}
 .app .sysrow input[type=text],.app .sysrow input[type=password]{width:220px}
 .app .sysrow .say{flex:1 1 100%;font-size:13px;color:var(--ink2);line-height:1.6}
 .app input[type=password],.app input[type=tel]{height:34px;border:1px solid var(--ctl);border-radius:7px;padding:0 9px;font-size:14px;background:var(--paper);min-width:0;color:var(--ink);font-family:inherit}
@@ -197,7 +209,7 @@
   const ui = {
     tab: TABS.some(([k]) => k === HASH.tab) ? HASH.tab : (LEGACY_TAB[location.hash.slice(1)] ?? "accounts"),
     accounts: [], platforms: [], platformsErr: null, today: null, groupsErr: null,
-    sampleRequests: [], samples: [], sampleError: "", sampleActions: new Map(), sampleFailures: new Map(), sampleDetails: new Set(), sampleDiagnosticDetails: new Set(),
+    sampleRequests: [], sampleDone: [], samples: [], sampleError: "", sampleActions: new Map(), sampleFailures: new Map(), sampleDetails: new Set(), sampleDiagnosticDetails: new Set(),
     // accountId → { step, qr, text, masked }
     login: {},
     menuAcc: null,        // 正在展开「⋯」菜单的账号 id
@@ -210,6 +222,7 @@
     credOpen: null,       // 展开「填应用凭证」的账号 id
     credsMissingIds: new Set(), // 后端明确说「没有应用凭证」的账号 id（平台清单可能晚一拍，别让状态盖回去）
     addOpen: false, addPlatform: "", addName: "", addBusy: false, addNote: "",
+    pfOpen: false, pfActive: "", pfUsable: [], // 「接入账号」的平台列表：是否打开、键盘高亮在哪个平台、哪些能选
     addComponent: false, fsComponent: false,
     components: null, componentsError: "", componentActions: {},
     renamingAcc: null, renameAccName: "", renameAccBusy: false, renameAccNote: "",
@@ -223,6 +236,7 @@
     cloudNoteAction: null,
     relayForm: null,      // { url, token, busy, note }：接入中转
     relayAsk: false,      // 正在二次确认「断开中转」
+    relayDismissAsk: null,
     fs: null, fsErr: null, fsDrop: false, fsBusy: false, fsBusyKind: null, fsNote: "", fsPaused: false, fsMenu: false, fsDetailsOpen: false, // 飞书通知：/api/channels/feishu/status
   };
   const polls = new Map();
@@ -308,8 +322,9 @@
   async function loadSamples(group) {
     if (!group) return;
     try {
-      const { platforms, samples } = await VK.request("/api/samples");
+      const { platforms, done, samples } = await VK.request("/api/samples");
       ui.sampleRequests = platforms ?? [];
+      ui.sampleDone = done ?? [];
       ui.samples = samples ?? [];
       ui.sampleError = "";
     } catch (err) {
@@ -407,8 +422,9 @@
   function checkStaleAccounts() {
     if (ui.tab !== "accounts" || publisherOffline()) return;
     const now = Date.now();
+    const restoring = history.state?.windowLogins ?? [];
     for (const a of ui.accounts) {
-      if (a.displayState !== "unconfirmed" || neverLoggedIn(a) || a.identityConflict || ui.login[a.id] || !platformInfo(a.platform)) continue;
+      if (a.displayState !== "unconfirmed" || neverLoggedIn(a) || a.identityConflict || ui.login[a.id] || restoring.includes(a.id) || !platformInfo(a.platform)) continue;
       if (a.last_ok_at != null && now - a.last_ok_at <= (a.checkStaleAfterMs ?? 24 * 3600e3)) continue;
       const key = `vk:account-check:${a.id}`;
       let lastAttempt = accountCheckAttempts.get(a.id) ?? 0;
@@ -620,7 +636,9 @@
       case "sms2":
         return accSub(`<div class="how"><b>填收到的验证码</b><span class="sub">已发到 ${esc(lg.masked)}。</span>${lg.text ? `<span class="${lg.bad ? "say bad" : "sub"}" role="status">${esc(lg.text)}</span>` : ""}${alt(B(`data-smsresend="${id}"`, "重发", "link"))}</div><input type="text" id="sms-code" inputmode="numeric" placeholder="验证码" aria-label="验证码" autocomplete="one-time-code" maxlength="8">${B(`data-smsgo="${id}"`, "登录", "btn pri", lg.busy ? " disabled" : "")}`);
       case "win":
-        return accSub(`<div class="how"><b>${lg.opening ? esc(lg.text) : `到「${m}」前面，在打开的窗口里登录${esc(pf)}`}</b>${lg.opening ? "" : `<span class="sub">${esc([lg.text, WINDOW_HINT].filter(Boolean).join(" "))}</span>`}${reconnecting}${alt(qr, sms)}</div>${B(`data-done="${id}"`, WINDOW_DONE, "btn pri", lg.opening ? " disabled" : "")}`);
+        return accSub(`<div class="how"><b role="status">${lg.opening ? esc(lg.text) : `到「${m}」前面，在打开的窗口里登录${esc(pf)}`}</b>${lg.opening ? "" : `<span class="sub">${esc([lg.text, WINDOW_HINT].filter(Boolean).join(" "))}</span>`}${reconnecting}${lg.opening ? alt() : alt(qr, sms)}</div>${B(`data-done="${id}"`, WINDOW_DONE, "btn pri", lg.opening ? " disabled" : "")}`);
+      case "windowfail":
+        return accSub(`<p role="status">${esc(lg.text)}</p><span class="acts">${cancel}${B(`data-window-retry="${id}"`, "重试")}</span>`, "bad");
       case "auth": {
         const platform = OFFICIAL[a.platform].name;
         const link = lg.url ? `<a class="btn pri" href="${esc(lg.url)}" target="_blank" rel="noopener">打开 ${esc(platform)} 授权页</a>` : "";
@@ -665,7 +683,8 @@
     const samples = ui.samples.filter(({ accountId, sentAt }) => accountId === a.id && (!sentAt || sentAt + 86_400_000 > Date.now()));
     const pending = samples.filter(({ sentAt }) => !sentAt);
     const capture = ui.sampleActions.get(a.id);
-    const failure = ui.sampleFailures.get(a.id);
+    // 样本已经够了的平台，以前的失败记录不再提示，免得又请用户去取。
+    const failure = ui.sampleDone.includes(a.platform) ? null : ui.sampleFailures.get(a.id);
     const comparisonSamples = pending.length ? pending : samples;
     const visibleFailure = failure && !comparisonSamples.some(({ capturedAt }) => capturedAt >= failure.createdAt) ? failure : null;
     const failureMessage = visibleFailure?.error_code === "samples_login_required" && a.last_ok_at > visibleFailure.createdAt
@@ -786,18 +805,60 @@
       `${sub}</div>`;
   }
 
+  // 标志只给眼睛看：旁边就是平台名。光套 aria-hidden 不够，Chrome 算按钮当前值时仍会读到标志的标签，念成两遍，所以把标签也去掉。
+  const pickerName = (p) => `<span aria-hidden="true">${pfBadge(p).replace(/ (title|role|aria-label)="[^"]*"/g, "")}</span><span>${esc(labelOf(p))}</span>`;
+
+  /** 选平台的按钮和列表（原生下拉框放不了标志）。焦点一直在按钮上，高亮的项用 aria-activedescendant 告诉读屏。 */
+  function platformPicker(taken, disabled) {
+    const options = ui.pfOpen ? ui.platforms.map(({ platform: p }) =>
+      `<li class="pfsel-opt${p === ui.pfActive ? " active" : ""}" role="option" id="add-pf-${esc(p)}" data-pfopt="${esc(p)}" aria-selected="${p === ui.addPlatform}"${taken(p) ? ' aria-disabled="true"' : ""}>${pickerName(p)}${taken(p) ? '<span class="taken">已接入</span>' : ""}</li>`).join("") : "";
+    return `<div class="pfsel" data-pfsel><button type="button" class="pfsel-btn" id="add-platform" data-pftoggle role="combobox" aria-label="要接入的平台" aria-haspopup="listbox" aria-expanded="${ui.pfOpen}"` +
+      `${ui.pfOpen ? ` aria-controls="add-platform-list" aria-activedescendant="add-pf-${esc(ui.pfActive)}"` : ""}${disabled ? " disabled" : ""}>${pickerName(ui.addPlatform)}</button>` +
+      `${ui.pfOpen ? `<ul class="pfsel-list" id="add-platform-list" role="listbox" aria-label="要接入的平台">${options}</ul>` : ""}</div>`;
+  }
+
+  const focusPicker = () => document.getElementById("add-platform")?.focus();
+  function openPicker() {
+    ui.pfOpen = true; ui.pfActive = ui.addPlatform;
+    draw(); focusPicker();
+  }
+  function closePicker() {
+    ui.pfOpen = false;
+    draw();
+  }
+  function pickPlatform(p) {
+    if (!ui.pfUsable.includes(p)) return;
+    // 换了平台才收起安装步骤；重选原来那个不动。
+    if (p !== ui.addPlatform) ui.addComponent = false;
+    ui.addPlatform = p;
+    closePicker(); focusPicker();
+  }
+  /** 上下键：跳过不能选的，到头就停。 */
+  function movePicker(step) {
+    const next = ui.pfUsable[ui.pfUsable.indexOf(ui.pfActive) + step];
+    if (!next) return;
+    ui.pfActive = next;
+    draw();
+    document.getElementById(`add-pf-${next}`)?.scrollIntoView({ block: "nearest" });
+  }
+
   /** 接入账号：点右上角「接入账号」后在账号列表上方就地展开。 */
   function addRow(group) {
     const taken = (p) => ui.accounts.some((a) => a.platform === p || (TIKTOK_FAMILY.includes(p) && TIKTOK_FAMILY.includes(a.platform)));
     const none = !ui.platforms.length;
     const allTaken = !none && ui.platforms.every((p) => taken(p.platform));
     // 「读失败」和「真的一个平台都没装」不是一回事：前者要说出来，不能显示成后者（静默失败是 P0）。
+    if (ui.platformsErr || none || allTaken) ui.pfOpen = false;
     if (ui.platformsErr) return "";
     if (none) return '<div class="sub">没有已安装的平台。</div>';
     if (allTaken) return '<div class="sub">这个组能接的平台都接上了。一个组里每个平台接一个号；要接第二个号，新建一个账号组。</div>';
-    const opts = ui.platforms.map((p) => `<option value="${esc(p.platform)}"${p.platform === ui.addPlatform && !taken(p.platform) ? " selected" : ""}${taken(p.platform) ? " disabled" : ""}>${esc(labelOf(p.platform))}${taken(p.platform) ? "（已接入）" : ""}</option>`).join("");
+    // 按钮上看到的和提交的必须是同一个：没选过、选的已经接上或不在清单里时，落到第一个可接的。
+    ui.pfUsable = ui.platforms.filter((p) => !taken(p.platform)).map((p) => p.platform);
+    if (!ui.pfUsable.includes(ui.addPlatform)) ui.addPlatform = ui.pfUsable[0];
     const installing = ui.addComponent && ui.componentActions.biliup?.busy;
-    return `<div class="acc-add-row"><select id="add-platform" aria-label="要接入的平台"${installing ? " disabled" : ""}>${opts}</select>` +
+    if (installing) ui.pfOpen = false;
+    if (!ui.pfUsable.includes(ui.pfActive)) ui.pfActive = ui.addPlatform;
+    return `<div class="acc-add-row">${platformPicker(taken, installing)}` +
       `<input type="text" id="add-name" placeholder="账号名（你自己认得出就行，不影响平台）" aria-label="账号名" autocomplete="off" maxlength="40" value="${esc(ui.addName)}"${installing ? " disabled" : ""}>` +
       `<span class="acts">${B("data-addcancel", "取消", "link")}${B("data-add", "接入账号", "btn pri", ui.addBusy || ui.addComponent || !group ? " disabled" : "")}</span></div>` +
       `<div class="sub"><span class="say${ui.addBad ? " bad" : ""}" role="status">${ui.addNote ? esc(ui.addNote) : `接入后当场登录，归到「${esc(group.name)}」。`}</span></div>` +
@@ -1089,7 +1150,7 @@
   // ── 接收成片 ───────────────────────────────────────────────────────────────
   const directTransferOnly = (cloud = ui.cloud) => Boolean(cloud?.loggedIn && cloud.relayEnabled === false);
   const relayFailures = () => directTransferOnly() ? [] : ui.relay?.failures ?? [];
-  const relayWaiting = () => directTransferOnly() ? [] : ui.relay?.waiting ?? [];
+  const relayWaiting = () => (ui.relay?.waiting ?? []).filter((row) => !directTransferOnly() || row.route === "direct");
   const waitingForPublisherUpdate = () => directTransferOnly() ? 0 : ui.relay?.waitingForPublisherUpdateCount ?? 0;
   const receiveBroken = () => Boolean(!directTransferOnly() && ((ui.cloud?.loggedIn && ui.cloud.reachable === false) || (ui.relay?.configured && ui.relay.connection === "error")));
   const receiveButton = () => B("data-receive", ui.receiving ? "正在收…" : "现在再收一次", "btn pri", ui.receiving ? " disabled" : "");
@@ -1100,15 +1161,24 @@
 
   function relayWaitingRows() {
     return relayWaiting().map(({ id, title, reason, errorCode, action }) => {
+      const heading = `<b>${title ? `「${esc(title)}」` : "一个新作品"}等发布机处理</b>`;
+      const disabled = ui.receiving ? " disabled" : "";
+      if (ui.relayDismissAsk === id) {
+        const description = `relay-dismiss-${esc(id)}`;
+        const describedBy = `aria-describedby="${description}"`;
+        return notice("wait", `${heading}<p id="${description}" class="sub">这台发布机不再收这一期，制作机会看到没收下。</p>`,
+          B(`data-relaydismiss-no="${esc(id)}" ${describedBy}`, "取消", "btn", disabled)
+          + B(`data-relaydismiss-yes="${esc(id)}" ${describedBy}`, "确认不收", "btn", disabled));
+      }
       const fix = {
         delivery_group_missing: `建「${esc(action.group)}」组`,
         delivery_group_empty: "去接入账号",
         delivery_plan_row_missing: "到发布方案加上",
       }[errorCode];
-      const disabled = ui.receiving ? " disabled" : "";
       const actions = B(`data-relayfix="${esc(id)}"`, fix, "btn pri", disabled)
-        + B(`data-relayretry="${esc(id)}"`, "再收一次", "btn", disabled);
-      return notice("wait", `<b>${title ? `「${esc(title)}」` : "一个新作品"}等发布机处理</b><p class="sub">${esc(reason)}。处理好后会自动收下。</p>`, actions);
+        + B(`data-relayretry="${esc(id)}"`, "再收一次", "btn", disabled)
+        + B(`data-relaydismiss="${esc(id)}"`, "不收了", "btn", disabled);
+      return notice("wait", `${heading}<p class="sub">${esc(reason)}。处理好后会自动收下。</p>`, actions);
     }).join("");
   }
 
@@ -1450,7 +1520,7 @@
   }
 
   // ── 登录（就地完成，不跳旧页面）──────────────────────────────────────────
-  const post = (path, body) => VK.request(path, { method: "POST", body });
+  const post = (path, body, signal) => VK.request(path, { method: "POST", body, signal });
 
   async function sampleAction(action, id) {
     if (ui.sampleActions.get(id)?.busy) return;
@@ -1504,7 +1574,12 @@
     if (poll) clearInterval(poll.timer);
     polls.delete(id);
   }
-  const fail = (id, text) => { stopPoll(id); ui.login[id] = { step: "fail", text }; draw(); };
+  const fail = (id, text) => {
+    const { attemptId, windowLogin } = ui.login[id] ?? {};
+    stopPoll(id);
+    ui.login[id] = { step: "fail", text, attemptId, windowLogin };
+    draw();
+  };
 
   function failQr(id, result) {
     stopPoll(id);
@@ -1519,6 +1594,7 @@
 
   async function succeed(id) {
     stopPoll(id);
+    if (ui.login[id]?.windowLogin) rememberWindow(id, false);
     delete ui.login[id];
     const swapped = ui.switched[id];
     delete ui.switched[id];
@@ -1535,16 +1611,18 @@
   /** account.check：适配器真实检查（B站走自己的续期检查）。只有 ok 才算登上。 */
   async function confirm(id, { manual = false } = {}) {
     const a = acc(id);
+    const attempt = ui.login[id];
     const label = a?.platform === "bilibili" ? "B站" : "平台";
     try {
       const r = await post(accPath(id, "check"), { accountId: id });
+      if (ui.login[id] !== attempt) return false;
       if (r.state === "ok") return succeed(id), true;
       if (r.skipped) { if (manual) fail(id, "这个平台还没有自动检查，没法确认登录；可以在「今天」里发一条试试。"); return false; }
       const reason = { expiring: "已登录，但凭证快过期了，请重新登录一次", expired: manual ? "还没检测到登录：先在打开的窗口里完成登录" : `登录信息已保存，但${label}校验没通过`, banned: "账号在平台上被限制，需要先在平台侧处理" }[r.state] ?? "登录状态不对";
       if (manual && r.state === "expired") { ui.login[id] = { ...ui.login[id], text: reason }; draw(); return false; }
       fail(id, `${reason}${r.detail ? `（${r.detail}）` : ""}。点「重新登录」再来一次。`);
     } catch (err) {
-      fail(id, `检查失败：${err.message}。点「重新登录」再来一次。`);
+      if (ui.login[id] === attempt) fail(id, `检查失败：${err.message}。点「重新登录」再来一次。`);
     }
     return false;
   }
@@ -1557,7 +1635,8 @@
     try {
       let r;
       try {
-        r = await post(accPath(id, "login/status"), { accountId: id });
+        const { attemptId } = ui.login[id] ?? {};
+        r = await post(accPath(id, "login/status"), { accountId: id, ...(attemptId ? { attemptId } : {}) });
       } catch {
         if (polls.get(id) === poll && ++poll.failures === 3) draw();
         return;
@@ -1692,23 +1771,149 @@
     startPoll(id);
   }
 
+  const WINDOW_OPEN_MS = 60_000;
+  const WINDOW_UPDATE_PUBLISHER = "发布机版本较旧，请更新后重试";
+  const canceledWindows = new Map();
+  const windowStartSupported = new Set();
+  const WINDOW_OPEN_STEPS = {
+    queue: ["正在等其他账号用完浏览器", "等浏览器名额", "等其他账号用完浏览器，再重试。"],
+    launch: ["正在打开登录窗口…", "启动浏览器", "到发布机确认 Chrome 能打开，再重试。"],
+    page: ["正在打开登录页…", "打开登录页", "到发布机检查网络连接，再重试。"],
+  };
+
+  function stopWindowWatch(login) {
+    clearTimeout(login.openTimer);
+    clearInterval(login.progressTimer);
+    login.request?.abort();
+  }
+
+  function rememberWindow(id, keep) {
+    const ids = new Set(history.state?.windowLogins ?? []);
+    if (keep) ids.add(id);
+    else ids.delete(id);
+    history.replaceState({ ...history.state, windowLogins: [...ids] }, "");
+  }
+
+  function cancelWindow(id, login) {
+    stopWindowWatch(login);
+    if (login.canceling) return login.canceling;
+    const attemptId = login.attemptId ?? (login.sent ? login.startId : null);
+    if (!attemptId) return;
+    canceledWindows.set(id, attemptId);
+    login.canceling = post(accPath(id, "login/cancel"), { accountId: id, attemptId }).catch(() => {});
+    return login.canceling;
+  }
+
   /** 在发布机上打开登录窗口，自动确认，也提供手动检查。 */
-  async function startWindow(id) {
+  async function startWindow(id, resume = null) {
+    if (ui.login[id]?.opening) return;
     const a = acc(id);
-    const verifying = ui.login[id]?.step === "qrverify";
+    const verifying = ui.login[id]?.step === "qrverify" || resume?.verification === true;
     stopPoll(id);
-    const pending = { step: "win", text: "正在打开登录窗口…", opening: true };
-    ui.login[id] = pending;
-    draw();
-    try {
-      const r = await post(accPath(id, "login/open"), { accountId: id });
+    const request = globalThis.AbortController ? new AbortController() : null;
+    let probing = !resume && !windowStartSupported.has(id);
+    let stage = "launch";
+    if (resume?.openingStage && Object.hasOwn(WINDOW_OPEN_STEPS, resume.openingStage)) stage = resume.openingStage;
+    const pending = { step: "win", text: WINDOW_OPEN_STEPS[stage][0], opening: true, windowLogin: true, request };
+    if (resume) pending.attemptId = resume.attemptId;
+    else pending.startId = globalThis.crypto?.randomUUID?.() ?? `web-${Date.now().toString(36)}-${Math.random().toString(36).slice(2).padEnd(12, "0")}`;
+    const failOpen = (text) => {
+      ui.login[id] = { step: "windowfail", text };
+      draw();
+      void cancelWindow(id, pending);
+    };
+    const timeout = () => {
       if (ui.login[id] !== pending) return;
-      const hint = verifying ? "请在窗口里继续这次验证。" : r.mode === "browser-qrcode" ? "用 B 站 App 扫码并确认。" : a?.platform === "shipinhao" ? "用微信扫码并确认。" : a?.platform === "xiaohongshu" ? QR_HINT : "";
-      ui.login[id] = { step: "win", text: hint };
+      if (probing) return failOpen("连接发布机超时。请确认发布机在线，再重试。");
+      const [, step, next] = WINDOW_OPEN_STEPS[stage];
+      failOpen(`打开登录窗口超时（${step}）。${next}`);
+    };
+    let checking = false;
+    async function progress() {
+      if (checking || !pending.attemptId || ui.login[id] !== pending) return;
+      checking = true;
+      try {
+        const { openingStage } = await post(accPath(id, "login/status"), {
+          accountId: id, attemptId: pending.attemptId, background: true,
+        }, request?.signal);
+        if (ui.login[id] !== pending || !Object.hasOwn(WINDOW_OPEN_STEPS, openingStage) || stage === openingStage) return;
+        stage = openingStage;
+        pending.text = WINDOW_OPEN_STEPS[stage][0];
+        draw();
+      } catch {
+        // 打开请求和总时限负责给出结果。
+      } finally {
+        checking = false;
+      }
+    }
+    ui.login[id] = pending;
+    rememberWindow(id, true);
+    pending.openTimer = setTimeout(timeout, resume?.remainingMs ?? WINDOW_OPEN_MS);
+    pending.progressTimer = setInterval(progress, POLL_MS);
+    draw();
+    const previous = canceledWindows.get(id);
+    try {
+      if (probing) {
+        const status = await post(accPath(id, "login/status"), { accountId: id, background: true }, request?.signal);
+        if (ui.login[id] !== pending) return;
+        if (!status.startIdSupported) return failOpen(WINDOW_UPDATE_PUBLISHER);
+        windowStartSupported.add(id);
+        probing = false;
+      }
+      pending.sent = !resume;
+      let r = resume ?? await post(accPath(id, "login/open"), {
+        accountId: id, background: true, startId: pending.startId,
+        ...(previous ? { replaceAttemptId: previous } : {}),
+      }, request?.signal);
+      if (ui.login[id] !== pending) return;
+      if (canceledWindows.get(id) === previous) canceledWindows.delete(id);
+      if (r.attemptId) pending.attemptId = r.attemptId;
+      if (Object.hasOwn(WINDOW_OPEN_STEPS, r.openingStage)) {
+        stage = r.openingStage;
+        pending.text = WINDOW_OPEN_STEPS[stage][0];
+        draw();
+      }
+      if (pending.attemptId && !r.opened) {
+        void progress();
+        r = await post(accPath(id, "login/open"), { accountId: id, attemptId: pending.attemptId }, request?.signal);
+        if (ui.login[id] !== pending) return;
+      }
+      const hint = verifying || r.verification ? "请在窗口里继续这次验证。" : r.mode === "browser-qrcode" ? "用 B 站 App 扫码并确认。" : a?.platform === "shipinhao" ? "用微信扫码并确认。" : a?.platform === "xiaohongshu" ? QR_HINT : "";
+      ui.login[id] = { step: "win", text: hint, attemptId: pending.attemptId, windowLogin: true };
       draw();
       startPoll(id);
     } catch (err) {
-      if (ui.login[id] === pending) fail(id, `打不开登录窗口：${err.message}`);
+      if (ui.login[id] !== pending) return;
+      if (!pending.attemptId && err.code === "bad_request") {
+        pending.sent = false;
+        windowStartSupported.delete(id);
+        return failOpen(WINDOW_UPDATE_PUBLISHER);
+      }
+      if (probing) return failOpen("连不上发布机。请确认发布机在线，再重试。");
+      if (["login_open_stale", "login_open_start_limit", "login_open_start_invalid"].includes(err.code)) {
+        pending.sent = false;
+        if (err.code === "login_open_stale" && canceledWindows.get(id) === previous) canceledWindows.delete(id);
+        return failOpen(err.message);
+      }
+      failOpen(/^login_open_(failed|timeout)_/.test(err.code) ? err.message : "打不开登录窗口。请确认发布机在线，再重试。");
+    } finally {
+      stopWindowWatch(pending);
+    }
+  }
+
+  function restoreWindows() {
+    for (const id of history.state?.windowLogins ?? []) {
+      if (!acc(id) || ui.login[id]) continue;
+      void post(accPath(id, "login/status"), { accountId: id, background: true }).then((r) => {
+        if (ui.login[id] || !(history.state?.windowLogins ?? []).includes(id)) return;
+        if (!r.startIdSupported) return rememberWindow(id, false);
+        windowStartSupported.add(id);
+        if (r.openingState === "opening" || (r.openingState === "opened" && r.active)) void startWindow(id, r);
+        else if (r.openingState === "failed" || r.openingState === "timeout") {
+          ui.login[id] = { step: "windowfail", text: r.note };
+          draw();
+        } else rememberWindow(id, false);
+      }).catch(() => {});
     }
   }
 
@@ -1740,6 +1945,14 @@
     }
     if (!info && !componentReady) return fail(id, `这台发布机还没装${labelOf(a.platform)}的登录组件`);
     const how = method ?? (qrCapability(a.platform) ? "qr" : "win");
+    const current = ui.login[id];
+    if (how !== "win" && current?.windowLogin) {
+      stopPoll(id);
+      delete ui.login[id];
+      rememberWindow(id, false);
+      await cancelWindow(id, current);
+      if (ui.login[id]) return;
+    }
     if (how === "qr" && qrCapability(a.platform)) return startQr(id);
     if (how === "sms" && qrCapability(a.platform)?.sms) { stopPoll(id); ui.login[id] = { step: "sms1" }; draw(); document.getElementById("sms-phone")?.focus(); return; }
     return startWindow(id);
@@ -2046,16 +2259,46 @@
     }
   }
 
+  async function dismissReceiving(id) {
+    if (ui.receiving || ui.relayDismissAsk !== id || !relayWaiting().some((row) => row.id === id)) return;
+    ui.receiving = true;
+    draw();
+    try {
+      await post(`/api/relay/deliveries/${encodeURIComponent(id)}/dismiss`, {});
+      if (ui.relay) ui.relay.waiting = ui.relay.waiting?.filter((row) => row.id !== id);
+      ui.relayDismissAsk = null;
+      window.VKShell?.refreshHealth();
+      toast("这台发布机不再收这一期。");
+    } catch (err) {
+      toast(`没能取消接收：${err.message}`);
+    } finally {
+      ui.receiving = false;
+      draw();
+    }
+  }
+
+  function cancelDismissReceiving(id) {
+    ui.relayDismissAsk = null;
+    draw();
+    main.querySelector(`[data-relaydismiss="${CSS.escape(id)}"]`)?.focus();
+  }
+
   // ── 事件 ────────────────────────────────────────────────────────────────
   document.addEventListener("click", (e) => {
     let redraw = false;
     if (ui.menuAcc && !e.target?.closest?.("[data-accmenu-wrap]")) { ui.menuAcc = null; redraw = true; }
     if (ui.fsMenu && !e.target?.closest?.("[data-fsmenu-wrap]")) { ui.fsMenu = false; redraw = true; }
+    const leftPicker = ui.pfOpen && !e.target?.closest?.("[data-pfsel]");
+    if (leftPicker) { ui.pfOpen = false; redraw = true; }
     if (redraw) draw();
+    // 点在空白处焦点回到按钮；点的是别的控件（比如账号名输入框）就让焦点留在那个控件上。
+    if (leftPicker && !e.target?.closest?.("a[href],button,input,select,textarea,summary,label,[tabindex]")) focusPicker();
   });
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    if (ui.menuAcc) {
+    if (ui.pfOpen) {
+      closePicker(); focusPicker();
+    } else if (ui.menuAcc) {
       const id = ui.menuAcc;
       ui.menuAcc = null;
       draw();
@@ -2064,6 +2307,8 @@
       ui.fsMenu = false;
       draw();
       main.querySelector("[data-fsmenu]")?.focus();
+    } else if (ui.relayDismissAsk && !ui.receiving) {
+      cancelDismissReceiving(ui.relayDismissAsk);
     }
   });
   main.addEventListener("input", (e) => {
@@ -2079,11 +2324,7 @@
   });
   main.addEventListener("change", (e) => {
     const t = e.target;
-    if (t.id === "add-platform") {
-      ui.addPlatform = t.value;
-      if (ui.addComponent) { ui.addComponent = false; draw(); }
-    }
-    else if (t.id === "pe-kind" && ui.planEdit) ui.planEdit.kind = t.value;
+    if (t.id === "pe-kind" && ui.planEdit) ui.planEdit.kind = t.value;
     else if (t.id === "pe-lang" && ui.planEdit) ui.planEdit.language = t.value;
     else if (t.dataset?.pePf && ui.planEdit) {
       const set = new Set(ui.planEdit.platforms);
@@ -2092,6 +2333,7 @@
     }
   });
   main.addEventListener("keydown", (e) => {
+    if (e.target.id === "add-platform") return pickerKey(e);
     if (e.key !== "Enter") return;
     // 输入法组字时回车是「上屏」，不是提交（拼音打英文按回车会把字母连同空格存成名字）。
     if (e.isComposing || e.keyCode === 229) return;
@@ -2103,13 +2345,34 @@
     else if (id === "sms-code") { e.preventDefault(); main.querySelector("[data-smsgo]")?.click(); }
     else if (id === "relay-token") { e.preventDefault(); main.querySelector("[data-relaysave]")?.click(); }
   });
+  function pickerKey(e) {
+    const arrow = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
+    const choose = e.key === "Enter" || e.key === " ";
+    // Tab 照常走到下一个控件，只把列表收起来，不改选择。
+    if (e.key === "Tab" && ui.pfOpen) return closePicker();
+    if (!arrow && !choose) return;
+    // 不拦的话回车、空格还会再触发一次按钮的 click，方向键会滚页面。
+    e.preventDefault();
+    if (!ui.pfOpen) openPicker();
+    else if (arrow) movePicker(arrow);
+    else pickPlatform(ui.pfActive);
+  }
+  // Firefox 的空格在松开时触发 click。
+  main.addEventListener("keyup", (e) => { if (e.key === " " && e.target.id === "add-platform") e.preventDefault(); });
+  // 点列表时焦点不离开按钮。
+  main.addEventListener("mousedown", (e) => { if (e.target.closest?.(".pfsel-list")) e.preventDefault(); });
   const CLICKABLE = "[data-tab],[data-accmenu],[data-addopen],[data-addcancel],[data-login],[data-loginmode],[data-smssend],[data-smsresend],[data-smsgo],[data-done],[data-cancel],[data-add],[data-credopen],[data-credreplace],[data-credcancel],[data-credsave],[data-builtinask],[data-builtinno],[data-builtinyes],[data-accrename],[data-accrenamesave],[data-accrenamecancel],[data-plan],[data-planadd],[data-plansave],[data-plancancel],[data-planremove],[data-planreset],[data-planrules],[data-autoupd],[data-updnow],[data-notes],[data-relayadd],[data-relaycancel],[data-relaysave],[data-relayask],[data-relayno],[data-relayoff],[data-logoutyes],[data-switch],[data-switchyes],[data-switchno],[data-remove],[data-removeyes],[data-removeno],[data-ctsave],[data-ipx],[data-fs],[data-fson],[data-fsmenu],[data-fsdetails],[data-cloud-action],[data-component],[data-component-cancel],[data-platforms-retry],[data-details],[data-updcheck],[data-receive],[data-relayfix],[data-relayretry],[data-component-reload]," +
-    "[data-sample-capture],[data-sample-send],[data-sample-delete]";
+    "[data-relaydismiss],[data-relaydismiss-no],[data-relaydismiss-yes]," +
+    "[data-sample-capture],[data-sample-send],[data-sample-delete],[data-pftoggle],[data-pfopt],[data-window-retry]";
   main.addEventListener("click", async (e) => {
     const b = e.target.closest(CLICKABLE);
     if (!b) return;
     const d = b.dataset;
-    if ("details" in d) {
+    if ("pftoggle" in d) {
+      if (ui.pfOpen) { closePicker(); focusPicker(); } else openPicker();
+    } else if (d.pfopt) {
+      pickPlatform(d.pfopt);
+    } else if ("details" in d) {
       e.preventDefault?.();
       ui.detailsOpen = !ui.detailsOpen;
       draw();
@@ -2125,6 +2388,13 @@
     else if ("receive" in d) await receiveNow();
     else if (d.relayfix) await fixReceiving(d.relayfix);
     else if (d.relayretry) await retryReceiving(d.relayretry);
+    else if (d.relaydismiss) {
+      if (ui.receiving) return;
+      ui.relayDismissAsk = d.relaydismiss;
+      draw();
+      main.querySelector(`[data-relaydismiss-no="${CSS.escape(d.relaydismiss)}"]`)?.focus();
+    } else if (d.relaydismissNo) cancelDismissReceiving(d.relaydismissNo);
+    else if (d.relaydismissYes) await dismissReceiving(d.relaydismissYes);
     else if ("componentReload" in d) {
       clearTimeout(componentRetryTimer);
       componentRetryTimer = null;
@@ -2245,11 +2515,13 @@
       startLogin(d.login);
     }
     else if (d.loginmode) startLogin(d.id, d.loginmode);
+    else if (d.windowRetry) startWindow(d.windowRetry);
     else if (d.smssend) smsSend(d.smssend);
     else if (d.smsresend) smsSend(d.smsresend, true);
     else if (d.smsgo) smsVerify(d.smsgo);
     else if (d.done) {
       const id = d.done;
+      if (ui.login[id]?.opening) return;
       ui.login[id] = { ...ui.login[id], text: "正在检查登录状态…" };
       draw();
       if (acc(id)?.platform === "bilibili") await pollOnce(id);
@@ -2257,9 +2529,11 @@
     }
     else if (d.cancel) {
       const id = d.cancel;
-      const step = ui.login[id]?.step;
+      const login = ui.login[id];
       stopPoll(id); delete ui.login[id]; draw();
-      if (step !== "qrfail") post(accPath(id, "login/cancel"), { accountId: id }).catch(() => {});
+      if (login?.windowLogin || login?.step === "windowfail") rememberWindow(id, false);
+      if (login?.windowLogin) void cancelWindow(id, login);
+      else if (!["qrfail", "windowfail"].includes(login?.step)) post(accPath(id, "login/cancel"), { accountId: id }).catch(() => {});
     }
     else if ("add" in d) addAccount();
     else if (d.credreplace) await openCredentialForm(d.credreplace, true);
@@ -2372,6 +2646,7 @@
       ui.updNote = ui.upd ? "" : (savedUpdate?.result ?? "");
       if (ui.upd) watchUpdate();
       draw();
+      void restoreWindows();
       checkStaleAccounts();
       watchEgress();
       void cloudTick();

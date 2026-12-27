@@ -477,6 +477,7 @@ test("ACC-sysfix-12 组件清单读失败也能接入 B 站，安装后继续登
     return { id: account.id };
   };
   routes["POST /api/components/biliup/install"] = () => { installed = true; return { installed }; };
+  routes["POST /api/accounts/b1/login/status"] = () => ({ startIdSupported: true });
   routes["POST /api/accounts/b1/login/open"] = () => ({ mode: "browser-qrcode" });
   const ui = await openPage("system", routes);
   await ui.click({ addopen: "" });
@@ -488,7 +489,7 @@ test("ACC-sysfix-12 组件清单读失败也能接入 B 站，安装后继续登
   assert.doesNotMatch(ui.main.innerHTML, /账号已登记但没法登录/);
   await ui.click({ component: "biliup", componentFlow: "login", id: "b1" });
   assert.deepEqual(ui.requests.filter(({ method }) => method === "POST").map(({ path }) => path),
-    ["/api/accounts", "/api/components/biliup/install", "/api/accounts/b1/login/open"]);
+    ["/api/accounts", "/api/components/biliup/install", "/api/accounts/b1/login/status", "/api/accounts/b1/login/open"]);
   assert.match(ui.main.innerHTML, /用 B 站 App 扫码并确认/);
 });
 
@@ -662,9 +663,14 @@ test("ACC-sysfix-08 接收提醒的三个本机入口与单期重试", async (t)
     state.relay.waiting.shift();
     return { id: "d1", state: "ingested" };
   };
+  const dismissPath = "/api/relay/deliveries/d2/dismiss";
+  routes[`POST ${dismissPath}`] = () => {
+    state.relay.waiting = state.relay.waiting.filter(({ id }) => id !== "d2");
+    return { id: "d2", state: "failed", errorCode: "publisher_declined" };
+  };
   const ui = await open(t);
   assert.deepEqual(noticesOf(ui.main.innerHTML).map(buttonsOf), [
-    ["建「新&lt;组&gt;」组", "再收一次"], ["去接入账号", "再收一次"], ["到发布方案加上", "再收一次"],
+    ["建「新&lt;组&gt;」组", "再收一次", "不收了"], ["去接入账号", "再收一次", "不收了"], ["到发布方案加上", "再收一次", "不收了"],
   ]);
   assert.doesNotMatch(ui.main.innerHTML, /再让制作机重新送一次|重新 push|再从制作机重新交付/);
   await ui.click({ relayfix: "d1" });
@@ -683,6 +689,18 @@ test("ACC-sysfix-08 接收提醒的三个本机入口与单期重试", async (t)
   assert.doesNotMatch(ui.main.innerHTML, /缺组的一期/);
   assert.match(ui.main.innerHTML, /缺账号的一期|缺方案的一期/);
   assert.ok(ui.requests.some(({ path, method }) => path === "/api/relay/deliveries/d1/retry" && method === "POST"));
+  await ui.click({ relaydismiss: "d2" });
+  assert.match(ui.main.innerHTML, /这台发布机不再收这一期，制作机会看到没收下/);
+  assert.doesNotMatch(ui.main.innerHTML, /data-relaydismiss-yes="d3"/);
+  await ui.click({ relaydismissNo: "d2" });
+  assert.doesNotMatch(ui.main.innerHTML, /这台发布机不再收这一期/);
+  assert.match(ui.main.innerHTML, /缺账号的一期/);
+  assert.ok(!ui.requests.some(({ path }) => path === dismissPath));
+  await ui.click({ relaydismiss: "d2" });
+  await ui.click({ relaydismissYes: "d2" });
+  assert.deepEqual(ui.requests.filter(({ path }) => path === dismissPath).map(({ method }) => method), ["POST"]);
+  assert.doesNotMatch(ui.main.innerHTML, /缺账号的一期/);
+  assert.match(ui.main.innerHTML, /缺方案的一期/);
 });
 
 test("ACC-layout-08 旧的接法只对配过的机器显示在「详情」里", async (t) => {
@@ -919,7 +937,8 @@ test("ACC-login-uni-02 追加验证继续轮询，支持打开窗口、取消和
   let verificationPolls = 0;
   let expired = false;
   routes["POST /api/accounts/a1/login/qr"] = () => ({ mode: "qr", state: "waiting", qr: "demo-qr" });
-  routes["POST /api/accounts/a1/login/status"] = () => {
+  routes["POST /api/accounts/a1/login/status"] = ({ background }) => {
+    if (background) return { startIdSupported: true };
     verificationPolls++;
     if (expired) return { mode: "qr", state: "expired" };
     return { mode: "qr", state: "failed", reason: "verification_required" };

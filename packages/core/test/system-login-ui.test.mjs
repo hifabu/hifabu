@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 import { chromeUnder } from "../../../scripts/ci/test-cleanup.mjs";
 
 const HOME = mkdtempSync(join(tmpdir(), "vk-sys-login-"));
@@ -649,6 +650,29 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
 // ── 静态用例：不需要 Chrome，CI 也跑 ─────────────────────────────────────────
 
 const page = readFileSync(new URL("../../web/public/system.html", import.meta.url), "utf8");
+
+test("ACC-login-alert-01：只有旧检查时间的账号仍显示首次登录或授权入口", () => {
+  const neverLoggedIn = page.match(/^  const neverLoggedIn = [\s\S]+?;/m)[0];
+  const actions = page.match(/^  function accountActions\([\s\S]+?^  }/m)[0];
+  const accountActions = runInNewContext(`${neverLoggedIn}\n${actions}\naccountActions`, {
+    ui: {},
+    credsMissing: () => false,
+    credsUnknown: () => false,
+    publisherOffline: () => false,
+    builtinYouTube: (a) => a.platform === "youtube",
+    esc: (value) => value,
+    B: (attrs, label) => `<button ${attrs}>${label}</button>`,
+  });
+  const account = {
+    id: "fixture", platform: "douyin", state: "ok", last_ok_at: null, credential_ref: null,
+    last_checked_at: 1, lastCheckedAt: 1, hasLoginEvidence: false,
+  };
+  for (const key of ["ok", "unconfirmed"]) {
+    assert.match(accountActions(account, { key }), /data-login="fixture">登录<\/button>/);
+    assert.match(accountActions({ ...account, platform: "youtube" }, { key }), /data-login="fixture">授权 YouTube<\/button>/);
+    assert.equal(accountActions({ ...account, hasLoginEvidence: true }, { key }), "");
+  }
+});
 
 test("ACC-v3-login-01/03/05：页面里三种登录方式、「我登录好了」只在窗口方式、发布机不在线的话术", () => {
   assert.match(page, /login\/qr/);

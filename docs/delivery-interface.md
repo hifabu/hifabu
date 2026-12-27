@@ -14,6 +14,7 @@
 | `cuts[].platforms` | 可选的发布平台列表，至少一项，不能重复。取值为 `bilibili`、`douyin`、`shipinhao`、`tiktok`、`xiaohongshu`、`youtube`。填写时对这支成片覆盖发布方案，在目标组的这些平台下为账号生成待确认稿。省略时沿用账号组的发布方案。 |
 | `cuts[].video`、`cuts[].cover` | 每个文件包含 `name`、`sha256`、`size`，分别为文件名、64 位十六进制 SHA-256 和正整数文件字节数。 |
 | `cuts[].covers` | 可选对象，至少一项。键为 `3:4`、`4:3`、`9:16`、`16:9` 或 `1:1`，值为与 `video` 同格式的文件对象。可同时提供 `cover` 作为通用封面。 |
+| `cuts[].tiktokApiVideo` | 可选，待实现（#1390）。给走 TikTok 官方接口的账号用的视频副本，第一帧就是封面。包含 `file`（与 `video` 同格式）、`firstFrameCover: true`、`sourceSha256` 和 `coverSha256`（原片和所用封面的摘要）。原 `video` 不变，其他平台仍用原片。 |
 | `cuts[].copy` | `default` 是通用文案。`bilibili`、`douyin`、`shipinhao`、`tiktok`、`xiaohongshu`、`youtube` 是平台覆盖，只写要替换的 `title`、`body` 或 `tags`。 |
 | `target.group` | 发布机上的账号组名，必填。 |
 | `from.client`、`from.device` | 客户端标识必填，制作机的公开设备标识可省略。 |
@@ -112,6 +113,8 @@
 支持逐支指定语言或平台的发布机同时声明 `features: ["cut-targets"]`，中转通过 `GET /v1/ping` 的 `features` 和账号组快照转达。中转自身的能力由 `relay.features` 声明。清单使用成片级语言或平台时，制作机先检查中转的能力（缺失时报 `service_outdated`），再检查发布机的能力（缺失时报 `publisher_outdated`）。预览逐支检查要去的平台。显式平台在目标组中没有账号时，预览和正式交付都在上传前报 `platform_not_in_group`。旧清单不需要这项能力。
 
 多封面由中转和发布机共同声明 `cut-covers`，可与 `cut-targets` 并存。使用 `covers` 的清单在上传前检查两端的功能。中转缺少声明时报 `service_outdated`，发布机缺少声明时报 `publisher_outdated`。未声明 `cut-covers` 的发布机仍可领取旧清单。
+
+首帧封面的视频副本由收件服务和发布机共同声明 `tiktok-api-video`（待实现，#1390）。缺任何一边时，制作机只交原片，不报错。
 
 读端忽略同一主版本的未知字段，中转仍原样保存，且检查所有字段中是否含本机路径。含不可识别主版本的清单会被中转拒绝。若发布机在已有投递中遇到该清单，会回报 `failed` 和 `schema_unsupported`。制作机可通过 `hifabu delivery show <投递号>` 读到失败原因和更新发布机的下一步。
 

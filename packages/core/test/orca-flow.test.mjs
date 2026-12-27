@@ -779,8 +779,8 @@ esac
       data = { id: 1000 + thread.length, created_at: new Date().toISOString(), body: JSON.parse(input).body };
       thread.push(data);
     } else if (req.method === "DELETE" && issue?.labels.some((l) => l.name === label)) {
-      if (rejectLabelDelete?.(issue.number, label)) {
-        status = 403;
+      status = rejectLabelDelete?.(issue.number, label);
+      if (status) {
         data = { message: "拒绝删除状态标签" };
       } else {
         issue.labels = issue.labels.filter((l) => l.name !== label);
@@ -1942,10 +1942,10 @@ test("ACC-harness-orca-28：重复失败挡住强制迁移和两种认领，新�
       { id: 15, body: "<!-- agent-verdict-void -->\nvoids: 10" },
     ],
   };
-  let denyDelete = false;
+  let deleteError;
   const runner = await offlineTick(t, {
     issues: [issue], pulls: [pull], comments, lanes: 1,
-    rejectLabelDelete: (number, label) => denyDelete && number === 1357 && label === "s:changes",
+    rejectLabelDelete: (number, label) => number === 1357 && label === "s:changes" ? deleteError : undefined,
   });
   const set = (to) => runner.agentctl(["set", "--issue", "1357", "--to", to, "--force"]);
   for (const to of ["changes", "doing"]) await assert.rejects(set(to), /ACC-harness-route-06 连续两次/);
@@ -1971,13 +1971,17 @@ test("ACC-harness-orca-28：重复失败挡住强制迁移和两种认领，新�
   await runner.agentctl(["void", "--issue", "1357", "--comment", "12", "--reason", "范围检查结果过时"]);
   assert.deepEqual(record().voids.map(({ comment }) => comment), ["11", "12"]);
   await set("changes");
-  denyDelete = true;
-  for (const run of [() => set("doing"), () => runner.agentctl(["claim", "--role", "rework"])]) {
-    await assert.rejects(run(), /403 DELETE.*s%3Achanges/);
-    assert.deepEqual(issue.labels, [{ name: "s:changes" }]);
-    assert.equal(record().approaches[0].usedAt, undefined);
+  const writesBefore = runner.labelChanges.length;
+  for (const status of [403, 503]) {
+    deleteError = status;
+    for (const run of [() => set("doing"), () => runner.agentctl(["claim", "--role", "rework"])]) {
+      await assert.rejects(run(), new RegExp(`${status} DELETE.*s%3Achanges`));
+      assert.equal(runner.labelChanges.length, writesBefore);
+      assert.deepEqual(issue.labels, [{ name: "s:changes" }]);
+      assert.equal(record().approaches[0].usedAt, undefined);
+    }
   }
-  denyDelete = false;
+  deleteError = undefined;
   const dispatched = await runner.tick();
   assert.equal(dispatched.report.dispatched[0]?.kind, "rework");
   assert.ok(record().approaches[0].usedAt);

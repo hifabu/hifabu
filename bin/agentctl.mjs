@@ -979,7 +979,7 @@ async function applyTransitions(repo, rows, { dryRun }) {
  * "它是我的"。这里用「先删 s:ready」当锁——只有删成功的那个赢，另一个收到 404 就换下一个。
  * 这比加 claimed 字段可靠：label 本身就是状态，不存在两份真相。
  */
-async function claimIssue(repo, issue, from = "ready", to = "doing", additionalLabels = []) {
+async function claimIssue(repo, issue, from, { to = "doing", additionalLabels = [], beforeAdd } = {}) {
   const base = `/repos/${repo.owner}/${repo.repo}/issues/${issue.number}/labels`;
   try {
     await api(`${base}/${encodeURIComponent(`s:${from}`)}`, { method: "DELETE" });
@@ -988,6 +988,7 @@ async function claimIssue(repo, issue, from = "ready", to = "doing", additionalL
     throw err;
   }
   try {
+    beforeAdd?.();
     await api(base, { method: "POST", body: { labels: [`s:${to}`, ...additionalLabels] } });
   } catch (err) {
     // 锁已拿、状态没写上：最危险的中间态，必须让调用方知道 issue 现在无状态。
@@ -1016,7 +1017,7 @@ async function buildGuard(repo, issue, pull, comments, record, save, { dryRun, c
   const decision = repeatDecision(repo, record, pull, comments);
   if (decision.why) {
     if (claim && !dryRun) {
-      const result = await claimIssue(repo, issue, readState(issue).state, "blocked", ["hold:human"]);
+      const result = await claimIssue(repo, issue, readState(issue).state, { to: "blocked", additionalLabels: ["hold:human"] });
       if (result.ok) await postComment(repo, issue.number, `<!-- agent-repeat-fail -->\n暂停派工：${decision.why}`);
     }
     return { ...decision, blocked: true };
@@ -1042,12 +1043,14 @@ async function beginDoing(record, save, issue, release, transition) {
   }
 
   let result;
+  let addingDoing = false;
   try {
-    result = await transition();
+    result = await transition(() => { addingDoing = true; });
   } catch (err) {
     const status = err.status ?? err.cause?.status;
-    // 明确拒绝的标签请求没有添加 doing。超时、服务端错误和断线可能已提交，保留记录待核实。
-    if (status >= 400 && status < 500 && status !== 408) {
+    // 删除旧标签的结果不会让工单进入 doing。发出添加请求后，结果不明时保留记录待核实。
+    const addRejected = status >= 400 && status < 500 && status !== 408;
+    if (!addingDoing || addRejected) {
       try {
         rollback();
       } catch (undoError) {
@@ -1076,7 +1079,8 @@ async function guardedClaim(repo, issue, pull, from) {
     if (guard.why) return { ok: false, why: guard.why };
     const facts = from === "changes" ? reworkFacts(comments, voidedCommentIds(record, pull.number)) : {};
     if (facts.problem) return { ok: false, why: facts.problem };
-    const result = await beginDoing(record, save, currentIssue, guard.release, () => claimIssue(repo, currentIssue, from));
+    const result = await beginDoing(record, save, currentIssue, guard.release,
+      (beforeAdd) => claimIssue(repo, currentIssue, from, { beforeAdd }));
     return { ...result, ...facts, issue: currentIssue };
   });
 }
@@ -1544,7 +1548,7 @@ async function cmdSet(repo, { issue, to, json, force }) {
     process.stderr.write(`⚠ 强制迁移 #${issue}: s:${from} → s:${to}（不在合法迁移表内）\n`);
   }
 
-  async function transition() {
+  async function transition(beforeAdd) {
     const base = `/repos/${repo.full}/issues/${issue}/labels`;
     for (const name of labels.filter((n) => n.startsWith("s:"))) {
       try {
@@ -1553,6 +1557,7 @@ async function cmdSet(repo, { issue, to, json, force }) {
         if (!/^404 /.test(err.message)) throw err;
       }
     }
+    beforeAdd?.();
     await api(base, { method: "POST", body: { labels: [`s:${to}`] } });
   }
   if (to === "doing" || to === "changes") {

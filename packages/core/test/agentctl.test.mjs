@@ -866,21 +866,30 @@ test("ACC-harness-orca-29：首次口径基线写不进去时不触碰认领状�
 });
 
 test("ACC-harness-orca-29：首次 set 或 claim 的 DELETE 被拒绝时，重试按开工时的编号冻结", async (t) => {
-  for (const args of [["set", "--issue", "50", "--to", "doing"], ["claim", "--role", "engineer"]]) {
-    await t.test(args[0], async (t) => {
+  const cases = [
+    ["403 set", 403, ["set", "--issue", "50", "--to", "doing"]],
+    ["403 claim", 403, ["claim", "--role", "engineer"]],
+    ["503 set", 503, ["set", "--issue", "50", "--to", "doing"]],
+    ["503 claim", 503, ["claim", "--role", "engineer"]],
+  ];
+  for (const [name, status, args] of cases) {
+    await t.test(name, async (t) => {
       const issue = { ...queuedIssue(50), body: "ACC-harness-orca-29", labels: ["s:ready"] };
       let denied = true;
+      const writes = [];
       const route = new Map([
         ["issues", [issue]], ["pulls", []], ["issues/50", issue],
         ["DELETE issues/50/labels/s%3Aready", (_, res) => {
+          writes.push("DELETE");
           if (denied) {
-            res.statusCode = 403;
+            res.statusCode = status;
             return { message: "拒绝删除状态标签" };
           }
           issue.labels = [];
           return issue.labels;
         }],
         ["POST issues/50/labels", ({ labels }) => {
+          writes.push("POST");
           issue.labels.push(...labels);
           return issue.labels;
         }],
@@ -890,13 +899,15 @@ test("ACC-harness-orca-29：首次 set 或 claim 的 DELETE 被拒绝时，重�
       const script = fileURLToPath(new URL("../../../bin/agentctl.mjs", import.meta.url));
       const run = () => runChild(process.execPath, [script, ...args, "--json"], { env, timeout: 10_000 });
       const record = async () => JSON.parse(await readFile(recordPath, "utf8"));
-      await assert.rejects(run(), /403 DELETE.*s%3Aready/);
+      await assert.rejects(run(), new RegExp(`${status} DELETE.*s%3Aready`));
+      assert.deepEqual(writes, ["DELETE"]);
       assert.deepEqual(issue.labels, ["s:ready"]);
       assert.equal((await record()).baseline, undefined);
 
       denied = false;
       issue.body = "ACC-harness-orca-30";
       await run();
+      assert.deepEqual(writes, ["DELETE", "DELETE", "POST"]);
       assert.deepEqual(issue.labels, ["s:doing"]);
       assert.deepEqual((await record()).baseline.ids, ["ACC-harness-orca-30"]);
     });
@@ -904,8 +915,13 @@ test("ACC-harness-orca-29：首次 set 或 claim 的 DELETE 被拒绝时，重�
 });
 
 test("ACC-harness-orca-29：添加 doing 标签明确失败时撤回基线，提交结果不明时保留", async (t) => {
-  for (const status of [403, 503]) {
-    await t.test(String(status), async (t) => {
+  const cases = [
+    ["403 claim", 403, ["claim", "--role", "engineer"]],
+    ["503 claim", 503, ["claim", "--role", "engineer"]],
+    ["503 set", 503, ["set", "--issue", "50", "--to", "doing"]],
+  ];
+  for (const [name, status, args] of cases) {
+    await t.test(name, async (t) => {
       const issue = { ...queuedIssue(50), body: "ACC-harness-orca-29", labels: ["s:ready"] };
       const route = new Map([
         ["issues", [issue]], ["pulls", []], ["issues/50", issue],
@@ -922,7 +938,7 @@ test("ACC-harness-orca-29：添加 doing 标签明确失败时撤回基线，提
       ]);
       const env = await mockAgentctlEnv(t, route);
       const script = fileURLToPath(new URL("../../../bin/agentctl.mjs", import.meta.url));
-      await assert.rejects(runChild(process.execPath, [script, "claim", "--role", "engineer"], { env, timeout: 10_000 }),
+      await assert.rejects(runChild(process.execPath, [script, ...args], { env, timeout: 10_000 }),
         new RegExp(`${status} POST.*/issues/50/labels`));
       const record = JSON.parse(await readFile(join(env.FLOW_STATE_DIR, "issue-flow", "50.json"), "utf8"));
       if (status === 403) {
@@ -934,4 +950,46 @@ test("ACC-harness-orca-29：添加 doing 标签明确失败时撤回基线，提
       }
     });
   }
+});
+
+test("ACC-harness-orca-28：set 删除 changes 遇到 503 后，同一次放行可用于重试", async (t) => {
+  const issue = { ...queuedIssue(50), body: "ACC-harness-orca-28", labels: ["s:changes"] };
+  const pull = { number: 51, body: "Closes #50", head: { sha: verdictHead } };
+  const fail = (id) => ({ id, body: `verdict: FAIL\nhead_sha: ${verdictHead}\nfailed:\n  - id: ACC-harness-orca-28` });
+  let unavailable = true;
+  const writes = [];
+  const routes = new Map([
+    ["issues", [issue]], ["issues/50", issue], ["pulls", [pull]], ["issues/51/comments", [fail(101), fail(102)]],
+    ["DELETE issues/50/labels/s%3Achanges", (_, res) => {
+      writes.push("DELETE");
+      if (unavailable) {
+        res.statusCode = 503;
+        return { message: "临时不可用" };
+      }
+      issue.labels = [];
+      return issue.labels;
+    }],
+    ["POST issues/50/labels", ({ labels }) => {
+      writes.push("POST");
+      issue.labels.push(...labels);
+      return issue.labels;
+    }],
+  ]);
+  const env = await mockAgentctlEnv(t, routes);
+  const recordPath = join(env.FLOW_STATE_DIR, "issue-flow", "50.json");
+  const record = async () => JSON.parse(await readFile(recordPath, "utf8"));
+  const approaches = [{ key: JSON.stringify([pull.number, verdictHead, ["102", "101"]]) }];
+  await writeFile(recordPath, JSON.stringify({ ...await record(), approaches }));
+  const script = fileURLToPath(new URL("../../../bin/agentctl.mjs", import.meta.url));
+  const set = () => runChild(process.execPath, [script, "set", "--issue", "50", "--to", "doing"], { env, timeout: 10_000 });
+
+  await assert.rejects(set(), /503 DELETE.*s%3Achanges/);
+  assert.deepEqual(writes, ["DELETE"]);
+  assert.deepEqual(issue.labels, ["s:changes"]);
+  assert.deepEqual((await record()).approaches, approaches);
+  unavailable = false;
+  await set();
+  assert.deepEqual(writes, ["DELETE", "DELETE", "POST"]);
+  assert.deepEqual(issue.labels, ["s:doing"]);
+  assert.ok((await record()).approaches[0].usedAt);
 });

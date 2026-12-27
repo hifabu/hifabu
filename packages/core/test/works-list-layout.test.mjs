@@ -8,9 +8,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import vm from "node:vm";
+import { browserReady, closeAllAccounts, openAccount } from "../../driver-browser/src/index.mjs";
 
 const WEB = new URL("../../web/public/", import.meta.url);
 const readWeb = (file) => readFileSync(new URL(file, WEB), "utf8");
@@ -292,6 +294,88 @@ test("ACC-layout-04 B21 + 后端 work.list：已用另一支发出的平台算�
     assert.doesNotMatch(row2, /有 0 条出了问题/);
   } finally {
     core.close();
+    if (prevHome === undefined) delete process.env.HIFABU_HOME;
+    else process.env.HIFABU_HOME = prevHome;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("ACC-works-date-01 每行写「上传于 <日期> <时间>」，用 createdAt；没有就不写，也不影响排序和筛选", async () => {
+  const uploadedAt = new Date(2020, 2, 4, 9, 5).getTime(); // 周三
+  const publishedAt = new Date(2021, 6, 8, 18, 30).getTime();
+  const status = { key: "done", label: "都发完了" };
+  const platformList = [{ publishId: "p1", platform: "bilibili", state: "published", cutId: "c1", publishedAt, scheduledAt: publishedAt }];
+  const page = await renderWorksList([
+    { id: "w_none", title: "没有上传时间", status, platformList },
+    { id: "w_old", title: "较早上传", createdAt: uploadedAt, publishedAt, status, platformList },
+    { id: "w_new", title: "较晚上传", createdAt: uploadedAt + 86400e3, status: { key: "awaiting_confirm" }, platformList: [] },
+  ]);
+  const rows = () => [...page.listHtml().matchAll(/<a class="wrow"[\s\S]*?<\/a>/g)].map((m) => m[0]);
+  const dates = () => rows().map((r) => r.match(/<div class="faint">([^<]*)<\/div>/)?.[1] ?? null);
+  const ids = () => rows().map((r) => r.match(/work\?id=(\w+)/)[1]);
+
+  assert.deepEqual(dates(), [null, "上传于 03-04 周三 09:05", "上传于 03-05 周四 09:05"]);
+  assert.deepEqual(ids(), ["w_none", "w_old", "w_new"], "顺序照接口给的，不按上传时间重排");
+  page.clickData("data-f", "done");
+  assert.deepEqual(ids(), ["w_none", "w_old"], "筛选只看状态");
+});
+
+const skipBrowser = browserReady() ?? (process.env.CI === "true" ? "CI 不跑真浏览器用例（实例竞态）" : false);
+
+test("ACC-works-date-01 1360 和 390 两种宽度不溢出，上传时间完整可见（真浏览器）", { skip: skipBrowser, timeout: 90e3 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), "vk-works-date-"));
+  const prevHome = process.env.HIFABU_HOME;
+  process.env.HIFABU_HOME = home;
+  const group = { id: "g1", name: "测试组" };
+  const platformList = ["xiaohongshu", "bilibili", "douyin", "shipinhao", "tiktok", "youtube"]
+    .map((platform, i) => ({ publishId: `p${i}`, platform, state: "pending_confirm", cutId: "c1" }));
+  const works = [{ id: "w1", title: "很长的作品标题".repeat(12), createdAt: new Date(2020, 11, 28, 23, 59).getTime(), status: { key: "awaiting_confirm" }, platformList }];
+  const server = createServer((req, res) => {
+    const path = req.url.split("?")[0];
+    if (path.startsWith("/api/")) {
+      const body = path === "/api/bootstrap" ? { current: group, groups: [group], accounts: [] } : path === "/api/works" ? { group, works } : {};
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(JSON.stringify(body));
+    }
+    const file = path === "/works" ? "works.html" : path.slice(1);
+    try {
+      const data = readFileSync(new URL(file, WEB));
+      const type = { html: "text/html; charset=utf-8", js: "text/javascript", css: "text/css" }[file.split(".").pop()];
+      res.writeHead(200, type ? { "content-type": type } : {});
+      res.end(data);
+    } catch {
+      res.writeHead(404).end();
+    }
+  });
+  let tab = null;
+  try {
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    tab = await openAccount({ accountId: `works-date-${process.pid}`, url: `http://127.0.0.1:${server.address().port}/works`, headless: true });
+    for (const width of [1360, 390]) {
+      await tab.send("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+      await tab.waitFor(`innerWidth === ${width} && document.querySelector(".wrow .faint")`, [], { timeout: 25e3, what: "列表行" });
+      const m = await tab.eval(`(() => {
+        const row = document.querySelector(".wrow"), date = row.querySelector(".faint");
+        const box = date.getBoundingClientRect(), outer = row.getBoundingClientRect();
+        return {
+          text: date.textContent,
+          page: document.documentElement.scrollWidth - innerWidth,
+          row: row.scrollWidth - row.clientWidth,
+          cut: date.scrollWidth - date.clientWidth,
+          inside: box.left >= outer.left && box.right <= outer.right && outer.right <= innerWidth,
+        };
+      })()`);
+      assert.match(m.text, /^上传于 12-28 周一 23:59$/);
+      assert.ok(m.page <= 0, `${width}: 页面横向溢出 ${m.page}px`);
+      assert.ok(m.row <= 0, `${width}: 列表行溢出 ${m.row}px`);
+      assert.ok(m.cut <= 0, `${width}: 上传时间被截掉 ${m.cut}px`);
+      assert.ok(m.inside, `${width}: 上传时间超出列表行`);
+    }
+  } finally {
+    await tab?.close?.().catch(() => {});
+    await closeAllAccounts({ shutdown: true });
+    server.closeAllConnections();
+    server.close();
     if (prevHome === undefined) delete process.env.HIFABU_HOME;
     else process.env.HIFABU_HOME = prevHome;
     rmSync(home, { recursive: true, force: true });

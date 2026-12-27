@@ -662,10 +662,10 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     document.getElementById("list").innerHTML = rows.length
       ? `<div class="panel works-list">${rows.map((w) => {
           const [cls, txt] = stateText(w);
-          const day = w.createdAt != null ? when(w.createdAt).day : "";
+          const uploaded = w.createdAt != null ? `上传于 ${when(w.createdAt).text}` : "";
           const badges = chips(w);
           return `<a class="wrow" href="/work?id=${encodeURIComponent(w.id)}">${cover(w.coverVersionId, 96, 54)}` +
-            `<div class="grow"><div class="t">${esc(w.title)}</div>${day ? `<div class="faint">${esc(day)}</div>` : ""}</div>` +
+            `<div class="grow"><div class="t">${esc(w.title)}</div>${uploaded ? `<div class="faint">${esc(uploaded)}</div>` : ""}</div>` +
             `${badges ? `<div class="pfs">${badges}</div>` : ""}${sayHtml(cls, txt)}</a>`;
         }).join("")}</div>`
       : `<div class="panel empty">${

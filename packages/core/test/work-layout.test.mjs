@@ -552,3 +552,63 @@ test("ACC-layout-03 多成片中某支成片名等于作品标题时，卡片、
   assert.match(second.main.innerHTML, /已经用另一支成片发了/);
   assert.equal(second.main.innerHTML.split(TITLE).length - 1, 1, "覆盖说明不应再写一遍主标题");
 });
+
+// ACC-work-time-01：平台行直接写发布时间，账号暂停中也写。时间都离现在三天，日期固定写成「月-日 周几」。
+const DAY = 86400e3;
+const dayText = (ms) => {
+  const d = new Date(ms);
+  const two = (n) => String(n).padStart(2, "0");
+  return `${two(d.getMonth() + 1)}-${two(d.getDate())} 周${"日一二三四五六"[d.getDay()]} ${two(d.getHours())}:${two(d.getMinutes())}`;
+};
+
+async function rowStatus(publish, paused) {
+  const pub = { id: "p_time", platform: "bilibili", title: "时间", ...publish };
+  const work = { id: "w_time", title: "时间", cuts: [{ id: "c1", title: "时间", versions: [], publishes: [pub] }] };
+  const { main } = await openWorkPage(work, {
+    request: async (path) => (path.startsWith("/api/egress") && paused ? { paused: [{ platform: pub.platform }] } : {}),
+  });
+  await settle();
+  const row = main.innerHTML.slice(main.innerHTML.indexOf('data-publish-id="p_time"'));
+  return row.match(/<span class="say(?: wait)?">(?:<i class="dot wait"><\/i>)?([^<]*)<\/span>/)?.[1];
+}
+
+test("ACC-work-time-01 待确认的平台行直接写设定时间，暂停中再带「暂停中」", async () => {
+  const at = Date.now() + 3 * DAY;
+  const pub = { state: "pending_confirm", timeSource: "user", scheduledAt: at };
+  assert.equal(await rowStatus(pub, false), `${dayText(at)} 发`);
+  assert.equal(await rowStatus(pub, true), `${dayText(at)} 发 · 暂停中`);
+  assert.equal(await rowStatus({ ...pub, timeSource: "delivery" }, true), `${dayText(at)} 发 · 暂停中`);
+  assert.equal(await rowStatus({ ...pub, platform: "douyin" }, true), `${dayText(at)} 发 · 暂停中 · 公开发布`);
+});
+
+test("ACC-work-time-01 已确认还没发的平台行写「已确认 · 时间 发」，暂停中再带「暂停中」", async () => {
+  const at = Date.now() + 3 * DAY;
+  const pub = { state: "queued", timeSource: "user", scheduledAt: at };
+  assert.equal(await rowStatus(pub, false), `已确认 · ${dayText(at)} 发`);
+  assert.equal(await rowStatus(pub, true), `已确认 · ${dayText(at)} 发 · 暂停中`);
+});
+
+test("ACC-work-time-01 没人定过时间的写「还没定时间」，系统建议不当成设定时间", async () => {
+  const suggested = { state: "pending_confirm", timeSource: "system", scheduledAt: Date.now() + 3 * DAY };
+  assert.equal(await rowStatus(suggested, false), "还没定时间");
+  assert.equal(await rowStatus(suggested, true), "还没定时间 · 暂停中");
+  const queued = { state: "queued", scheduledAt: null };
+  assert.equal(await rowStatus(queued, false), "还没定时间");
+  assert.equal(await rowStatus(queued, true), "还没定时间 · 暂停中");
+});
+
+test("ACC-work-time-01 原定时间已过仍暂停的写「原定 时间 · 暂停中」，不暂停的沿用原写法", async () => {
+  const past = Date.now() - 3 * DAY;
+  const next = Date.now() + 3 * DAY;
+  // 待确认：发布机读出来时已经顺延，原定时间在 originalAt。
+  const shifted = { state: "pending_confirm", timeSource: "user", scheduledAt: next, originalAt: past, shifted: true };
+  assert.equal(await rowStatus(shifted, true), `原定 ${dayText(past)} · 暂停中`);
+  assert.equal(await rowStatus(shifted, false), `${dayText(next)} 发（原定${dayText(past)}，已顺延）`);
+  // 页面开着时刚过点，还没带顺延信息。
+  const stale = { state: "pending_confirm", timeSource: "user", scheduledAt: past };
+  assert.equal(await rowStatus(stale, true), `原定 ${dayText(past)} · 暂停中`);
+  assert.equal(await rowStatus(stale, false), `${dayText(past)} 发`);
+  const queued = { state: "queued", timeSource: "user", scheduledAt: past };
+  assert.equal(await rowStatus(queued, true), `原定 ${dayText(past)} · 暂停中`);
+  assert.equal(await rowStatus(queued, false), "正在发");
+});

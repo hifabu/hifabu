@@ -22,6 +22,7 @@ const {
   linkedIssueOf, cleanupCandidates, dirtyReason, isActiveIssue, reworkPlacement,
   codexExhaustion, codexCooldown, rerouteExhaustedCodex, chooseChannel,
 } = await import("../../../bin/orca-flow.mjs");
+const { parseVerdict } = await import("../../../bin/agentctl.mjs");
 if (originalLog === undefined) delete process.env.FLOW_LOG;
 else process.env.FLOW_LOG = originalLog;
 
@@ -291,6 +292,67 @@ test("versekit 实现 / 返工任务书写明界面单证据包三件事（ACC-h
   const rule = projectRules("impl", readFileSync(new URL("../../../.orca-kit/flow-rules.md", import.meta.url), "utf8"));
   for (const part of ["ACC-v3-fid-08", "1360 宽", "vk demo seed", "docs/design/screenshots/impl/", "docs/design/screenshots/v3/", "#fafaf8", "34px", "antialiased", "tabular-nums", "焦点环 2px", "#ffd84a"]) {
     assert.ok(rule.includes(part), `实现约束缺：${part}`);
+  }
+});
+
+// ---- ACC-harness-orca-26：测试文件的范围例外 ----
+
+const buildSpecs = () => [
+  implSpec({ number: 3, title: "t", body: "b", branch: "issue-3" }),
+  reworkSpec({ number: 3, title: "t", pull: 4, branch: "issue-3", round: 2, commentUrl: "u", commentBody: "verdict: FAIL", body: "b" }),
+];
+const assertParts = (spec, parts) => {
+  for (const part of parts) assert.ok(spec.includes(part), `任务书缺：${part}`);
+};
+
+test("ACC-harness-orca-26①：实现和返工只许改「涉及」，唯一例外是本单直接用的测试和夹具", () => {
+  for (const spec of buildSpecs()) {
+    assertParts(spec, [
+      "只改本 worktree 内、工单「涉及」列出的文件（唯一例外见下一条）",
+      "packages/*/test/ 下直接用于本单的测试和夹具",
+      "本单口径明确改变了原有预期、或要补本单用例时，可以直接改或新增，不用问",
+      "工单写明「不动」的文件不适用这条",
+      "要越出上面允许的改动范围",
+    ]);
+    assert.doesNotMatch(spec, /要越出「涉及」范围/, "旧的提问条件会和例外冲突");
+  }
+});
+
+test("ACC-harness-orca-26②：实现和返工不得削弱测试与保护性断言，产品代码等越界仍先问", () => {
+  for (const spec of buildSpecs()) {
+    assertParts(spec, [
+      "不得跳过测试、放宽时限、降低并发、缩小输入范围、删除无关断言，或改替身让测试绕过真实业务判断",
+      "鉴权、越权、隐私、凭证、发布确认、防重复发布、数据删除、升级回退的既有保护性断言",
+      "只有本单口径明确改变该项保护时才可调整，否则先问；新增和加强断言不受限",
+      "产品代码、部署片段、脚本、文档越出「涉及」仍要先问",
+    ]);
+  }
+});
+
+test("ACC-harness-orca-26③：实现和返工要在 PR 正文逐项列出「涉及」以外的测试改动", () => {
+  for (const spec of buildSpecs()) {
+    assertParts(spec, ["PR 正文逐项列出「涉及」以外改的测试文件、用例或夹具", "原预期、新预期、对应口径编号"]);
+  }
+});
+
+test("ACC-harness-orca-26④：首验和复验都独立核对完整差异，不过就判 FAIL，现有闸门认得", () => {
+  const head = "abcdef0123";
+  for (const [round, files] of [[1, undefined], [2, ["docs/a.md"]]]) {
+    const spec = acceptSpec({ number: 3, title: "t", pull: 4, head, branch: "issue-3", acc: ["ACC-x-01"], round, files });
+    assertParts(spec, [
+      "范围检查（每一轮都做，看完整差异，不受复验范围限制；只改 docs/ 的 PR 也做）",
+      "bin/ghx issue view 3",
+      `git diff origin/main...${head}`,
+      "「涉及」以外测试改动清单",
+      "漏报、越界（含协调器没同意的其他文件改动），或削弱保护性断言，判 FAIL",
+      "observed 写明文件、断言和依据",
+      "条目外的「我觉得」不阻塞 PR；第 3 步的范围检查是另外一项独立的流程检查，不改变产品口径",
+    ]);
+    // 照任务书写出的「口径全过、范围不过」判定：闸门按 FAIL 认。
+    const verdict = parseVerdict(`\`\`\`yaml\nverdict: FAIL\nround: ${round}\nhead_sha: "${head}"\nacceptance:\n  - id: ACC-x-01\n    status: pass\nfailed:\n  - id: scope-check\n    observed: "文件、断言、依据"\n\`\`\``);
+    assert.equal(verdict.verdict, "FAIL");
+    assert.equal(verdict.headSha, head);
+    assert.deepEqual(verdict.failed, [{ id: "scope-check", observed: "文件、断言、依据" }]);
   }
 });
 

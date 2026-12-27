@@ -226,8 +226,19 @@ export function createRelayServer({
     ...(d.files_purged ? { files_purged: true } : {}),
   });
 
+  function makerReceipt(d) {
+    const receipt = view(d);
+    if (!inboxOptions?.makerReceipt) return receipt;
+    try {
+      return inboxOptions.makerReceipt(receipt);
+    } catch {
+      log("[relay] delivery_deletion_read_failed 暂时读不到发布机的删除记录，已返回原投递回报");
+      return receipt;
+    }
+  }
+
   const makerView = (d, activity) => ({
-    ...view(d),
+    ...makerReceipt(d),
     ...(d.state === "pending" && (activity.lastPullAt != null || Array.isArray(activity.accepts)) &&
       !publisherCanReceive(d.manifest, activity) ? { waitingForPublisherUpdate: true } : {}),
   });
@@ -521,7 +532,7 @@ export function createRelayServer({
     const old = readDelivery(id);
     if (old) {
       if (inbox && ["pending", "downloaded"].includes(old.state)) notifyDelivery(id);
-      return send(res, 200, view(old)); // 幂等：重试不重复建
+      return send(res, 200, makerReceipt(old)); // 幂等：重试不重复建
     }
     if (typeof group !== "string" || !group.trim()) return send(res, 400, { error: "bad_request", message: "缺账号组" });
     if (!manifest || typeof manifest !== "object") return send(res, 400, { error: "bad_request", message: "缺清单" });

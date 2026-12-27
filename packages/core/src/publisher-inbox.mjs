@@ -7,6 +7,8 @@ import { join } from "node:path";
 import { inboxRegistrationHash } from "../../cloud/src/device-inbox.mjs";
 import { INBOX_RETENTION_MS } from "../../relay/src/inbox.mjs";
 import { createRelayServer } from "../../relay/src/server.mjs";
+import { withDeliveryDeletion } from "../../relay/src/status.mjs";
+import { getPublish, getRelayDelivery, isPublishDeleted, isWorkDeleted } from "./store.mjs";
 
 const LOOPBACK = "127.0.0.1";
 const RELAY_PORT = 8790;
@@ -71,6 +73,19 @@ function validKey(key) {
 export function inactiveInboxStatus(error = stoppedStatus) {
   return { receiving: false, port: null, addresses: [], activeUploads: 0, receivedBytes: 0,
     lastRegistration: null, lastRejected: null, error };
+}
+
+function applyDeletionToReceipt(accountId, delivery) {
+  const { id, state, summary } = delivery;
+  const workId = summary?.workId;
+  if (state !== "ingested" || !workId) return delivery;
+  const receipt = getRelayDelivery(`${accountId}.${id}`);
+  if (receipt?.state !== "ingested" || receipt.workId !== workId) return delivery;
+  const ids = new Set(["drafts", "created", "updated", "kept"].flatMap((key) =>
+    (summary[key] ?? []).map(({ publishId }) => publishId).filter(Boolean)));
+  const publishIds = new Set([...ids].filter((id) => isPublishDeleted(id) && getPublish(id)?.work_id === workId));
+  const updated = withDeliveryDeletion(summary, { workDeleted: isWorkDeleted(workId), publishIds });
+  return updated === summary ? delivery : { ...delivery, summary: updated };
 }
 
 export function createPublisherInbox({
@@ -186,6 +201,7 @@ export function createPublisherInbox({
           }
         },
         onDelivery: () => { schedulePull(active); },
+        makerReceipt: (delivery) => applyDeletionToReceipt(active.accountId, delivery),
         ...(preventSleep && { preventSleep }),
       },
     });

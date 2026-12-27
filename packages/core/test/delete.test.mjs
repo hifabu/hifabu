@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { runInNewContext } from "node:vm";
 import { useLegacyPublishTable } from "./old-release.mjs";
 
 process.env.HIFABU_OFFLINE = "1";
@@ -1065,6 +1066,63 @@ test("ACC-delete-07 数据库只多了记录表、索引和触发器；旧库重
   assert.equal(triggers.length, 10);
   assert.throws(() => db().prepare("DELETE FROM publish_deletion WHERE publish_id = ?").run(id), /删除记录不能去掉/);
   assert.throws(() => db().prepare("UPDATE publish SET state = 'queued' WHERE id = ?").run(id), /已经删除/);
+});
+
+test("ACC-delete-08 作品和平台稿的删除入口由实际删除清单决定", () => {
+  const f = fixture();
+  const safe = f.draft("bilibili");
+  const sent = f.draft("youtube");
+  const blocked = f.draft("douyin");
+  move(sent, "queued", "auto_running", "published");
+  move(blocked, "queued", "draft_running", "draft_pending");
+  const shown = () => handlers["work.show"]({ workId: f.workId, group: f.groupId }).work;
+  const listed = () => handlers["work.list"]({ group: f.groupId }).works.find(({ id }) => id === f.workId);
+  assert.equal(shown().canDeleteWork, true);
+  assert.equal(listed().canDeleteWork, true);
+  assert.deepEqual(shown().cuts.flatMap(({ publishes }) => publishes).filter(({ canDelete }) => canDelete).map(({ id }) => id), [safe]);
+  const preview = handlers["work.delete"]({ workId: f.workId });
+  assert.equal(preview.canDelete, false);
+  assert.deepEqual(preview.keep.map(({ publishId }) => publishId), [sent]);
+  assert.deepEqual(preview.blocked.map(({ publishId }) => publishId), [blocked]);
+  remove({ publishId: safe });
+  assert.equal(shown().canDeleteWork, false);
+  assert.equal(listed().canDeleteWork, false);
+});
+
+test("ACC-delete-09 两个页面显示更新后的清单，收到拒绝后由人再次确认", async () => {
+  for (const page of ["work", "works"]) {
+    const f = fixture();
+    const first = f.draft("bilibili");
+    const original = handlers["work.delete"]({ workId: f.workId });
+    const html = readFileSync(new URL(`../../web/public/${page}.html`, import.meta.url), "utf8");
+    const script = html.slice(html.indexOf("  let showDelete;"), html.indexOf("    return open;") + "    return open;\n  }".length);
+    const message = {};
+    const contents = { replaceChildren() {} };
+    const cancel = { focus() {} };
+    let confirm;
+    const button = { focus() {}, addEventListener(_type, fn) { confirm = fn; } };
+    const elements = new Map([["[data-delete-message]", message], ["[data-delete-list]", contents],
+      ["[data-delete-confirm]", button], ["form button", cancel], ["h2", {}]]);
+    const dialog = { open: false, querySelector: (key) => elements.get(key), addEventListener() {},
+      showModal() { this.open = true; } };
+    const versions = [];
+    await runInNewContext(`${script}\nopenDelete(trigger)`, {
+      document: { getElementById: () => dialog }, esc: String, pfName: String,
+      trigger: { dataset: { deletePath: `/api/works/${f.workId}/delete` }, closest: () => null },
+      VK: { request: async (_path, { body }) => {
+        versions.push(body.version);
+        return handlers["work.delete"]({ workId: f.workId, ...body });
+      } },
+    });
+    assert.match(contents.innerHTML, /将删除 1 条/);
+    const added = f.draft("youtube");
+    await confirm();
+    assert.match(message.textContent, /清单和你看过的不一样了/);
+    assert.match(contents.innerHTML, /将删除 2 条/);
+    assert.deepEqual(versions, [undefined, original.version]);
+    assert.equal(button.disabled, false);
+    assert.deepEqual([row(first).state, row(added).state], ["pending_confirm", "pending_confirm"]);
+  }
 });
 
 test("ACC-delete-01/02 CLI、HTTP 结果一致：先看清单，带版本才删；拒绝时带回新清单", async () => {

@@ -278,7 +278,7 @@ test("ACC-delete-06/11/13 发布机重启后仍询问；普通拒收不能绕过
   core.close();
   core.migrate();
   await mk()["relay.pull"]();
-  assert.equal(deliveryStatusView(await f.read(id)).message, "发布机上已删除");
+  assert.equal(deliveryStatusView(await f.read(id)).message, "发布机上已删除，需要的话重新交一次");
   assert.deepEqual(snapshot(), before);
 });
 
@@ -298,7 +298,7 @@ test("ACC-delete-13 删过的作品先认出来：账号组没了也不提示去
   assert.notEqual((await f.handlers["relay.accept"](answer(question))).workId, f.workId);
 });
 
-test("ACC-delete-06/11/13 直连与中转共享询问，重新收下直连的投递回报新作品", async (t) => {
+test("ACC-delete-06/10/11/13 直连与中转共享询问，重新收下直连的投递回报新作品", async (t) => {
   const f = await fixture(t, "direct");
   const accountId = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
   const device = { deviceId: "01ARZ3NDEKTSV4RRFFQ69G5FAX", accountId };
@@ -306,8 +306,6 @@ test("ACC-delete-06/11/13 直连与中转共享询问，重新收下直连的投
   let inbox;
   const receiver = createCoreHandlers({ adapters, offline: true, log: () => {}, inbox: () => inbox,
     machineRelay: () => ({ url: f.url, accountId, token: PULL, role: "executor" }) });
-  remove(receiver, "work.delete", { workId: f.workId });
-  const before = snapshot();
   const stateDir = join(f.home, "state");
   inbox = createPublisherInbox({
     stateDir, identity: () => device, interfaces: () => ({}), refresh: async () => true,
@@ -323,12 +321,23 @@ test("ACC-delete-06/11/13 直连与中转共享询问，重新收下直连的投
     const sig = createHmac("sha256", Buffer.from(pointer.inboxKey, "base64url")).update(`${method}\n${path}\n${ts}`).digest("hex");
     return { authorization: `Hifabu-Inbox v=1, device=${pointer.deviceId}, kid=${pointer.kid}, ts=${ts}, sig=${sig}` };
   };
+  const directUrl = `http://127.0.0.1:${pointer.port}`;
+  const cfg = { url: directUrl, token };
+  const originalId = await f.send(manifest(), cfg);
+  await inbox.pendingPull();
+  const direct = inbox.connection();
+  const original = await getDeliveryStatus({ ...cfg, id: originalId });
+  assert.equal(original.summary.workId, f.workId);
+  const originalPublishes = original.summary.drafts.map(({ publishId }) => publishId);
+  assert.ok(originalPublishes.length);
+  const readFrozen = () => getDeliveryStatus({ url: directUrl, token: direct.pullToken, id: originalId });
+  remove(receiver, "work.delete", { workId: f.workId });
+  const before = snapshot();
   const remoteId = await f.send();
   await receiver["relay.pull"]();
   const [old] = receiver["relay.status"]().waiting;
   assert.equal(old.id, remoteId);
-  const directUrl = `http://127.0.0.1:${pointer.port}`;
-  const id = await f.send(manifest(), { url: directUrl, token });
+  const id = await f.send(manifest(), cfg);
   await inbox.pendingPull();
   const waiting = receiver["relay.status"]().waiting;
   assert.deepEqual(waiting.map((row) => [row.id, row.route, row.errorCode]), [[id, "direct", "delivery_work_deleted"]]);
@@ -337,10 +346,26 @@ test("ACC-delete-06/11/13 直连与中转共享询问，重新收下直连的投
   const fresh = await receiver["relay.accept"](answer(waiting[0]));
   assert.notEqual(fresh.workId, f.workId);
   await inbox.pendingPull();
-  const direct = inbox.connection();
   const receipt = await getDeliveryStatus({ url: directUrl, token: direct.pullToken, id });
   assert.equal(receipt.state, "ingested");
   assert.equal(receipt.summary.workId, fresh.workId);
+  const reread = await getDeliveryStatus({ ...cfg, id: originalId });
+  assert.equal(reread.summary.workDeleted, true);
+  assert.equal(reread.summary.workId, f.workId);
+  assert.deepEqual(reread.summary.drafts, []);
+  assert.deepEqual(reread.summary.deleted.map(({ publishId }) => publishId).sort(), originalPublishes.sort());
+  assert.ok(reread.summary.deleted.every(({ state, deleted }) => state === "canceled" && deleted));
+  assert.equal((await readFrozen()).summary.workDeleted, undefined);
+  assert.deepEqual((await readFrozen()).summary, original.summary);
+  const { id: _id, group, manifest: frozenManifest, blobs } = original;
+  const path = "/v1/deliveries";
+  const replay = await fetch(directUrl + path, {
+    method: "POST", headers: { ...await token({ method: "POST", path }), "content-type": "application/json" },
+    body: JSON.stringify({ id: originalId, group, manifest: frozenManifest, blobs }),
+  });
+  assert.equal(replay.status, 200);
+  assert.deepEqual((await replay.json()).summary, reread.summary);
+  assert.equal((await f.read(f.initialId)).summary.workDeleted, undefined);
   await receiver["relay.pull"]();
   assert.equal((await f.read(remoteId)).error_code, "delivery_superseded");
 });
@@ -380,6 +405,9 @@ test("ACC-delete-04/07/12、ACC-iface-02 还留着已发布记录的作品照常
   assert.equal(receipt.summary.workId, f.workId);
   assert.deepEqual(receipt.summary.deleted.map(({ publishId }) => publishId), [deleted]);
   assert.match(receipt.summary.message, /已经删除，不会重新生成/);
+  assert.equal(receipt.summary.deleted[0].state, "canceled");
+  assert.equal(receipt.summary.deleted[0].deleted, true);
+  assert.match(deliveryStatusView(receipt).message, /这条平台稿已在发布机删除，重新交付不会恢复/);
 });
 
 test("ACC-delete-13 系统页的等待提示：删过的作品不显示补设置按钮，也不说会自动收下", () => {
@@ -393,4 +421,20 @@ test("ACC-delete-13 系统页的等待提示：删过的作品不显示补设置
   assert.match(html, /删过，没有自动收下。/);
   assert.match(html, /\[不收了\]/);
   assert.doesNotMatch(html, /undefined|会自动收下|再收一次/);
+});
+
+test("ACC-delete-08 系统页把询问版本和作品号绑定到两个决定按钮", () => {
+  const page = readFileSync(new URL("../../web/public/system.html", import.meta.url), "utf8");
+  const script = page.slice(page.indexOf("  const directTransferOnly ="), page.indexOf("  // ── Hifabu 账号："));
+  const ui = { relay: { waiting: [
+    { id: "dl_1", title: "第 1 期", errorCode: "delivery_work_deleted", reason: "这一期你删过，要重新收下吗",
+      action: { workId: "work_1", version: "version_1" } },
+  ] } };
+  const html = runInNewContext(`${script}\nrelayWaitingRows()`, { ui, esc: String, whenText: String,
+    B: (attrs, label) => `<button ${attrs}>${label}</button>`, notice: (_tone, content, actions) => content + actions });
+  assert.match(html, /这一期你删过，要重新收下吗？/);
+  const args = 'data-delivery-id="dl_1" data-work-id="work_1" data-question-version="version_1"';
+  assert.ok(html.includes(`data-relay-decision="accept" ${args}>重新收下`));
+  assert.ok(html.includes(`data-relay-decision="decline" ${args}>不要了`));
+  assert.doesNotMatch(html, /确认不收|再收一次|会自动收下/);
 });

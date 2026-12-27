@@ -1,3 +1,4 @@
+import { copyLabel, copyPlatformOf } from "../../core/src/plan-rules.mjs";
 import { deliveryTitle } from "./delivery-v1.mjs";
 
 export const MIN_FREE_BYTES = 2 * 1024 ** 3;
@@ -50,20 +51,72 @@ export const publisherDeclined = {
 
 export const deletedDeliveryDeclined = { ...publisherDeclined, reason: "发布机上已删除" };
 
+export const deletedWorkMessage = "发布机上已删除，需要的话重新交一次";
+export const deletedDraftMessage = "这条平台稿已在发布机删除，重新交付不会恢复";
+
+/** Keep the original delivery and project only irreversible deletions onto its receipt. */
+export function withDeliveryDeletion(summary, { workDeleted, publishIds }) {
+  if (!workDeleted && !publishIds.size) return summary;
+  const isDeleted = (row) => publishIds.has(row.publishId);
+  const deleted = new Map((summary.deleted ?? []).map((row) => [row.publishId, row]));
+  const mark = (rows) => rows.map((row) => {
+    if (!isDeleted(row)) return row;
+    const canceled = { ...row, state: "canceled", deleted: true, reason: deletedDraftMessage };
+    const { blockers, suggestedAt, timeSource, ...receipt } = canceled;
+    deleted.set(row.publishId, receipt);
+    return canceled;
+  });
+  const entries = {};
+  for (const key of ["drafts", "created", "updated", "kept"]) {
+    if (Array.isArray(summary[key])) entries[key] = mark(summary[key]);
+  }
+  // Older makers treat every entry in drafts as still waiting, regardless of state.
+  const drafts = workDeleted ? [] : (entries.drafts ?? []).filter((row) => !isDeleted(row));
+  if (entries.drafts) entries.drafts = drafts;
+  const removedAccounts = new Set([...deleted.values()].map(({ accountId }) => accountId).filter(Boolean));
+  const activeAccounts = new Set(drafts.map(({ accountId }) => accountId));
+  const problems = (summary.problems ?? []).filter(({ accountId }) =>
+    !workDeleted && (!removedAccounts.has(accountId) || activeAccounts.has(accountId)));
+  const destination = ({ cut, platform }) => JSON.stringify([cut, copyPlatformOf(platform)]);
+  const removedDestinations = new Set([...deleted.values()].map(destination));
+  const activeDestinations = new Set(drafts.map(destination));
+  const cuts = summary.cuts?.map((cut) => ({
+    ...cut,
+    ...(Array.isArray(cut.pending) && { pending: workDeleted ? [] : cut.pending.filter((platform) => {
+      const key = destination({ cut: cut.title, platform });
+      return !removedDestinations.has(key) || activeDestinations.has(key);
+    }) }),
+  }));
+  return {
+    ...summary, ...entries,
+    ...(cuts && { cuts }),
+    ...(workDeleted && { workDeleted: true }),
+    deleted: [...deleted.values()], problems,
+    confirmBlocked: problems.filter(({ blocksConfirm }) => blocksConfirm).length,
+    message: workDeleted ? deletedWorkMessage : `已交到发布机。已取消 ${deleted.size} 条平台稿，发布机上已删除。`,
+  };
+}
+
 export function deliveryStatusView(row, { lastPullAt = null, downloadBytesPerSecond, now = Date.now() } = {}) {
   const title = deliveryTitle(row.manifest);
   const totalBytes = row.blobs.reduce((n, blob) => n + blob.size, 0);
   const meta = { id: row.id, title, group: row.group, totalBytes, createdAt: row.created_at, updatedAt: row.updated_at, lastPullAt };
   if (row.state === "ingested") {
-    const drafts = row.summary?.drafts?.length;
-    return { ...meta, state: "awaiting_confirmation", label: "等你确认",
-      summary: row.summary ?? null, reason: row.reason ?? null,
-      message: row.summary?.message ?? (drafts == null ? "到了。请在发布机的「今天」页或飞书确认。" : `到了。${drafts} 条等你确认。`) };
+    const summary = row.summary ?? null;
+    const drafts = summary?.drafts?.length;
+    const receivedMessage = summary?.message ?? (drafts == null ? "到了。请在发布机的「今天」页或飞书确认。" : `到了。${drafts} 条等你确认。`);
+    const deleted = (summary?.deleted ?? []).filter(({ deleted }) => deleted === true);
+    const details = deleted.map(({ cut, platform, account }) =>
+      `${[cut, copyLabel(platform), account].filter(Boolean).join(" · ")}：${deletedDraftMessage}`);
+    const message = summary?.workDeleted ? deletedWorkMessage : [receivedMessage, ...details].join("\n");
+    const label = summary?.workDeleted ? "已删除" : deleted.length && !drafts ? "已交到发布机" : "等你确认";
+    return { ...meta, state: "awaiting_confirmation", label,
+      summary, reason: row.reason ?? null, message };
   }
   if (row.state === "failed") {
     if (row.error_code === publisherDeclined.errorCode) {
       const decline = row.reason === deletedDeliveryDeclined.reason ? deletedDeliveryDeclined : publisherDeclined;
-      return { ...meta, state: "failed", label: "没交成", ...decline, message: decline.reason };
+      return { ...meta, state: "failed", label: "没交成", ...decline, message: decline === deletedDeliveryDeclined ? deletedWorkMessage : decline.reason };
     }
     const reason = row.reason ?? "发布机没说原因";
     if (waitsOnPublisher(row.error_code)) {

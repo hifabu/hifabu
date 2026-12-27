@@ -84,7 +84,7 @@ function previewOf({ draftId: id, operation, args, images, email, origin }) {
     destination: origin ?? "https://hifabu.com",
     images: images.map(({ path, name, mediaType }, index) => ({ position: index + 1, path, name, mediaType })),
     notice: removal
-      ? operation === "withdraw" ? "反馈还没排期，或被放回待确认时，可以撤回。撤回会删除原文和截图，不能恢复。" : "删除原文和截图后不能恢复，处理进度仍会保留。"
+      ? operation === "withdraw" ? "撤回会删除原文和截图，不能恢复。" : "删除原文和截图后不能恢复，处理进度仍会保留。"
       : privacy,
     ...(images.length > 0 && { imageNotice: "请检查每张截图里有没有不想给人看的内容。" }),
     nextStep: "请确认这份预览后再发送。",

@@ -10,14 +10,14 @@ import { join, dirname } from "node:path";
 import { open, transitionPublish, emit, enqueue } from "./index.mjs";
 import { validateAdapter } from "./contract.mjs";
 import { AdapterError, toAdapterError } from "./errors.mjs";
-import { recordSnapshot, applyPublishResult, applyPublishError, getPublishRow, publishInputFor, bilibiliLoginEvidence, publishSubmissionLedger, submissionTransaction, submissionRouteFingerprint, SubmissionReservationError, usesSubmissionLedger, INTERNATIONAL_SUBMISSION_PLATFORMS } from "./publish-flow.mjs";
+import { recordSnapshot, applyPublishResult, applyPublishError, getPublishRow, publishInputFor, publishSubmissionLedger, submissionTransaction, submissionRouteFingerprint, SubmissionReservationError, usesSubmissionLedger, INTERNATIONAL_SUBMISSION_PLATFORMS } from "./publish-flow.mjs";
 import { nextCollectAt } from "./collect-plan.mjs";
 import { publishTimeoutMs as configuredPublishTimeoutMs, publishMaxMs as configuredPublishMaxMs } from "./config.mjs";
 import { LOGIN_TRACKED, takeCheckTrigger } from "./scheduler.mjs";
 import { recordLogin } from "./egress.mjs";
 import { computeLoginClock, loginRecords } from "./overview.mjs";
 import { componentBinary } from "./components.mjs";
-import { getAccount, migrateShipinhaoDrafts, recordInternationalExecution, pauseAccount, pauseForPlatformError, postStorageReady, recordAccountHealth } from "./store.mjs";
+import { expireAccountLogin, getAccount, hasAccountLoginEvidence, migrateShipinhaoDrafts, recordInternationalExecution, pauseAccount, pauseForPlatformError, postStorageReady, recordAccountHealth } from "./store.mjs";
 import { XHS_VERIFICATION_MESSAGE, XHS_VERIFICATION_TIMEOUT } from "./events.mjs";
 import { platformLabel } from "./cards.mjs";
 import { loadRouteSalt } from "./route-salt.mjs";
@@ -101,11 +101,13 @@ export async function notifyLogin(accountId, at = Date.now()) {
   }
 }
 
-export async function checkAccount(adapters, accountId, { now = Date.now, queued = false } = {}) {
+export async function checkAccount(adapters, accountId, { now = Date.now, queued = false, automatic = queued } = {}) {
   {
     const byPlatform = new Map(adapters.map((a) => [a.platform, a]));
     let account = open().prepare("SELECT * FROM account WHERE id=?").get(accountId);
     if (!account) throw new Error(`没有这个账号：${accountId}`);
+    const hasLoginEvidence = hasAccountLoginEvidence(account);
+    if (automatic && !hasLoginEvidence) return { skipped: true, reason: "账号还没有登录" };
     const adapter = byPlatform.get(account.platform);
     // 定时暂停（YouTube 配额）到点了：先放开，检查结果才是账号现在真实的状态。
     if (adapter && resumeLapsedPauses(adapter).includes(accountId)) account = open().prepare("SELECT * FROM account WHERE id=?").get(accountId);
@@ -113,15 +115,21 @@ export async function checkAccount(adapters, accountId, { now = Date.now, queued
     const tracked = LOGIN_TRACKED.has(account.platform);
     const why = tracked ? takeCheckTrigger(accountId) : null;
     const wasOk = account.state === "ok";
-    const mark = (patch) => recordAccountHealth(accountId, patch);
+    const markChecked = () => {
+      if (hasLoginEvidence) recordAccountHealth(accountId, { last_checked_at: at });
+    };
 
     if (!adapter?.adapter?.check) {
-      mark({ last_checked_at: at });
+      markChecked();
       return { skipped: true, reason: `${account.platform} 适配器没有 check()`, passive_only: true };
     }
 
     try {
       const health = await adapter.adapter.check({ accountId, ...(account.platform === "bilibili" && { queued }) });
+      if (health?.skipped) {
+        markChecked();
+        return { accountId, state: account.state, detail: health.detail ?? null, skipped: true };
+      }
       const states = ["ok", "expiring", "expired", "banned", "manual"];
       if (!states.includes(health?.state)) {
         throw new Error(`${account.platform} 的 check() 返回了未知状态：${JSON.stringify(health?.state)}`);
@@ -132,12 +140,17 @@ export async function checkAccount(adapters, accountId, { now = Date.now, queued
       const patch = { state: health.state, last_checked_at: at };
       if (health.state === "ok") patch.last_ok_at = at;
       if (Number.isInteger(health.expiresAt)) patch.expires_at = health.expiresAt;
-      recordAccountHealth(accountId, patch, now());
+      if (health.state === "expired") {
+        if (!hasLoginEvidence) return { accountId, state: account.state, detail: health.detail ?? null, skipped: true };
+        expireAccountLogin(accountId, { source: "check", at: now(), checked: true, expected: account });
+      } else {
+        recordAccountHealth(accountId, patch, now());
+      }
       // 从「没登录过 / 掉线」变成正常 = 一次新的登录成功；平时每次检查正常不算。
       if (health.state === "ok" && (!wasOk || account.last_ok_at == null)) await notifyLogin(accountId, at);
       if (tracked && ["ok", "expired"].includes(health.state)) recordLoginCheck(account, health.state, { at, trigger: why.trigger, publishId: why.publishId, wasOk });
 
-      if (health.state !== account.state && ["expiring", "expired", "banned"].includes(health.state)) {
+      if (health.state !== account.state && ["expiring", "banned"].includes(health.state)) {
         emit({
           type: `account.${health.state}`,
           severity: health.state === "expiring" ? "warn" : "critical",
@@ -151,23 +164,14 @@ export async function checkAccount(adapters, accountId, { now = Date.now, queued
       const paused = recordCheckPause(account, err, at);
       const error = paused ? new AdapterError("platform_reject", err.message, { cause: err }) : toAdapterError(err);
       if (error.code === "auth") {
-        mark({ state: "expired", last_checked_at: at });
-        if (tracked) recordLoginCheck(account, "expired", { at, trigger: why.trigger, publishId: why.publishId, wasOk });
-        emit({
-          type: "account.expired",
-          severity: "critical",
-          payload: {
-            accountId, platform: account.platform, handle: account.handle, detail: String(error.message).slice(0, 300),
-            ...bilibiliLoginEvidence(account.platform, "check", error),
-          },
-          dedupeKey: `account:${accountId}:expired:${new Date(at).toISOString().slice(0, 10)}`,
-        });
+        expireAccountLogin(accountId, { source: "check", at: now(), checked: true, expected: account, error });
+        if (tracked && hasLoginEvidence) recordLoginCheck(account, "expired", { at, trigger: why.trigger, publishId: why.publishId, wasOk });
       } else {
-        mark({ last_checked_at: at });
-        if (!paused && account.platform === "bilibili") {
+        markChecked();
+        if (!paused && (account.platform === "bilibili" || error.platformCode)) {
           emit({
             type: "account.check_result", severity: "warn",
-            payload: { accountId, platform: account.platform, source: "check", result: "failed", error_code: error.code, message: error.message },
+            payload: { accountId, platform: account.platform, source: "check", result: "failed", error_code: error.code, ...(error.platformCode && { platform_error: error.platformCode }), message: error.message },
           });
         }
       }
@@ -683,12 +687,7 @@ export function buildHandlers(adapters, {
           if (submission && (savingResult || ((autoRoute || err?.code === "result_unconfirmed") &&
               submission.platformId && submission.recoveryUntil === undefined && adapter.adapter.recoverSubmission))) {
             if (err.cause?.code === "auth") {
-              recordAccountHealth(row.account_id, { state: "expired" });
-              emit({
-                type: "account.expired", severity: "critical", publishId,
-                payload: { accountId: row.account_id, platform: row.platform, handle: row.handle },
-                dedupeKey: `account:${row.account_id}:expired`,
-              });
+              expireAccountLogin(row.account_id, { source: "publish", publishId, expected: acc, error: err.cause });
             }
             throw err;
           }
@@ -705,7 +704,7 @@ export function buildHandlers(adapters, {
           if (recordedSubmission && err?.code !== "result_unconfirmed" && (autoRoute || row.platform === "bilibili")) {
             err = new AdapterError("result_unconfirmed", "平台可能已收到发布请求，请核对发布结果。");
           }
-          const disposition = applyPublishError(publishId, err);
+          const disposition = applyPublishError(publishId, err, { account: acc });
           if (recordedSubmission && disposition.code === "result_unconfirmed") execution?.finishRecorded();
           return disposition;
         };
@@ -768,6 +767,7 @@ export function buildHandlers(adapters, {
       const adapter = adapterFor(publishId);
       if (["api", "web"].includes(adapter.list) && postStorageReady()) return;
       if (adapter.collect === "none") throw new Error(`${adapter.platform} 还没有指标采集`);
+      const account = getAccount(getPublishRow(publishId)?.account_id ?? "");
       try {
         // 旧单条采集只读首屏或一次指标接口。会主动翻页的适配器在每次发请求前自行扣账。
         if (budget && !adapter.adapter.metersCollectPages && !budget.beforePage()) throw budget.deferredError();
@@ -793,15 +793,7 @@ export function buildHandlers(adapters, {
         const paused = row && pauseForPlatformError(row.account_id, adapter.platform, err, "collect");
         const error = paused ? new AdapterError("platform_reject", err.message, { cause: err }) : toAdapterError(err);
         if (error.code === "auth" && row) {
-          recordAccountHealth(row.account_id, { state: "expired" });
-          emit({
-            type: "account.expired", severity: "critical", publishId,
-            payload: {
-              accountId: row.account_id, platform: row.platform, handle: row.handle, error_code: "auth", message: error.message,
-              ...bilibiliLoginEvidence(row.platform, "collect", error),
-            },
-            dedupeKey: `account:${row.account_id}:expired`,
-          });
+          expireAccountLogin(row.account_id, { source: "collect", publishId, expected: account, error });
           throw error;
         }
         emit({
@@ -810,6 +802,7 @@ export function buildHandlers(adapters, {
           publishId,
           payload: {
             platform: adapter.platform, code: error.code, message: String(error.message).slice(0, 300),
+            ...(error.platformCode && { platform_error: error.platformCode }),
             ...(paused ? { error_code: error.code, platform_error: paused.code, pausedUntil: paused.until, accountId: row.account_id } : {}),
           },
           // One card per publish per hour per reason — a flaky selector must not become a stream.

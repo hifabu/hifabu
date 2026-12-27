@@ -856,7 +856,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     const unconfirmed = [];
     for (const account of accounts) {
       try {
-        await checkAccount(adapters, account.id);
+        await checkAccount(adapters, account.id, { automatic: true });
       } catch (err) {
         if (err?.code !== "auth") {
           unconfirmed.push({ platform: account.platform, accountId: account.id, handle: account.handle, reason: `${account.platform} ${account.display_name || store.handleLabel(account.handle)} 发布前检查没能完成（${String(err?.message ?? err).slice(0, 120)}），登录状态未确认` });
@@ -1589,7 +1589,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         list.map((a) => {
           const conflict = store.getIdentityConflict(a.id);
           const clock = overview.loginClockOf(a);
-          const view = { ...withCheckStatus(a), quota: quotaToday(a), ...(clock ? { loginClock: clock } : {}), ...(conflict ? { identityConflict: conflict.message } : {}) };
+          const view = { ...withCheckStatus(a), hasLoginEvidence: store.hasAccountLoginEvidence(a), quota: quotaToday(a), ...(clock ? { loginClock: clock } : {}), ...(conflict ? { identityConflict: conflict.message } : {}) };
           const profile = store.accountProfile(a);
           return profile ? { ...view, avatar_url: profile.avatarUrl } : view;
         });
@@ -1607,7 +1607,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     "account.show": ({ accountId }) => {
       const account = store.getAccount(accountId);
       if (!account) fail(`没有这个账号：${accountId}`, "vk account list");
-      const view = { ...withCheckStatus(account), ...(overview.loginClockOf(account) ? { loginClock: overview.loginClockOf(account) } : {}) };
+      const view = { ...withCheckStatus(account), hasLoginEvidence: store.hasAccountLoginEvidence(account), ...(overview.loginClockOf(account) ? { loginClock: overview.loginClockOf(account) } : {}) };
       return { account: view, ...(view.loginClock ? { loginClock: view.loginClock } : {}) };
     },
 

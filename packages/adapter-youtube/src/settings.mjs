@@ -9,10 +9,11 @@ import { atomicWrite, atomicWriteSync, isWindowsFileBusy, readStateFile, readSta
 //   GOOGLE_TOKEN_BASE（默认 https://oauth2.googleapis.com）、YOUTUBE_ANALYTICS_BASE
 //     —— 开发机测试时指向本地 mock，不连真实服务。
 
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize, sep } from "node:path";
+import { AdapterError } from "../../core/src/errors.mjs";
 import { paths } from "../../core/src/index.mjs";
-import { clearRefreshState, markLogout, withCredentialSave } from "../../core/src/credential-lock.mjs";
+import { clearRefreshState, fingerprint, markLogout, withCredentialSave } from "../../core/src/credential-lock.mjs";
 import { readConfig, updateConfig, writeConfig } from "../../core/src/config.mjs";
 
 export const PLATFORM = "youtube";
@@ -59,15 +60,19 @@ function builtinClientCredentials() {
   return { clientId, clientSecret, source: "builtin" };
 }
 
-function resolveClientCredentials() {
+function configuredClientCredentials() {
   const c = cfg();
   const { YOUTUBE_CLIENT_ID: envId, YOUTUBE_CLIENT_SECRET: envSecret } = process.env;
   const clientId = envId || c.client_id || null;
   const clientSecret = envSecret || c.client_secret || null;
   const idSource = envId ? "env" : c.client_id ? "config" : null;
   const secretSource = envSecret ? "env" : c.client_secret ? "config" : null;
-  const user = { clientId, clientSecret, source: secretSource ?? idSource };
-  if (clientId && clientSecret) return user;
+  return { clientId, clientSecret, source: secretSource ?? idSource };
+}
+
+function resolveClientCredentials() {
+  const user = configuredClientCredentials();
+  if (user.clientId && user.clientSecret) return user;
   // 内置 OAuth 客户端的 id 和 secret 必须成对使用。
   return builtinClientCredentials() ?? user;
 }
@@ -107,21 +112,45 @@ export function useBuiltinClientCredentials() {
   return true;
 }
 
+export const clientFingerprint = ({ clientId, clientSecret, source }) =>
+  fingerprint(JSON.stringify([clientId, clientSecret, source === "builtin"]));
+
+export const legacyClientFingerprint = () => cfg().legacy_client_fingerprint;
+
 /** 写进本机 config.json（文件 0600，writeConfig 保证）。环境变量仍然优先。返回 credentialStatus()，不含 secret。 */
 export function saveClientCredentials({ clientKey, clientSecret } = {}) {
   const id = String(clientKey ?? "").trim();
   const secret = String(clientSecret ?? "").trim();
   if (!id || !secret) throw new Error("client id 和 client secret 都要填");
   if (/\s/.test(id) || /\s/.test(secret)) throw new Error("client id / client secret 里不能有空格或换行：检查是不是复制多了");
-  updateConfig({ youtube: { client_id: id, client_secret: secret } });
+  const old = configuredClientCredentials();
+  const oldFingerprint = old.clientId && old.clientSecret ? clientFingerprint(old) : null;
+  const legacy = legacyClientFingerprint() ?? oldFingerprint;
+  updateConfig({ youtube: {
+    client_id: id, client_secret: secret,
+    ...(legacy && { legacy_client_fingerprint: legacy }),
+  } });
   return credentialStatus();
 }
 
 export const MISSING_CLIENT_HINT = "没有 YouTube 应用凭证：到系统页的账号里点「填应用凭证」，填 Google OAuth 客户端的 client id 和 client secret";
 
+export function applicationCredentialError(platformCode, message) {
+  return Object.assign(new AdapterError("platform_reject", message), { platformCode });
+}
+
+export const MISSING_READ_SCOPE_HINT = "YouTube 授权里缺「查看你的 YouTube 账号」这一项：到系统页重新授权";
+export const missingReadScope = () => applicationCredentialError("youtube_read_scope_missing", MISSING_READ_SCOPE_HINT);
+
 export function requireClientCredentials({ includeSource = false } = {}) {
-  const { clientId, clientSecret, source } = resolveClientCredentials();
-  if (!clientId || !clientSecret) throw new Error(MISSING_CLIENT_HINT);
+  let credentials;
+  try {
+    credentials = resolveClientCredentials();
+  } catch {
+    throw applicationCredentialError("youtube_app_unreadable", "无法读取 YouTube 应用凭证：到系统页核对应用凭证配置");
+  }
+  const { clientId, clientSecret, source } = credentials;
+  if (!clientId || !clientSecret) throw applicationCredentialError("youtube_app_missing", MISSING_CLIENT_HINT);
   return includeSource ? { clientId, clientSecret, source } : { clientId, clientSecret };
 }
 
@@ -137,15 +166,24 @@ export function credentialPath(ref) {
 
 export const credentialRefFor = (accountId) => `youtube/${String(accountId).replace(/[^A-Za-z0-9_-]/g, "_")}.json`;
 
+function parseTokenRecord(text) {
+  const record = JSON.parse(text);
+  if (!record || typeof record !== "object" || Array.isArray(record)) throw new Error("Invalid token record");
+  return record;
+}
+
 function tokenReadError(err) {
+  if (err.code === "ENOENT") return null;
   if (isWindowsFileBusy(err)) throw err;
-  return null;
+  throw Object.assign(new AdapterError("unknown", "暂时无法读取 YouTube 授权记录：请检查发布机凭证文件的读取权限和格式"), {
+    platformCode: "youtube_credentials_unreadable",
+  });
 }
 
 export function readJsonFile(ref) {
   const file = credentialPath(ref);
   try {
-    return JSON.parse(readStateFileSync(file));
+    return parseTokenRecord(readStateFileSync(file));
   } catch (err) {
     return tokenReadError(err);
   }
@@ -154,7 +192,7 @@ export function readJsonFile(ref) {
 export async function readTokensAsync(ref) {
   const file = credentialPath(ref);
   try {
-    return JSON.parse(await readStateFile(file));
+    return parseTokenRecord(await readStateFile(file));
   } catch (err) {
     return tokenReadError(err);
   }
@@ -166,10 +204,18 @@ export function writeJsonFile(ref, data) {
   atomicWriteSync(file, JSON.stringify(data, null, 2) + "\n", { chmodMode: 0o600 });
 }
 
-export async function writeTokensAsync(ref, data) {
+export async function writeTokensAsync(ref, data, { beforeReplace } = {}) {
   const file = credentialPath(ref);
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  await atomicWrite(file, JSON.stringify(data, null, 2) + "\n", { chmodMode: 0o600 });
+  await atomicWrite(file, JSON.stringify(data, null, 2) + "\n", {
+    chmodMode: 0o600,
+    ...(beforeReplace && {
+      replace(staged, destination) {
+        beforeReplace();
+        renameSync(staged, destination);
+      },
+    }),
+  });
 }
 
 export const readTokens = readJsonFile;

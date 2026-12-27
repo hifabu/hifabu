@@ -715,6 +715,7 @@ test("[05] check：正常 / 登录过期 / 被限制 / 需要人工验证，给�
 
 test("[05] 登录过期时账号变「需要重新登录」并发事件（走 core 的 checkAccount）", async () => {
   const s = setup({ faults: { mode: "login" } });
+  db.prepare("UPDATE account SET last_ok_at = created_at WHERE id = ?").run(s.acc);
   const info = validateAdapter(s.adapter, "adapter-douyin");
   const out = await checkAccount([info], s.acc);
   assert.equal(out.state, "expired");
@@ -730,6 +731,7 @@ test("[05] 发布时被踢回登录页 → auth + 截图；core 把账号转需�
   assert.ok(hasShot(err));
 
   const t = setup({ faults: { mode: "login" } });
+  db.prepare("UPDATE account SET last_ok_at = created_at WHERE id = ?").run(t.acc);
   const handlers = buildHandlers([validateAdapter(t.adapter, "adapter-douyin")]);
   const out = await handlers.publish({ id: `run_${t.pub}`, target_id: t.pub });
   assert.equal(out.error, "auth");

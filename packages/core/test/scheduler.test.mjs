@@ -18,12 +18,12 @@ before(() => core.migrate());
 
 beforeEach(() => {
   db().exec("DELETE FROM run; DELETE FROM account; DELETE FROM event;");
-  db().prepare("INSERT INTO account (id, platform, handle, created_at) VALUES ('a1','tiktok','@one',1)").run();
-  db().prepare("INSERT INTO account (id, platform, handle, created_at) VALUES ('a2','bilibili','@two',1)").run();
-  db().prepare("INSERT INTO account (id, platform, handle, is_manual, created_at) VALUES ('a3','tiktok','@manual',1,1)").run();
+  db().prepare("INSERT INTO account (id, platform, handle, last_ok_at, created_at) VALUES ('a1','tiktok','@one',1,1)").run();
+  db().prepare("INSERT INTO account (id, platform, handle, last_ok_at, created_at) VALUES ('a2','bilibili','@two',1,1)").run();
+  db().prepare("INSERT INTO account (id, platform, handle, is_manual, last_ok_at, created_at) VALUES ('a3','tiktok','@manual',1,1,1)").run();
 });
 
-test("an account that has never been probed is due immediately", () => {
+test("an authorized account that has never been probed is due immediately", () => {
   const due = dueAccounts().map((a) => a.id).sort();
   assert.deepEqual(due, ["a1", "a2"], "手动账号不做主动探测");
 });

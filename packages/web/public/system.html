@@ -252,8 +252,7 @@
   // 这时不能猜「已配置」去显示 Connect——点了只会走到「没有应用凭证」的死路。
   const credsUnknown = (a) => Boolean(OFFICIAL[a.platform]) && !credsMissing(a) && typeof platformInfo(a.platform)?.credentials?.configured !== "boolean";
   const connected = (a) => Boolean(a.credential_ref && a.state === "ok");
-  const neverLoggedIn = (a) => a.last_ok_at === null && !a.credential_ref &&
-    (a.state === "expired" || (a.state === "ok" && (a.lastCheckedAt ?? a.last_checked_at) == null));
+  const neverLoggedIn = (a) => a.hasLoginEvidence === false;
   const machineName = () => ui.machine?.name || "发布机";
   const publisherOffline = () => Boolean(ui.machine) && !ui.machine.online;
 

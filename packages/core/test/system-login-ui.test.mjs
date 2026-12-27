@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 import { chromeUnder } from "../../../scripts/ci/test-cleanup.mjs";
 
 const HOME = mkdtempSync(join(tmpdir(), "vk-sys-login-"));
@@ -448,7 +449,7 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
 
     // 「账号曾失败」：平台清单晚一拍还说已配置（真实机上 /api/platforms 出错被吞成空列表就是这一类），
     // 点了 Connect 后端才说缺凭证。页面要当场转成填写表单，不能退回「没登上 + 取消」的死路。
-    db.prepare("UPDATE account SET state='failed' WHERE id=?").run(ytId);
+    db.prepare("UPDATE account SET state='failed', last_ok_at=created_at WHERE id=?").run(ytId);
     youtube.configured = true; // 清单说已配置，掩盖了真实情况
     await tab.goto(`${base}/system?r=yt2#pollms=200`);
     await tab.waitFor(`document.querySelector(${JSON.stringify(row(ytId))})`, [], { timeout: 15e3, what: "账号曾在 failed 状态" });
@@ -486,10 +487,12 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
     youtube.source = "builtin";
     youtube.authorize = true;
     youtube.unverified = true;
-    db.prepare("UPDATE account SET state='expired', last_ok_at=NULL, last_checked_at=NULL WHERE id=?").run(ytId);
+    db.prepare("UPDATE account SET state='ok', last_ok_at=NULL, last_checked_at=created_at - 2 * 86400000 WHERE id=?").run(ytId);
     await tab.goto(`${base}/system?r=ytbuiltin#pollms=200`);
     await watch();
     await waitText(/授权 YouTube/, "接入行展示授权 YouTube");
+    assert.match(await rowText(ytId), /还没登录/);
+    assert.equal(script.seen.some((entry) => entry.cmd === "check" && entry.accountId === ytId), false);
     assert.doesNotMatch(await rowText(ytId), /填应用凭证|client id|secret|Google Cloud/);
     await shot("system-youtube-builtin.png");
     await click(`${row(ytId)} [data-accmenu]`);
@@ -666,6 +669,29 @@ test("系统页：扫码自己走到正常、短信转给发布机且不落痕�
 // ── 静态用例：不需要 Chrome，CI 也跑 ─────────────────────────────────────────
 
 const page = readFileSync(new URL("../../web/public/system.html", import.meta.url), "utf8");
+
+test("ACC-login-alert-01：只有旧检查时间的账号仍显示首次登录或授权入口", () => {
+  const neverLoggedIn = page.match(/^  const neverLoggedIn = [\s\S]+?;/m)[0];
+  const actions = page.match(/^  function accountActions\([\s\S]+?^  }/m)[0];
+  const accountActions = runInNewContext(`${neverLoggedIn}\n${actions}\naccountActions`, {
+    ui: {},
+    credsMissing: () => false,
+    credsUnknown: () => false,
+    publisherOffline: () => false,
+    builtinYouTube: (a) => a.platform === "youtube",
+    esc: (value) => value,
+    B: (attrs, label) => `<button ${attrs}>${label}</button>`,
+  });
+  const account = {
+    id: "fixture", platform: "douyin", state: "ok", last_ok_at: null, credential_ref: null,
+    last_checked_at: 1, lastCheckedAt: 1, hasLoginEvidence: false,
+  };
+  for (const key of ["ok", "unconfirmed"]) {
+    assert.match(accountActions(account, { key }), /data-login="fixture">登录<\/button>/);
+    assert.match(accountActions({ ...account, platform: "youtube" }, { key }), /data-login="fixture">授权 YouTube<\/button>/);
+    assert.equal(accountActions({ ...account, hasLoginEvidence: true }, { key }), "");
+  }
+});
 
 test("ACC-v3-login-01/03/05：页面里三种登录方式、「我登录好了」只在窗口方式、发布机不在线的话术", () => {
   assert.match(page, /login\/qr/);

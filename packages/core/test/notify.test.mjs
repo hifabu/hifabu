@@ -26,7 +26,7 @@ let n = 0;
 
 function seed(platform = "tiktok") {
   const k = ++n;
-  db().prepare("INSERT INTO account (id, platform, handle, created_at) VALUES (?,?,?,?)").run(`a${k}`, platform, `@h${k}`, Date.now());
+  db().prepare("INSERT INTO account (id, platform, handle, last_ok_at, created_at) VALUES (?,?,?,1,?)").run(`a${k}`, platform, `@h${k}`, Date.now());
   db().prepare("INSERT INTO work (id, title, asset_path, created_at) VALUES (?,?,?,?)").run(`w${k}`, `第 ${k} 条`, "/tmp/a.mp4", Date.now());
   db()
     .prepare("INSERT INTO publish (id, work_id, account_id, state, created_at, updated_at) VALUES (?,?,?,'failed',?,?)")
@@ -330,7 +330,7 @@ test("ACC-card-10 发布失败和需要处理卡只带手机能访问的审批�
 
 test("ACC-acctname-06：登录失效事件投递时用当前账号名，旧事件载荷只有内部 handle 也能显示", async () => {
   const group = addGroup({ name: "卡片账号组" });
-  const { id } = addAccount({ groupId: group.id, platform: "xiaohongshu", displayName: "旧名" });
+  const { id } = addAccount({ groupId: group.id, platform: "xiaohongshu", displayName: "旧名", credentialRef: "test/xhs" });
   const { handle } = getAccount(id);
   const adapter = { platform: "xiaohongshu", adapter: { check: async () => ({ state: "expired" }) } };
   await checkAccount([adapter], id);

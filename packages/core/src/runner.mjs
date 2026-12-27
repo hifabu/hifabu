@@ -11,10 +11,10 @@
 import { enqueue, emit, open, newId, transitionPublish, WAITING_FOR_QUOTA_RESET } from "./index.mjs";
 import { AdapterError, ERROR_CODES } from "./errors.mjs";
 import { pausedAccountIds } from "./egress.mjs";
-import { collectBudgetDay, collectUsage, getCollectBudget, matchesInternationalExecution, recordInternationalExecution, nextCollectBudgetWindow, pauseForPlatformError, postStorageReady, recordAccountHealth, recordCollectSession, reserveCollectDetail, reserveCollectPage, reserveListSession, refundCollectSession, releaseListPage } from "./store.mjs";
+import { collectBudgetDay, collectUsage, getCollectBudget, matchesInternationalExecution, recordInternationalExecution, nextCollectBudgetWindow, pauseForPlatformError, postStorageReady, expireAccountLogin, getAccount, hasAccountLoginEvidence, recordCollectSession, reserveCollectDetail, reserveCollectPage, reserveListSession, refundCollectSession, releaseListPage } from "./store.mjs";
 import { collectQuotaBlock, collectWindow, dailyCollectDetails, dailyCollectPages, dailyListSessions, isListKind, isListRejection, isScheduledList, LIST_HEAD_INTERVAL_MS, LIST_MANUAL } from "./collect-plan.mjs";
 import { listCheckedToday } from "./scheduler.mjs";
-import { applyPublishError, bilibiliLoginEvidence, getPublishRow, INTERNATIONAL_SUBMISSION_PLATFORMS, publishSubmissionLedger, submissionTransaction, usesSubmissionLedger } from "./publish-flow.mjs";
+import { applyPublishError, getPublishRow, INTERNATIONAL_SUBMISSION_PLATFORMS, publishSubmissionLedger, submissionTransaction, usesSubmissionLedger } from "./publish-flow.mjs";
 
 export const BACKOFF_MS = [60_000, 5 * 60_000, 30 * 60_000];
 export const MAX_ATTEMPTS = 3;
@@ -148,6 +148,7 @@ export function createRunner({
         const { id, kind, account_id: accountId, platform, target_type: targetType, run_after: runAfter } = candidate;
         let skip;
         if (managedList(candidate) && (!accountId || candidate.removed_at != null || candidate.is_manual)) skip = "账号已移除或停止自动操作";
+        else if (isScheduledList(targetType) && !hasAccountLoginEvidence(getAccount(accountId))) skip = "账号还没有登录";
         else if (isListKind(kind) && accountId && listSpent(platform, accountId, at)) {
           skip = collectQuotaBlock(platform, kind, collectUsage(accountId, collectBudgetDay(platform, at)));
         } else if (isScheduledList(targetType)) {
@@ -264,6 +265,7 @@ export function createRunner({
       payload: {
         runId: run.id, kind: run.kind, target: run.target_id, attempts, error: message,
         error_code: error?.code ?? "unknown", message,
+        ...(error?.platformCode && { platform_error: error.platformCode }),
         ...(paused ? { accountId: paused.accountId, pausedUntil: paused.until, platform_error: paused.code } : {}),
         ...(error?.evidence ? { evidence: error.evidence } : {}),
       },
@@ -417,28 +419,21 @@ export function createRunner({
         if (tracked) recordInternationalExecution(db().prepare("SELECT * FROM run WHERE id=?").get(run.id));
       });
     };
+    const listAccount = run.lane && isListKind(run.kind) ? getAccount(run.lane) : null;
     active.set(run.id, { beat: beat(run, tracked, lease), collecting: isCollection(run.kind) });
     try {
       await handler(run, collectionBudget(run), lease ? { stillCurrent: owned, finishRecorded } : undefined);
       finishOwned(null);
     } catch (err) {
       if (run.lane && isListKind(run.kind)) {
-        const account = db().prepare("SELECT platform, handle FROM account WHERE id=?").get(run.lane);
+        const account = listAccount;
         const paused = account && pauseForPlatformError(run.lane, account.platform, err, run.kind, now());
         if (paused) {
           giveUp(run, new AdapterError("platform_reject", paused.reason, { cause: err, evidence: err.evidence }), paused.reason, run.attempts + 1, paused);
           return;
         }
         if (account && err?.code === "auth") {
-          recordAccountHealth(run.lane, { state: "expired", last_checked_at: now() });
-          emit({
-            type: "account.expired", severity: "critical",
-            payload: {
-              accountId: run.lane, ...account, error_code: "auth", message: err.message,
-              ...bilibiliLoginEvidence(account.platform, "collect", err),
-            },
-            dedupeKey: `account:${run.lane}:expired`,
-          });
+          expireAccountLogin(run.lane, { source: "list", at: now(), checked: true, expected: account, error: err });
         }
       }
       finishOwned(err);

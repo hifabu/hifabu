@@ -282,6 +282,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     const patternParts = parts.map((part, index) => {
       if (index % 2 === 0) return escapeRegExp(part);
       if (part === "what") return platform === "douyin" ? "(成片|封面)" : "(成片)";
+      if (part === "set.files.length") return "([0-9]+)";
       return "([\\s\\S]*?)";
     });
     const firstPrivateField = fields.findIndex((field) => Object.hasOwn(redact, field));
@@ -295,6 +296,10 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     for (const rule of assetInvalidTemplates) {
       if (rule.platform && rule.platform !== p.platform) continue;
       const values = rule.pattern.exec(message);
+      if (!values && message.length === 500) {
+        const prefix = rule.pathPrefix?.exec(message)?.[0];
+        if (prefix) return { rule, prefix };
+      }
       if (!values) continue;
       const publishId = rule.fields.indexOf("publishId");
       if (publishId !== -1 && values[publishId + 1] !== p.id) continue;
@@ -306,19 +311,13 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   function assetInvalidReason(p, message) {
     const match = matchAssetInvalid(p, message);
     if (match) {
-      const { rule, values } = match;
+      const { rule, values, prefix } = match;
+      if (prefix) return prefix + rule.redact[rule.fields[rule.firstPrivateField]];
       return rule.parts.map((part, index) => {
         if (index % 2 === 0) return part;
         const value = values[(index + 1) / 2];
         return value === "（路径为空）" ? value : rule.redact[part] ?? value;
       }).join("");
-    }
-    if (message.length === 500) {
-      for (const rule of assetInvalidTemplates) {
-        if (rule.platform && rule.platform !== p.platform) continue;
-        const prefix = rule.pathPrefix?.exec(message)?.[0];
-        if (prefix) return prefix + rule.redact[rule.fields[rule.firstPrivateField]];
-      }
     }
     return message;
   }
@@ -344,9 +343,12 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       reason = reason.replace(new RegExp(`(?<![\\w-])${code}(?![\\w-])`, "gi"), "");
     }
     return reason
-      .replace(/https?:\/\/[^\s<>"'，。；：！？、（）]+/gi, (url) => url.split(/[?#]/, 1)[0])
-      .replace(/(["'`])(?:file:\/\/|[a-z]:[\\/]|\\\\|\.{1,2}[\\/]|~?[\\/])[^\r\n]*?\1/gi, "文件")
-      .replace(/(?<![\w:/])(?:file:\/\/|[a-z]:[\\/]|\\\\|\.{1,2}[\\/]|~?\/)[^\s<>"'`，。；：！？、（）()[\]]+/gi, "文件")
+      // 带引号的路径也可能是路径列表的第一项，保留列表后的句子。
+      .replace(/(["'`])(?:file:\/\/|[a-z]:[\\/]|\\\\|\.{1,2}[\\/]|~?[\\/])[^\r\n]*?\1(?:、(?:[a-z]:[\\/]|\\\\|\/)[^\r\n]*?、(?:[\p{L}\p{N}_.-]+[\\/])+[\p{L}\p{N}_.-]+\.\w+(?=。))?/giu, "文件")
+      // 已知文案在上面保留固定后缀。其它绝对路径一直隐藏到消息结尾。
+      .replace(/https?:\/\/[^\s<>"'，。；：！？、（）]+|(?<![\w/\\])(?:file:\/\/|[a-z]:[\\/]|\\\\|~?\/(?=\S|$))[\s\S]*/gi,
+        (value) => /^https?:\/\//i.test(value) ? value.split(/[?#]/, 1)[0] : "文件")
+      .replace(/(?<![\w:/])\.{1,2}[\\/][^\s<>"'`，。；：！？、（）()[\]]+/gi, "文件")
       .replace(/(?<![\p{L}\p{N}_.:/\\-])(?:[\p{L}\p{N}_.-]+[\\/])+[\p{L}\p{N}_.-]+\.\w+/gu, "文件")
       .replace(/\b(?:ERR_[A-Z_0-9]+|ENOENT|EACCES|EPERM|EEXIST|EISDIR|ENOTDIR|ETIMEDOUT|ECONNRESET|ECONNREFUSED)\b/g, "")
       .replace(/\[\s*\]|\(\s*\)|（\s*）/g, "")

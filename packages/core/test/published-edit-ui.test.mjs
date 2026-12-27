@@ -172,7 +172,17 @@ test("ACC-fail-row-01 行上展示两行以内的失败原因，经过保留全�
   const unsupportedPath = join(dir, "Folder With Spaces.txt");
   writeFileSync(unsupportedPath, "");
   const formatError = recordedAssetError(() => requireMedia(unsupportedPath, "成片", [".mp4", ".mov"]));
+  const unclassifiedPaths = [
+    "/Users/demo/My Folder/Final Video.mp4",
+    "/Users/demo/私人 素材（原片）/版本：复核 (二).mp4",
+    "C:\\Users\\demo\\私人 素材（原片）\\版本：复核 (二).mp4",
+    "/Users/demo/片段、参考/介绍.mp4。最后一版/成片.mp4",
+  ];
   const publishes = [
+    ...unclassifiedPaths.map((path, index) => ({
+      id: "unclassified-path-" + index, platform: "youtube", state: "failed",
+      error: { code: "unknown", message: "读取素材失败：" + path },
+    })),
     { id: "invalid", platform: "bilibili", state: "failed", error: {
       code: "asset_invalid",
       message: "[asset_invalid] 素材读不到 ENOENT：'/Users/demo/my clip.mp4'、C:\\素材\\视频.mp4、exports/cut.mp4。请检查 https://example.invalid/help/index.html?token=local#debug <提示>",
@@ -192,6 +202,12 @@ test("ACC-fail-row-01 行上展示两行以内的失败原因，经过保留全�
       error: { code: "timeout", message: "这支成片的失败原因" } },
   ];
   const { main, click } = await openPage("work", { "/api/works/w1": failedWork(publishes) });
+  for (const [index] of unclassifiedPaths.entries()) {
+    const row = platformRow(main.innerHTML, "unclassified-path-" + index);
+    assert.match(row, /failure-reason">读取素材失败：文件<\/p>/);
+    assert.match(row, /平台上可能已经有了，先去看一眼/);
+    assert.doesNotMatch(row, /再试一次/);
+  }
   const invalid = platformRow(main.innerHTML, "invalid");
   assert.match(invalid, /素材读不到.*https:\/\/example\.invalid\/help\/index\.html &lt;提示&gt;/);
   assert.doesNotMatch(invalid, /asset_invalid|ENOENT|\/Users|视频\.mp4|exports\/|token=local|#debug|出了问题/);
@@ -210,6 +226,7 @@ test("ACC-fail-row-01 行上展示两行以内的失败原因，经过保留全�
   const history = main.innerHTML.split('<details class="panel hist" id="history" open>')[1];
   assert.ok(history?.includes(long));
   assert.ok(history?.includes(spacedPath));
+  for (const path of unclassifiedPaths) assert.ok(history?.includes(path));
   assert.ok(history?.includes(unsupportedPath));
   assert.match(platformRow(main.innerHTML, "covered"), /已用另一支发/);
   assert.doesNotMatch(platformRow(main.innerHTML, "covered"), /这支成片的失败原因|平台上可能已经有了/);
@@ -300,10 +317,10 @@ test("ACC-fail-row-02 每个 asset_invalid 来源都必须有分类", () => {
 
 test("ACC-fail-row-01/02 所有素材错误按投稿阶段展示下一步，已知路径字段完整隐藏", async () => {
   const paths = [
-    "/tmp/私人素材/Folder With Spaces.txt",
-    "/tmp/私人素材/原片（第二版）(改版).mp4",
-    "/tmp/私人素材/版本：复核.mp4",
-    String.raw`C:\私人素材\带 空格（成片）：复核.mp4`,
+    "/tmp/私人素材/短片.mp4",
+    "/tmp/私人素材/长文件夹 Folder With Spaces/原片（第二版）版本：复核 (改版).mp4",
+    "C:\\私人素材\\长文件夹 Folder With Spaces\\原片（第二版）版本：复核 (改版).mp4",
+    "/tmp/私人素材/" + "隐私目录 Folder With Spaces/".repeat(30) + "原片 ".repeat(180) + ".mp4",
   ];
   const fileFields = new Set(["path", "asset", 'asset ?? "素材"', 'file || "（路径为空）"']);
   const filenameFields = new Set(["basename(asset)", "basename(String(bad))"]);
@@ -332,45 +349,53 @@ test("ACC-fail-row-01/02 所有素材错误按投稿阶段展示下一步，已�
     'bad.join(" ")': "#",
     '[...ALLOWED_PUNCT].join(" ")': "， 。",
     visibility: "invalid_visibility",
-    text: "file_format_check_failed",
-    reason: "invalidFile",
     id: "video1",
   };
-  const cases = assetInvalidRules.flatMap(([platform, disposition, template], ruleIndex) => {
+  const cases = assetInvalidRules.flatMap(([platform, disposition, template, redact = {}], ruleIndex) => {
     const retry = !requiresCheck.has(template);
     assert.equal(disposition, retry ? "before-submission" : "check-platform", template);
     return paths.map((path, pathIndex) => {
       const id = `asset-${ruleIndex}-${pathIndex}`;
       const filename = path.split(/[\\/]/).at(-1);
-      const message = template.replace(/\$\{([^{}]+)\}/g, (_, field) => {
+      const fullMessage = template.replace(/\$\{([^{}]+)\}/g, (_, field) => {
         if (field === "publishId") return id;
         if (fileFields.has(field)) return path;
         if (filenameFields.has(field)) return filename;
+        if (Object.hasOwn(redact, field)) return path;
         return values[field] ?? "12";
       });
+      // 没有路径或诊断字段的文案使用原样，模拟内核保存时的 500 字上限。
+      const message = fullMessage.slice(0, 500);
+      if (pathIndex === paths.length - 1 && Object.keys(redact).length) {
+        assert.equal(message.length, 500, template);
+      }
       return { id, platform: platform ?? "douyin", state: "failed",
-        error: { code: "asset_invalid", message }, retry, filename };
-    }).filter(({ error }, index) => index === 0 || error.message.includes(paths[index].split(/[\\/]/).at(-1)));
+        error: { code: "asset_invalid", message }, retry, path };
+    });
   });
-  const truncated = {
-    id: "truncated", platform: "xiaohongshu", state: "failed",
-    error: { code: "asset_invalid", message: ("图文笔记至少要 1 张图片：/tmp/私人素材/" + "Folder With Spaces".repeat(50)).slice(0, 500) },
-    retry: false, filename: "Folder With Spaces",
-  };
-  cases.push(truncated,
+  const truncated = ("视频作品只能放一个视频文件：" + paths.at(-1) + " 里有 2 个文件").slice(0, 500);
+  cases.push(
     { id: "unknown-asset", platform: "douyin", state: "failed",
       error: { code: "asset_invalid", message: "新的错误记录；没有开浏览器" }, retry: false },
+    { id: "unknown-truncated", platform: "xiaohongshu", state: "failed",
+      error: { code: "asset_invalid", message: ("新素材错误：" + paths.at(-1)).slice(0, 500) }, retry: false },
+    { id: "wrong-platform", platform: "youtube", state: "failed",
+      error: { code: "asset_invalid", message: truncated }, retry: false },
+    { id: "unconfirmed-truncated", platform: "xiaohongshu", state: "failed",
+      error: { code: "result_unconfirmed", message: truncated }, retry: false },
     { id: "has-link", platform: "bilibili", state: "failed", url: platformUrl,
       error: { code: "asset_invalid", message: "找不到 B 站投稿成片" }, retry: false });
 
   const { main, requests } = await openPage("work", { "/api/works/w1": failedWork(cases) });
-  for (const { id, error, retry, filename } of cases) {
+  for (const { id, error, retry, path } of cases) {
     const row = platformRow(main.innerHTML, id);
     assert.ok(row.includes(retry ? "平台上没有这条，可以再试" : "平台上可能已经有了，先去看一眼"), error.message);
     assert.equal(row.includes(`data-retry="${id}">再试一次`), retry, error.message);
     assert.equal(row.includes("去平台核对"), !retry, error.message);
-    assert.doesNotMatch(row, /asset_invalid|私人素材|\/tmp\/|file_format_check_failed|invalidFile/, error.message);
-    if (filename) assert.ok(!row.includes(filename), error.message);
+    assert.doesNotMatch(row, /asset_invalid|私人素材|\/tmp\/|隐私目录|Folder With Spaces|原片|C:\\/, error.message);
+    for (const part of (path ?? "").split(/[\\/]/).filter(Boolean)) {
+      assert.ok(!row.includes(part), error.message);
+    }
   }
   assert.ok(requests.every(({ method }) => method === "GET"));
 });

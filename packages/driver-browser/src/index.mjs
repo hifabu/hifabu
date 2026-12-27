@@ -355,8 +355,8 @@ async function probeVersion(port, expectedSocket = null, timeout = 1500) {
 
 const up = async (port) => (await probeVersion(port)) === "ok";
 
-async function localBrowserDebuggerUrl(port) {
-  const response = await fetch(`${base(port)}/json/version`, { signal: AbortSignal.timeout(1500), redirect: "error" });
+async function localBrowserDebuggerUrl(port, signal = AbortSignal.timeout(1500)) {
+  const response = await fetch(`${base(port)}/json/version`, { signal, redirect: "error" });
   if (!response.ok) {
     await response.body?.cancel();
     throw new Error("Chrome 调试端口没有响应 CDP");
@@ -1003,12 +1003,12 @@ async function browserSocket(port) {
   return connectBrowserSocket(await localBrowserDebuggerUrl(port));
 }
 
-async function connectBrowserSocket(webSocketDebuggerUrl, timeout = 5000) {
+async function connectBrowserSocket(webSocketDebuggerUrl, timeout = 5000, timeoutError) {
   const ws = new WebSocket(webSocketDebuggerUrl);
   try {
     await new Promise((resolveOpen, rejectOpen) => {
-      const failed = () => rejectOpen(new Error("连不上 Chrome 浏览器目标"));
-      const timer = setTimeout(failed, timeout);
+      const failed = (error = new Error("连不上 Chrome 浏览器目标")) => rejectOpen(error);
+      const timer = setTimeout(() => failed(timeoutError?.()), timeout);
       timer.unref?.();
       ws.onopen = () => {
         clearTimeout(timer);
@@ -1156,12 +1156,38 @@ function scheduleIdleClose(instance, delay = Math.min(idleCloseMs(), instance.id
   instance.idleTimer.unref?.();
 }
 
+function backgroundResponseTimeout(cause = new Error("创建后台 tab 超时")) {
+  return new Error("Chrome 没有及时响应，无法创建后台标签页", { cause });
+}
+
 async function createBackgroundTarget(port) {
-  const ws = await browserSocket(port);
+  const deadline = performance.now() + 10e3;
+  let lastTimeout;
+  const remaining = () => {
+    const ms = Math.floor(deadline - performance.now());
+    if (ms <= 0) throw backgroundResponseTimeout(lastTimeout);
+    return ms;
+  };
+
+  let debuggerUrl;
+  for (;;) {
+    const signal = AbortSignal.timeout(Math.min(1500, remaining()));
+    try {
+      debuggerUrl = await localBrowserDebuggerUrl(port, signal);
+      break;
+    } catch (error) {
+      // HTTP 响应体读取也可能随请求一起中止。连接拒绝和无效的 CDP 响应直接交给调用方。
+      if (!signal.aborted || (error !== signal.reason && error?.name !== "AbortError")) throw error;
+      lastTimeout = error;
+    }
+  }
+  const ws = await connectBrowserSocket(debuggerUrl, remaining(),
+    () => backgroundResponseTimeout(new Error("连不上 Chrome 浏览器目标")));
   try {
+    const timeout = remaining();
     const { targetId } = await new Promise((resolveTarget, rejectTarget) => {
       const disconnect = () => rejectTarget(new Error("创建后台 tab 时 Chrome 连接已断开"));
-      const timer = setTimeout(() => rejectTarget(new Error("创建后台 tab 超时")), 10e3);
+      const timer = setTimeout(() => rejectTarget(backgroundResponseTimeout()), timeout);
       ws.onclose = ws.onerror = () => {
         clearTimeout(timer);
         disconnect();
@@ -1173,7 +1199,13 @@ async function createBackgroundTarget(port) {
         if (response.error) rejectTarget(new Error(`创建后台 tab 失败：${response.error.message}`));
         else resolveTarget(response.result);
       };
-      ws.send(JSON.stringify({ id: 1, method: "Target.createTarget", params: { url: "about:blank", background: true } }));
+      // 命令发送后可能已经建页，即使没收到响应也不能重发。
+      try {
+        ws.send(JSON.stringify({ id: 1, method: "Target.createTarget", params: { url: "about:blank", background: true } }));
+      } catch (error) {
+        clearTimeout(timer);
+        rejectTarget(error);
+      }
     });
     return { id: targetId, webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/${targetId}` };
   } finally {

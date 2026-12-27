@@ -1,10 +1,12 @@
-// 驱动测试只覆盖纯函数与参数校验：不启动 Chrome、不联网。
+// 驱动测试覆盖纯函数、参数校验和本机假 CDP：不启动真实 Chrome、不访问外网。
 // 真实浏览器行为（点击、上传、shadow DOM）由人工环境里的契约测试兜底。
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 
 // 必须在 import 之前指好状态目录，否则 PROFILE/PORT 会落在真实 HOME 下。
 const HOME = mkdtempSync(join(tmpdir(), "vk-driver-"));
@@ -141,4 +143,89 @@ test("ACC-win-01: browserReady accepts an explicit Chrome path and reports a mis
   assert.match(driver.browserReady(), /HIFABU_CHROME_BIN/);
   writeFileSync(configured, "");
   assert.equal(driver.browserReady(), null);
+});
+
+test("ACC-douyin-data-01 后台开页首次取调试地址超时后恢复，只创建一个标签页", async (t) => {
+  const log = join(HOME, "background-cdp.jsonl");
+  process.env.HIFABU_CHROME_BIN = fileURLToPath(new URL("./fixtures/fake-chrome.mjs", import.meta.url));
+  process.env.FAKE_CHROME_CDP_LOG = log;
+  t.after(async () => {
+    await driver.closeAllAccounts();
+    delete process.env.HIFABU_CHROME_BIN;
+    delete process.env.FAKE_CHROME_CDP_LOG;
+  });
+
+  const accountId = "acc_background_slow";
+  const fetch = globalThis.fetch;
+  let fault;
+  let requests;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (fault && String(url).endsWith("/json/version")) {
+      requests++;
+      const response = await fault(options.signal);
+      if (response) return response;
+    }
+    return fetch(url, options);
+  });
+  async function openWithFault(inject) {
+    requests = 0;
+    try {
+      return await driver.openAccount({
+        accountId,
+        background: true,
+        onOpenStage(stage) {
+          if (stage === "page") fault = inject;
+        },
+      });
+    } finally {
+      fault = null;
+    }
+  }
+
+  let tab;
+  await assert.doesNotReject(async () => {
+    tab = await openWithFault(async (signal) => {
+      if (requests === 1) await delay(2000, undefined, { signal }).catch(() => signal.throwIfAborted());
+    });
+  });
+  assert.equal(requests, 2);
+  await tab.close();
+
+  const refused = new TypeError("fetch failed", { cause: Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }) });
+  for (const [inject, error] of [
+    [() => { throw refused; }, refused],
+    [() => new Response(null, { status: 404 }), /Chrome 调试端口没有响应 CDP/],
+    [() => Response.json({ webSocketDebuggerUrl: "ws://192.0.2.1/devtools/browser/x" }), /Chrome 没有返回本机浏览器调试地址/],
+  ]) {
+    await assert.rejects(openWithFault(inject), error);
+    assert.equal(requests, 1);
+  }
+
+  // 推进单调时钟让第二次取地址耗尽同一份预算，不用等满 10 秒。
+  let now = performance.now();
+  const start = now;
+  let timeoutCause;
+  t.mock.method(performance, "now", () => now);
+  await assert.rejects(openWithFault(async (signal) => {
+    await delay(2000, undefined, { signal }).catch(() => {
+      now = start + (requests === 1 ? 9000 : 10000);
+      timeoutCause = signal.reason;
+      signal.throwIfAborted();
+    });
+  }), (error) => {
+    assert.match(error.message, /Chrome 没有及时响应/);
+    assert.equal(timeoutCause.name, "TimeoutError");
+    assert.equal(error.cause, timeoutCause);
+    return true;
+  });
+  assert.equal(requests, 2);
+
+  now = start;
+  await assert.rejects(openWithFault(() => { now = start + 10000; }), /Chrome 没有及时响应/);
+  assert.equal(requests, 1);
+
+  const commands = readFileSync(log, "utf8").trim().split("\n").map(JSON.parse);
+  assert.deepEqual(commands.filter(({ method }) => method === "Target.createTarget"), [
+    { target: "/devtools/browser/x", method: "Target.createTarget", params: { url: "about:blank", background: true } },
+  ]);
 });

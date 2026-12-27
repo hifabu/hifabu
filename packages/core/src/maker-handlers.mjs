@@ -516,7 +516,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, di
         const known = direct && details || Array.isArray(details?.accepts) || details?.lastPullAt != null;
         if (!supported) {
           warnings.push(known
-            ? { code: "publish_times_unsupported", message: "发布机版本旧，不会按你定的时间排" }
+            ? { code: "publish_times_unsupported", message: "发布机版本旧，不会按你定的时间排。到发布机的系统页点「现在更新」" }
             : { code: "publish_times_unknown", message: "暂时无法确认发布机是否支持指定时间" });
         }
         if (target) {

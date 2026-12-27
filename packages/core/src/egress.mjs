@@ -328,7 +328,21 @@ export const setPageText = (fn) => {
 };
 
 const probeDiagnostics = new WeakMap();
-const probeFailure = ({ key, label, echo }, code, error) => ({ key, label, echo, ip: null, error, code });
+const probeErrors = new Map([
+  ["egress_browser_unavailable", "查位置用的浏览器暂时无法启动，请稍后再试。"],
+  ["egress_echo_unavailable", "无法从回显地址确认位置，请稍后再试。"],
+  ["egress_backup_disagrees", "两个备用查询得出了不同的国家，暂时无法确定位置。"],
+  ["egress_no_geo", "本机没有可用的位置库，暂时查不到出口位置。"],
+  ["egress_geo_unreadable", "本机的位置库暂时无法查询，请稍后再试。"],
+  ["egress_no_country", "本机的位置库里查不到这个出口的位置。"],
+]);
+const legacyProbeCodes = new Map([
+  ["browser_window_open", "egress_browser_unavailable"],
+  ["egress_echo_bad", "egress_echo_unavailable"],
+  ["network_unreachable", "egress_echo_unavailable"],
+]);
+const probeErrorText = (code) => probeErrors.get(legacyProbeCodes.get(code) ?? code) ?? "暂时查不到出口位置，请稍后再试。";
+const probeFailure = ({ key, label, echo }, code) => ({ key, label, echo, ip: null, error: probeErrorText(code), code });
 
 async function readEcho(getText, url, line, deadline) {
   const timeout = Math.floor(Math.min(5000, deadline - performance.now()));
@@ -363,13 +377,13 @@ async function probeLine(line, geo, getText, roundDeadline, diagnostic) {
       return { key: line.key, label: line.label, echo, ...location };
     } catch (err) {
       diagnostic(line.key, "geo_lookup", err, echo);
-      return probeFailure(line, "egress_geo_unreadable", "本机的位置库暂时无法查询，请稍后再试。");
+      return probeFailure(line, "egress_geo_unreadable");
     }
   };
   const primary = await attempt(line.echo);
   if (primary) {
     if (primary.error || primary.countryCode) return primary;
-    return { ...primary, code: "egress_no_country", error: "本机的位置库里查不到这个出口的位置。" };
+    return { ...primary, code: "egress_no_country", error: probeErrorText("egress_no_country") };
   }
   const backups = [];
   for (const echo of line.backups ?? []) backups.push(await attempt(echo));
@@ -378,9 +392,9 @@ async function probeLine(line, geo, getText, roundDeadline, diagnostic) {
   if (first?.countryCode && second?.countryCode === first.countryCode) return first;
   if (first?.countryCode && second?.countryCode) {
     diagnostic(line.key, "country_mismatch", new Error(`备用回显国家不一致：${first.countryCode} / ${second.countryCode}`));
-    return probeFailure(line, "egress_backup_disagrees", "两个备用查询得出了不同的国家，暂时无法确定位置。");
+    return probeFailure(line, "egress_backup_disagrees");
   }
-  return probeFailure(line, "egress_echo_unavailable", "无法从回显地址确认位置，请稍后再试。");
+  return probeFailure(line, "egress_echo_unavailable");
 }
 
 /** 只让 Chrome 请求回显。每条线路 15 秒，整轮为浏览器启动和关闭各留一段时间。 */
@@ -396,7 +410,7 @@ export async function probeEgress({ geo = loadGeoDb(), lines = LINES, getText, n
   };
   if (!geo.city && !geo.asn) {
     diagnostic(null, "geo", new Error(geo.errors?.join("；") || "本机没有可用的离线位置库文件"));
-    result.lines = lines.map((line) => probeFailure(line, "egress_no_geo", "本机没有可用的位置库，暂时查不到出口位置。"));
+    result.lines = lines.map((line) => probeFailure(line, "egress_no_geo"));
     return result;
   }
   let browser;
@@ -407,7 +421,7 @@ export async function probeEgress({ geo = loadGeoDb(), lines = LINES, getText, n
       getText = (url, _line, timeout) => browser.getText(url, timeout);
     } catch (err) {
       diagnostic(null, "browser_start", err);
-      result.lines = lines.map((line) => probeFailure(line, "egress_browser_unavailable", "查位置用的浏览器暂时无法启动，请稍后再试。"));
+      result.lines = lines.map((line) => probeFailure(line, "egress_browser_unavailable"));
       return result;
     }
   }
@@ -487,7 +501,7 @@ export function judge({ accounts, state, baselines, waits = {}, holds = {} }) {
       note = "还没有探测过出口位置";
     } else if (!line || line.error) {
       status = "unknown";
-      note = line?.error ?? "这条线路还没探测过";
+      note = line?.error ? probeErrorText(line.code) : "这条线路还没探测过";
     } else if (!now) {
       status = "unknown";
       note = "查不到出口国家";
@@ -743,7 +757,11 @@ export function view({ groupId = null, accountId = null, line = null } = {}) {
   const accounts = judge({ accounts: activeAccounts(groupId), ...snapshot });
   const paused = accounts.filter((a) => a.paused);
   const confirmationTargets = pausedRows(paused, { accountId, line });
-  const lines = (state?.lines ?? []).map((l) => ({ ...l, place: placeText(l) }));
+  const lines = (state?.lines ?? []).map((l) => ({
+    ...l,
+    ...(l.error ? { error: probeErrorText(l.code) } : {}),
+    place: placeText(l),
+  }));
   const notes = paused.some((a) => a.locationUnknown) ? [HOLD_UNKNOWN_NOTE] : [];
   const geoNote = geoDbNote(geo, { paused: paused.length > 0 });
   if (geoNote) notes.push(geoNote);

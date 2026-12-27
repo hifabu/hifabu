@@ -162,6 +162,31 @@ test("ACC-v3-egress-04 两条线路出口不一样：系统页数据两条都有
   assert.equal(egress.view().split, false);
 });
 
+test("ACC-egress-probe-03 读取旧探测记录时按错误码显示人话，保留历史记录", () => {
+  const status = createCoreHandlers({ adapters: [], log() {} })["egress.status"];
+  const oldError = "探测不到出口位置：这个账号的浏览器窗口还开着，请关掉它再试（C:\\private\\profile，exit code 21）";
+  const cases = [
+    ["browser_window_open", "查位置用的浏览器暂时无法启动，请稍后再试。"],
+    ["egress_echo_bad", "无法从回显地址确认位置，请稍后再试。"],
+    ["future_error_code", "暂时查不到出口位置，请稍后再试。"],
+    [undefined, "暂时查不到出口位置，请稍后再试。"],
+  ];
+  core.emit({ type: "egress.probe_failed", payload: { message: oldError } });
+  for (const [code, expected] of cases) {
+    const failed = { key: "cn", label: "国内平台看到", ip: null, error: oldError, ...(code ? { code } : {}) };
+    store.setEgress({ at: Date.now(), lines: [failed] });
+    const view = status({ group: "g1" });
+    assert.equal(view.lines[0].error, expected);
+    assert.equal(view.lines[0].code, code);
+    assert.ok(view.notes.includes(`国内平台看到：${expected}`));
+    assert.equal(view.accounts.find((account) => account.accountId === "xhs").note, expected);
+    assert.doesNotMatch(JSON.stringify(view), /关掉它|private|exit code/);
+    assert.deepEqual(store.getEgress().lines, [failed]);
+  }
+  const event = core.open().prepare("SELECT payload_json FROM event WHERE type='egress.probe_failed'").get();
+  assert.equal(JSON.parse(event.payload_json).message, oldError);
+});
+
 test("ACC-v3-egress-01 IP 库下载：成功换新库；失败沿用旧库并写明原因，留事件", async () => {
   const dir = mkdtempSync(join(tmpdir(), "vk-geo-"));
   const now = Date.UTC(2026, 10, 21);

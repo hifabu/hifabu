@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -240,6 +240,16 @@ const greenChecks = {
 };
 
 async function mockAgentctlEnv(t, routes, env = {}) {
+  const state = await mkdtemp(join(tmpdir(), "agentctl-flow-"));
+  t.after(() => rm(state, { recursive: true, force: true }));
+  const records = join(state, "issue-flow");
+  await mkdir(records);
+  for (const issue of routes.get("issues") ?? []) {
+    if (!issue.labels.some((label) => ["s:doing", "s:review", "s:accept", "s:changes"].includes(label))) continue;
+    await writeFile(join(records, `${issue.number}.json`), JSON.stringify({
+      version: 1, baseline: { ids: issueAccIds(issue.body) },
+    }));
+  }
   const server = createServer(async (req, res) => {
     const path = new URL(req.url, "http://localhost").pathname.replace(/^\/repos\/example\/versekit\//, "");
     const route = routes.get(req.method === "GET" ? path : `${req.method} ${path}`);
@@ -262,6 +272,8 @@ async function mockAgentctlEnv(t, routes, env = {}) {
     GIT_CONFIG_VALUE_0: "https://github.com/example/versekit.git",
     GH_TOKEN: "fixture",
     AGENTCTL_API_BASE: `http://127.0.0.1:${server.address().port}`,
+    FLOW_STATE_DIR: state,
+    FLOW_LOCK: join(state, "orca-flow.lock"),
     GIT_ALLOW_PROTOCOL: "file",
     ...env,
   };
@@ -386,7 +398,8 @@ test("ACC-harness-verdict-04：已判定的 head 不复派，坏判定告警，�
     { body: bareFailVerdict.replace(bareFailHead, verdictHead), eligible: true },
     { body: invalidVerdict.replace(bareFailHead, verdictHead), eligible: true },
     { body: `意见：等验收结果。\nhead_sha: ${bareFailHead}`, eligible: true },
-    { body: missingHead, voided: true, eligible: true },
+    { body: missingHead, voided: true },
+    { body: missingHead, voided: true, recorded: true, eligible: true },
   ];
   const issues = cases.map((_, i) => ({ number: 99990 + i, title: "验收回归", labels: ["s:review"], body: "ACC-harness-verdict-04" }));
   const pulls = issues.map(({ number }) => ({ number: number + 100, body: `Closes #${number}`, head: { sha: bareFailHead } }));
@@ -400,6 +413,14 @@ test("ACC-harness-verdict-04：已判定的 head 不复派，坏判定告警，�
     ["issues", issues], ["pulls", pulls],
     ...pulls.map(({ number }, i) => [`issues/${number}/comments`, comments[i]]),
   ]));
+  for (const [index, item] of cases.entries()) {
+    if (!item.recorded) continue;
+    const issue = issues[index];
+    await writeFile(join(env.FLOW_STATE_DIR, "issue-flow", `${issue.number}.json`), JSON.stringify({
+      version: 1, baseline: { ids: issueAccIds(issue.body) },
+      voids: [{ pull: pulls[index].number, comment: String(issue.number) }],
+    }));
+  }
   const cwd = fileURLToPath(new URL("../../../", import.meta.url));
   const args = ["bin/agentctl.mjs", "claim", "--role", "acceptance", "--dry-run", "--json"];
   const { stdout } = await runChild(process.execPath, args, { env, cwd, timeout: 10_000 });
@@ -635,23 +656,26 @@ test("作废的 FAIL：不再是最新判定，也不计返工轮次", async () 
   // listComments 的顺序：新的在前。
   const comments = [voidOf(40, 30), fail(30, 3), fail(20, 2), { id: 15, body: "随便聊聊" }, fail(10, 1)];
 
-  assert.deepEqual([...voidedCommentIds(comments)], ["30"]);
-  assert.equal(latestVerdict(comments).commentId, 20, "被作废的那条不能再当最新判定");
-  assert.equal(latestFail(comments).commentId, 20);
-  assert.equal(latestFail(comments).body, fail(20, 2).body, "返工任务书仍拿到旧 item 格式的 FAIL 原文");
-  assert.equal(effectiveFailCount(comments), 2, "环境原因的 FAIL 不计轮次");
+  const voided = voidedCommentIds({ voids: [{ pull: 101, comment: "30" }, { pull: 102, comment: "20" }] }, 101);
+  assert.deepEqual([...voided], ["30"]);
+  assert.equal(latestVerdict(comments, voided).commentId, 20, "被作废的那条不能再当最新判定");
+  assert.equal(latestFail(comments, voided).commentId, 20);
+  assert.equal(latestFail(comments, voided).body, fail(20, 2).body, "返工任务书仍拿到旧 item 格式的 FAIL 原文");
+  assert.equal(effectiveFailCount(comments, voided), 2, "环境原因的 FAIL 不计轮次");
+  assert.equal(latestVerdict(comments).commentId, 30, "单有评论不作废");
+  assert.equal(effectiveFailCount(comments), 3);
 
   // 没有作废评论时行为不变。
   const plain = [fail(30, 3), fail(20, 2), fail(10, 1)];
   assert.equal(latestVerdict(plain).commentId, 30);
   assert.equal(effectiveFailCount(plain), 3);
 
-  // 只有带标记的评论才能作废：正文里随手写一行 voids: 不算。
+  // 正文里随手写一行 voids: 不算。
   const fake = [{ id: 41, body: "voids: 30" }, fail(30, 3)];
   assert.equal(latestVerdict(fake).commentId, 30);
 
   // 全部作废 = 没有判定（等重新验收），而不是回退到更早的结论之外的猜测。
-  assert.equal(latestVerdict([voidOf(11, 10), fail(10, 1)]), null);
+  assert.equal(latestVerdict([voidOf(11, 10), fail(10, 1)], new Set(["10"])), null);
 });
 
 test("ACC-harness-void-01/03：只识别同一 head 上最新且已正式作废的 FAIL", async () => {
@@ -661,10 +685,12 @@ test("ACC-harness-void-01/03：只识别同一 head 上最新且已正式作废�
   const voidComment = { id: 40, body: "<!-- agent-verdict-void -->\nvoids: 30" };
   const otherHead = { id: 50, body: "verdict: FAIL\nhead_sha: bbbbbbb" };
   const newerPass = { id: 51, body: `verdict: PASS\nhead_sha: ${head}` };
-  assert.equal(latestVoidedFailId([otherHead, voidComment, fail], head), "30");
-  assert.equal(latestVoidedFailId([voidComment, fail], head.toUpperCase()), "30");
-  assert.equal(latestVoidedFailId([newerPass, voidComment, fail], head), null);
-  assert.equal(latestVoidedFailId([voidComment, fail], "b".repeat(40)), null);
+  const voided = new Set(["30"]);
+  assert.equal(latestVoidedFailId([otherHead, voidComment, fail], head, voided), "30");
+  assert.equal(latestVoidedFailId([voidComment, fail], head.toUpperCase(), voided), "30");
+  assert.equal(latestVoidedFailId([newerPass, voidComment, fail], head, voided), null);
+  assert.equal(latestVoidedFailId([voidComment, fail], "b".repeat(40), voided), null);
+  assert.equal(latestVoidedFailId([voidComment, fail], head), null);
   assert.equal(latestVoidedFailId([{ id: 41, body: "voids: 30" }, fail], head), null);
 });
 
@@ -819,4 +845,22 @@ test("六问小节认 ADR-0005 §13 / ACC-arch-09 标题（ACC-harness-arch-answ
   assert.equal(hasArchitectureAnswers("## 六问\n" + items), true);
   assert.equal(hasArchitectureAnswers("## ACC-arch-09\n1. a\n2. b"), false);
   assert.equal(hasArchitectureAnswers("## 其他\n" + items), false);
+});
+
+test("ACC-harness-orca-29：首次口径基线写不进去时不触碰认领状态", async (t) => {
+  const issue = { ...queuedIssue(50), labels: ["s:ready"] };
+  const writes = [];
+  const route = new Map([
+    ["issues", [issue]], ["pulls", []], ["issues/50", issue],
+    ["DELETE issues/50/labels/s%3Aready", () => { writes.push("delete"); return []; }],
+    ["POST issues/50/labels", () => { writes.push("add"); return []; }],
+  ]);
+  const env = await mockAgentctlEnv(t, route);
+  const records = join(env.FLOW_STATE_DIR, "issue-flow");
+  await rm(records, { recursive: true });
+  await writeFile(records, "not a directory");
+  const script = fileURLToPath(new URL("../../../bin/agentctl.mjs", import.meta.url));
+  await assert.rejects(runChild(process.execPath, [script, "claim", "--role", "engineer", "--json"], { env, timeout: 10_000 }), /EEXIST|ENOTDIR/);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(issue.labels, ["s:ready"]);
 });

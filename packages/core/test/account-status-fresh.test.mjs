@@ -46,6 +46,22 @@ test("account.list 返回上次检查时间与展示状态", () => {
   assert.equal(row.displayState, "unconfirmed");
 });
 
+test("ACC-login-alert-01 账号列表和详情区分旧失败探测与成功登录证据", () => {
+  const handlers = createCoreHandlers({ adapters: [] });
+  const group = handlers["group.add"]({ name: "旧检查记录" });
+  const { id } = handlers["account.add"]({ platform: "douyin", name: "只有旧检查", group: group.name });
+  const stale = Date.now() - 2 * CHECK_STALE_AFTER_MS;
+  store.recordAccountHealth(id, { last_checked_at: stale });
+  const fromList = () => handlers["account.list"]({ group: group.name }).accounts.find((a) => a.id === id);
+  const fromDetail = () => handlers["account.show"]({ accountId: id }).account;
+  assert.equal(fromList().lastCheckedAt, stale);
+  assert.equal(fromList().hasLoginEvidence, false);
+  assert.equal(fromDetail().hasLoginEvidence, false);
+  store.recordPlatformUid(id, "previously-verified-id");
+  assert.equal(fromList().hasLoginEvidence, true);
+  assert.equal(fromDetail().hasLoginEvidence, true);
+});
+
 function adapterWith(check) {
   return { platform: "xiaohongshu", adapter: { platform: "xiaohongshu", check } };
 }
@@ -53,7 +69,7 @@ function adapterWith(check) {
 test("发布创建时真实检查：掉线直接拦下，不写 work / publish", async () => {
   const h = createCoreHandlers({ adapters: [adapterWith(async () => ({ state: "expired" }))] });
   const g = h["group.add"]({ name: "FRESH 掉线" });
-  h["account.add"]({ platform: "xiaohongshu", name: "@fresh-dead", group: g.name });
+  h["account.add"]({ platform: "xiaohongshu", name: "@fresh-dead", group: g.name, credentialRef: "test/session.json" });
   const before = count("SELECT COUNT(*) n FROM publish");
   await assert.rejects(async () => h["publish.create"]({ asset, to: ["xiaohongshu"], group: g.name }), /掉线.*重新登录|重新登录/);
   assert.equal(count("SELECT COUNT(*) n FROM publish"), before, "拦在创建阶段，没有落队列");
@@ -62,7 +78,7 @@ test("发布创建时真实检查：掉线直接拦下，不写 work / publish",
 test("发布创建时检查通过 → 正常创建，并刷新 last_checked_at", async () => {
   const h = createCoreHandlers({ adapters: [adapterWith(async () => ({ state: "ok" }))] });
   const g = h["group.add"]({ name: "FRESH 正常" });
-  const id = h["account.add"]({ platform: "xiaohongshu", name: "@fresh-ok", group: g.name }).id;
+  const id = h["account.add"]({ platform: "xiaohongshu", name: "@fresh-ok", group: g.name, credentialRef: "test/session.json" }).id;
   const created = await h["publish.create"]({ asset, to: ["xiaohongshu"], group: g.name });
   assert.equal(created.publishes.length, 1);
   assert.ok(store.getAccount(id).last_checked_at > 0);
@@ -70,10 +86,10 @@ test("发布创建时检查通过 → 正常创建，并刷新 last_checked_at",
 
 test("检查本身出错（非登录问题）不当成掉线：放行并标注未确认", async () => {
   const h = createCoreHandlers({
-    adapters: [adapterWith(async () => { throw new AdapterError("network", "连不上创作平台"); })],
+    adapters: [adapterWith(async () => { throw new AdapterError("network_unreachable", "连不上创作平台"); })],
   });
   const g = h["group.add"]({ name: "FRESH 网络" });
-  h["account.add"]({ platform: "xiaohongshu", name: "@fresh-net", group: g.name });
+  h["account.add"]({ platform: "xiaohongshu", name: "@fresh-net", group: g.name, credentialRef: "test/session.json" });
   const created = await h["publish.create"]({ asset, to: ["xiaohongshu"], group: g.name });
   assert.equal(created.publishes.length, 1);
   assert.equal(created.unconfirmed.length, 1);
@@ -84,7 +100,23 @@ test("检查返回 auth 错误 → 账号被标为 expired 并拦下", async () 
     adapters: [adapterWith(async () => { throw new AdapterError("auth", "登录已过期"); })],
   });
   const g = h["group.add"]({ name: "FRESH auth" });
-  const id = h["account.add"]({ platform: "xiaohongshu", name: "@fresh-auth", group: g.name }).id;
+  const id = h["account.add"]({ platform: "xiaohongshu", name: "@fresh-auth", group: g.name, credentialRef: "test/session.json" }).id;
   await assert.rejects(async () => h["publish.create"]({ asset, to: ["xiaohongshu"], group: g.name }), /重新登录/);
   assert.equal(store.getAccount(id).state, "expired");
+});
+
+test("ACC-login-alert-01 发布创建前跳过从未登录的账号检查", async () => {
+  let probes = 0;
+  const h = createCoreHandlers({ adapters: [adapterWith(async () => {
+    probes++;
+    return { state: "expired" };
+  })] });
+  const g = h["group.add"]({ name: "FRESH 尚未登录" });
+  const { id } = h["account.add"]({ platform: "xiaohongshu", name: "@first-login", group: g.name });
+  const created = await h["publish.create"]({ asset, to: ["xiaohongshu"], group: g.name });
+  assert.equal(created.publishes.length, 1);
+  assert.equal(store.getAccount(id).state, "ok");
+  assert.equal(store.getAccount(id).last_checked_at, null);
+  assert.equal(probes, 0, "新账号还未登录，不应访问平台");
+  assert.equal(db().prepare("SELECT COUNT(*) n FROM event WHERE type='account.expired' AND json_extract(payload_json, '$.accountId')=?").get(id).n, 0);
 });

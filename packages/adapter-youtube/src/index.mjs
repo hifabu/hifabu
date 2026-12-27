@@ -29,12 +29,12 @@ import { AdapterError } from "../../core/src/errors.mjs";
 import { publishSubmissionLedger, resolvePublishCopy } from "../../core/src/publish-flow.mjs";
 import { youtubeVisibilityOf } from "../../core/src/store.mjs";
 import { callApi, classifyError, QuotaExceededError, readJson, requestJson, backoffBaseMs } from "./api.mjs";
-import { connect, ensureAccessToken, hasReadScope, hasScope, MISSING_READ_SCOPE_HINT } from "./auth.mjs";
+import { connect, ensureAccessToken, hasReadScope, hasScope, missingReadScope, readWithRefresh } from "./auth.mjs";
 import { mp4Info, shortsVerdict } from "./mp4.mjs";
 import { proxiedFetch } from "./proxy.mjs";
 import * as quota from "./quota.mjs";
 import {
-  PLATFORM, SCOPE_ANALYTICS, SCOPE_MANAGE, MISSING_CLIENT_HINT, analyticsBase, apiBase, clientCredentials, credentialStatus, defaultCategoryId,
+  PLATFORM, SCOPE_ANALYTICS, SCOPE_MANAGE, MISSING_CLIENT_HINT, analyticsBase, apiBase, clientCredentials, credentialStatus, defaultCategoryId, requireClientCredentials,
   builtinOptions, saveClientCredentials, clearTokens, useBuiltinClientCredentials, usesBuiltinToken,
 } from "./settings.mjs";
 
@@ -240,7 +240,7 @@ async function startSession({ token, resource, size, type, signal }) {
     },
     { signal },
   );
-  if (!res.ok) throw classifyError(res.status, body);
+  if (!res.ok) throw classifyError(res.status, body, { accountRead: false });
   const location = res.headers.get("location");
   if (!location) throw new AdapterError("unknown", "YouTube 没有返回上传地址（Location）：稍后重试");
   return location;
@@ -256,7 +256,7 @@ async function queryOffset({ session, token, size, signal }) {
   const body = await readJson(res);
   if (res.status === 200 || res.status === 201) return { video: body };
   if (res.status === 404) throw new AdapterError("unknown", "YouTube 上传会话已过期：重试会重新开始上传");
-  throw classifyError(res.status, body);
+  throw classifyError(res.status, body, { accountRead: false });
 }
 
 /**
@@ -291,7 +291,7 @@ async function uploadChunks({ file, session, token, size, type, plan, signal, on
       if (res.status >= 500 || res.status === 429) failure = new AdapterError("unknown", `上传时 HTTP ${res.status}`);
       else if (res.status === 404) throw new AdapterError("unknown", "YouTube 上传会话已过期：重试会重新开始上传");
       else {
-        const error = classifyError(res.status, json);
+        const error = classifyError(res.status, json, { accountRead: false });
         if ([400, 401, 403, 413, 415].includes(res.status) && json?.error?.code) {
           error.uploadRejected = true;
         }
@@ -380,7 +380,7 @@ async function publish({ publishId, asset, copy: givenCopy = null, covers: selec
   if (recorded) throw recorded;
   if (!type) throw new AdapterError("asset_invalid", `YouTube 不收这种文件（${extname(asset) || "没有扩展名"}）：换成 mp4 / mov / webm 再发`);
 
-  const { clientKey: clientId, source } = credentialStatus();
+  const { clientId, source } = requireClientCredentials({ includeSource: true });
   const builtin = source === "builtin";
   const project = { clientId, accountId: row.account_id, builtin };
   const guard = (err) => withPause(err, project);
@@ -390,9 +390,10 @@ async function publish({ publishId, asset, copy: givenCopy = null, covers: selec
     throw new AdapterError("platform_reject", `YouTube 今天的接口配额用完了：这个项目暂停到 ${quota.ptLabel(pausedTo)}配额重置，这条没有发；到点后到今天页重试`);
   }
   onStep?.("检查 YouTube 授权");
-  const { token, record } = await ensureAccessToken(row.credential_ref, { signal });
+  let authorization = await ensureAccessToken(row.credential_ref, { signal });
+  let { token, record } = authorization;
   // 回读核实要读视频状态，没有这个权限就别上传：传完才发现读不了，只会留下一个没法核实的视频。
-  if (!hasReadScope(record)) throw new AdapterError("auth", MISSING_READ_SCOPE_HINT);
+  if (!hasReadScope(record)) throw missingReadScope();
   const canManage = hasScope(record, SCOPE_MANAGE);
 
   // 内置项目跨安装共享额度，以 YouTube 返回的结果为准。
@@ -443,9 +444,15 @@ async function publish({ publishId, asset, copy: givenCopy = null, covers: selec
   if (!id || !submissions.setPlatformId(publishId, reservation, id)) throw unconfirmed();
 
   onStep?.("回读核实");
+  const read = async (path, query) => {
+    const result = await readData(row.credential_ref, authorization, path, { query, signal, clientId });
+    authorization = result.authorization;
+    token = authorization.token;
+    return result.data;
+  };
   let item;
   try {
-    item = await readBack({ token, id, signal, clientId, guard });
+    item = await readBack({ read, id, signal, guard });
   } catch (error) {
     throw error.code === "result_unconfirmed" ? error : unconfirmed(error);
   }
@@ -476,7 +483,7 @@ async function publish({ publishId, asset, copy: givenCopy = null, covers: selec
   };
   if (thumbnail) await tryStep("缩略图", () => setThumbnail({ token, id, file: thumbnail, signal, clientId }), "封面没设上：");
   if (canManage && captions) await tryStep("字幕", () => addCaptions({ token, id, captions, signal, clientId }));
-  if (canManage && playlist) await tryStep("播放列表", () => addToPlaylist({ token, id, playlist, signal, clientId, notes }));
+  if (canManage && playlist) await tryStep("播放列表", () => addToPlaylist({ token: () => token, id, playlist, signal, clientId, notes, read }));
   if (verdict.reason && !verdict.short && info.height && info.width && info.height >= info.width) notes.push(verdict.reason);
 
   const forced = verdictReadback.notice;
@@ -496,11 +503,11 @@ async function recoverSubmission({ publishId, accountId, signal }) {
   const submission = submissions.read(publishId);
   const id = submission?.platformId;
   if (!id) return { status: "unknown" };
+  const { clientId } = requireClientCredentials();
   const { token } = await ensureAccessToken(credentialRefOf(accountId), { signal });
   const data = await callApi("/videos", { token, query: { part: "snippet,status", id }, signal,
-    sleep: () => { throw unconfirmed(); },
+    sleep: () => { throw unconfirmed(); }, beforeRequest: () => quota.spend(clientId, "list"),
   });
-  quota.spend(credentialStatus().clientKey, "list");
   const item = data.items?.find((video) => video.id === id);
   if (!item?.status) return { status: "unknown" };
   const { uploadStatus } = item.status;
@@ -525,14 +532,13 @@ async function recoverSubmission({ publishId, accountId, signal }) {
   } };
 }
 
-async function readBack({ token, id, signal, clientId, guard }) {
+async function readBack({ read, id, signal, guard }) {
   // 刚上传完偶尔读不到：退避读几次。仍读不到不是「没发」（视频多半在），是「结果待确认」，绝不重传。
   let lastError;
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
-      const data = await callApi("/videos", { token, query: { part: "snippet,status", id }, signal });
+      const data = await read("/videos", { part: "snippet,status", id });
       lastError = null;
-      quota.spend(clientId, "list");
       const item = data.items?.find((v) => v.id === id);
       if (item) return item;
     } catch (err) {
@@ -555,7 +561,7 @@ async function setThumbnail({ token, id, file, signal, clientId }) {
   const type = IMAGE_TYPES[extname(file).toLowerCase()];
   if (!type) throw new Error("封面只收 png / jpg");
   const { res, body } = await requestJson(`${apiBase()}/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(id)}`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": type }, body: readFileSync(file) }, { signal });
-  if (!res.ok) throw classifyError(res.status, body);
+  if (!res.ok) throw classifyError(res.status, body, { accountRead: false });
   quota.spend(clientId, "thumbnail");
 }
 
@@ -568,15 +574,14 @@ async function addCaptions({ token, id, captions, signal, clientId }) {
     Buffer.from(`\r\n--${boundary}--`),
   ]);
   const r = await requestJson(`${apiBase()}/upload/youtube/v3/captions?uploadType=multipart&part=snippet`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": `multipart/related; boundary=${boundary}` }, body }, { signal });
-  if (!r.res.ok) throw classifyError(r.res.status, r.body);
+  if (!r.res.ok) throw classifyError(r.res.status, r.body, { accountRead: false });
   quota.spend(clientId, "captions");
 }
 
-async function addToPlaylist({ token, id, playlist, signal, clientId, notes }) {
+async function addToPlaylist({ token, id, playlist, signal, clientId, notes, read }) {
   let playlistId = playlist.id;
   if (!playlistId) {
-    const lists = await callApi("/playlists", { token, query: { part: "snippet", mine: "true", maxResults: "50" }, signal });
-    quota.spend(clientId, "list");
+    const lists = await read("/playlists", { part: "snippet", mine: "true", maxResults: "50" });
     playlistId = lists.items?.find((p) => p.snippet?.title === playlist.name)?.id;
     // 找不到就不新建：新建的是公开播放列表，不该由发布动作顺手做。只记下来。
     if (!playlistId) {
@@ -584,41 +589,53 @@ async function addToPlaylist({ token, id, playlist, signal, clientId, notes }) {
       return;
     }
   }
-  await callApi("/playlistItems", { method: "POST", token, query: { part: "snippet" }, json: { snippet: { playlistId, resourceId: { kind: "youtube#video", videoId: id } } }, signal });
+  await callApi("/playlistItems", { method: "POST", token: token(), query: { part: "snippet" }, json: { snippet: { playlistId, resourceId: { kind: "youtube#video", videoId: id } } }, signal });
   quota.spend(clientId, "playlistItem");
 }
 
 // ------------------------------------------------------------------ 登录态
 
-async function check({ accountId } = {}) {
-  // 应用凭证被删掉/还没填时，续期和探测都做不了：先说「缺应用凭证」，不拿一个 unknown 或网络错误糊弄过去。
-  if (!credentialStatus().configured) return { state: "expired", detail: MISSING_CLIENT_HINT };
-  const { clientId } = clientCredentials();
-  const { token, record } = await ensureAccessToken(credentialRefOf(accountId));
-  if (!hasReadScope(record)) return { state: "expired", detail: MISSING_READ_SCOPE_HINT };
-  // 配额用完时不再探测（探测也要花 1 单位）；token 能续期已经说明授权还在。
-  if (!quota.pausedUntil(clientId)) {
-    await callApi("/channels", { token, query: { part: "id", mine: "true" } }); // 401 → auth，core 据此转「需要重新登录」
-    quota.spend(clientId, "list");
+function readData(credentialRef, authorization, path, { clientId, query, base = apiBase() + "/youtube/v3", signal }) {
+  const timeout = AbortSignal.timeout(30_000);
+  const probeSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const beforeRequest = () => quota.spend(clientId, "list");
+  return readWithRefresh(credentialRef, authorization,
+    (token) => callApi(path, { token, query, base, signal: probeSignal, beforeRequest }), { signal: probeSignal });
+}
+
+async function check({ accountId, signal } = {}) {
+  const { clientId } = requireClientCredentials();
+  const until = quota.pausedUntil(clientId);
+  if (until) return { skipped: true, detail: `YouTube 接口配额在 ${quota.ptLabel(until)}重置，届时再检查登录` };
+  const credentialRef = credentialRefOf(accountId);
+  const probeSignal = signal ?? AbortSignal.timeout(30_000);
+  const authorization = await ensureAccessToken(credentialRef, { signal: probeSignal });
+  const result = await readData(credentialRef, authorization, "/channels", {
+    clientId, query: { part: "id", mine: "true" }, signal: probeSignal,
+  });
+  if (!result.authorization.loginStillCurrent()) {
+    return { skipped: true, detail: "YouTube 授权在检查期间已更新，请重新检查" };
   }
   return { state: "ok" };
 }
 
 // ------------------------------------------------------------------ 采集
 
-async function collect({ publishId } = {}) {
+async function collect({ publishId, signal } = {}) {
   const row = loadRow(publishId);
   if (!row.external_id) throw new AdapterError("unknown", "这条还没有 YouTube 视频 id，没法采集");
-  const { clientKey: clientId, source } = credentialStatus();
-  const { token, record } = await ensureAccessToken(row.credential_ref);
-  let data;
+  const { clientId, source } = requireClientCredentials({ includeSource: true });
+  const collectSignal = signal ?? AbortSignal.timeout(30_000);
+  const authorization = await ensureAccessToken(row.credential_ref, { signal: collectSignal });
+  let result;
   try {
-    data = await callApi("/videos", { token, query: { part: "statistics", id: row.external_id } });
+    result = await readData(row.credential_ref, authorization, "/videos", {
+      clientId, query: { part: "statistics", id: row.external_id }, signal: collectSignal,
+    });
   } catch (err) {
     throw withPause(err, { clientId, accountId: row.account_id, builtin: source === "builtin" });
   }
-  quota.spend(clientId, "list");
-  const stats = data.items?.[0]?.statistics;
+  const stats = result.data.items?.[0]?.statistics;
   if (!stats) throw new AdapterError("unknown", `读不到视频 ${row.external_id} 的数据：它可能被删除，或还是私享；到 YouTube Studio 核对`);
   const metrics = {};
   const put = (key, v) => { if (v != null && Number.isFinite(Number(v))) metrics[key] = Number(v); };
@@ -628,13 +645,12 @@ async function collect({ publishId } = {}) {
   put("fav", stats.favoriteCount);
   // 内置应用只申请 Data API 权限。根据令牌实际授予的权限判断能否查询观看时长。
   // Analytics 查询失败（权限被收回、接口没开）也保留已取到的播放等指标。
-  if (hasScope(record, SCOPE_ANALYTICS)) {
+  if (hasScope(result.authorization.record, SCOPE_ANALYTICS)) {
     try {
       const start = new Date(row.published_at ?? Date.now()).toISOString().slice(0, 10);
       const end = new Date().toISOString().slice(0, 10);
-      const rep = await callApi("/v2/reports", {
-        base: analyticsBase(),
-        token,
+      const { data: rep } = await readData(row.credential_ref, result.authorization, "/v2/reports", {
+        base: analyticsBase(), clientId, signal: collectSignal,
         query: { ids: "channel==MINE", startDate: start, endDate: end, metrics: "estimatedMinutesWatched,averageViewDuration", filters: `video==${row.external_id}` },
       });
       const r = rep.rows?.[0];
@@ -642,7 +658,8 @@ async function collect({ publishId } = {}) {
         put("watch_minutes", r[0]);
         put("avg_view_seconds", r[1]);
       }
-    } catch {
+    } catch (error) {
+      if (error.code === "auth") throw error;
       /* 观看时长是锦上添花 */
     }
   }
@@ -662,12 +679,10 @@ const HISTORY_POSTS = 300;
  * 列表用的单次请求：不走 requestJson 的退避重试，一次请求对应账本里的一次扣账，
  * HTTP 412 / 429 直接按风控上报。
  */
-async function listRequest(path, query, { token, clientId, signal }) {
-  const url = new URL(`${apiBase()}/youtube/v3${path}`);
-  for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v);
-  const timeout = AbortSignal.timeout(30_000);
-  const res = await proxiedFetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
-  quota.spend(clientId, "list"); // 被拒的请求也占 YouTube 配额
+async function listRequest(url, { token, clientId, signal }) {
+  signal.throwIfAborted();
+  quota.spend(clientId, "list"); // 每一次实际发出的请求都记账，包括被拒的请求。
+  const res = await proxiedFetch(url, { headers: { Authorization: `Bearer ${token}` }, signal });
   const body = await readJson(res);
   if ([412, 429].includes(res.status)) {
     const err = new AdapterError("platform_reject", `YouTube 要求停止请求（HTTP ${res.status}）：已停止采集，账号暂停三天`);
@@ -733,7 +748,7 @@ const knownVideoIds = (accountId, now) =>
  */
 async function list({ accountId, since, pageBudget = 30, deadline, shouldYield, beforePage, onPage, signal } = {}) {
   const credentialRef = credentialRefOf(accountId);
-  const { clientKey: clientId, source } = credentialStatus();
+  const { clientId, source } = requireClientCredentials({ includeSource: true });
   const builtin = source === "builtin";
   const posts = [];
   let pages = 0;
@@ -748,12 +763,19 @@ async function list({ accountId, since, pageBudget = 30, deadline, shouldYield, 
     throw err;
   };
   assertQuota();
-  const { token, record } = await ensureAccessToken(credentialRef, { signal });
-  if (!hasReadScope(record)) throw new AdapterError("auth", MISSING_READ_SCOPE_HINT);
+  let authorization = await ensureAccessToken(credentialRef, { signal });
+  if (!hasReadScope(authorization.record)) throw missingReadScope();
 
   const request = async (path, query) => {
     try {
-      return await listRequest(path, query, { token, clientId, signal });
+      const url = new URL(`${apiBase()}/youtube/v3${path}`);
+      for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v);
+      const timeout = AbortSignal.timeout(30_000);
+      const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      const result = await readWithRefresh(credentialRef, authorization,
+        (token) => listRequest(url, { token, clientId, signal: requestSignal }), { signal: requestSignal });
+      authorization = result.authorization;
+      return result.data;
     } catch (err) {
       if (signal?.aborted) throw new AdapterError("timeout", "YouTube 作品列表采集已到时限", { cause: err });
       throw withPause(err, { clientId, accountId, builtin });

@@ -38,7 +38,7 @@ beforeEach(() => {
 });
 
 function account(id, platform = "bilibili", group = null) {
-  open().prepare("INSERT INTO account (id, platform, handle, group_id, created_at) VALUES (?, ?, ?, ?, ?)").run(id, platform, id, group, at);
+  open().prepare("INSERT INTO account (id, platform, handle, group_id, last_ok_at, created_at) VALUES (?, ?, ?, ?, 1, ?)").run(id, platform, id, group, at);
 }
 
 function publish(id, accountId, publishedAt, state = "published") {
@@ -210,7 +210,7 @@ test("ACC-data-02 零页只重试一次，次日仍排；登录过期沿用发�
   sweep();
   await runner.tick();
   assert.equal(jobs("list").at(-1).attempts, 1);
-  assert.equal(open().prepare("SELECT dedupe_key FROM event WHERE type='account.expired'").get().dedupe_key, "account:cn:expired");
+  assert.equal(open().prepare("SELECT json_extract(payload_json, '$.source') AS source FROM event WHERE type='account.expired'").get().source, "list");
   assert.equal(handlers["collect.status"]({}).accounts[0].state, "expired");
   at += DAY;
   assert.deepEqual(sweep(), []);

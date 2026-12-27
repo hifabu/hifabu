@@ -9,7 +9,7 @@
 
 import { open, enqueue, newId } from "./index.mjs";
 import { readConfig } from "./config.mjs";
-import { collectBudgetDay, nextCollectBudgetWindow, postStorageReady } from "./store.mjs";
+import { collectBudgetDay, nextCollectBudgetWindow, postStorageReady, hasAccountLoginEvidence, getAccount } from "./store.mjs";
 import { collectWindow, dailyListSessions, DAILY_MS, LIST_DAILY, LIST_DEEP, LIST_HEAD, LIST_HEAD_INTERVAL_MS, listHeadTimes } from "./collect-plan.mjs";
 
 export const CHECK_INTERVAL_MS = 6 * 3600e3;
@@ -73,9 +73,9 @@ export const takeCheckTrigger = (accountId) => {
 /** 把要查登录的账号排进队列。过期的不排（已经知道要重新扫码了，再开页面只会多一次打扰）。 */
 export function queueLoginChecks({ trigger, accountIds = null, extra = {}, now = Date.now() } = {}) {
   const rows = open()
-    .prepare(`SELECT id, platform, state, last_checked_at, last_collected_at FROM account WHERE removed_at IS NULL AND is_manual = 0 AND platform IN (${marks()})`)
+    .prepare(`SELECT * FROM account WHERE removed_at IS NULL AND is_manual = 0 AND platform IN (${marks()})`)
     .all(...trackedList())
-    .filter((a) => a.state !== "expired" && (!accountIds || accountIds.includes(a.id)) && (trigger !== "daily" || !listCheckedToday(a, now)));
+    .filter((a) => hasAccountLoginEvidence(a) && a.state !== "expired" && (!accountIds || accountIds.includes(a.id)) && (trigger !== "daily" || !listCheckedToday(a, now)));
   for (const a of rows) {
     noteCheckTrigger(a.id, trigger, extra);
     enqueue({ kind: "check", targetType: "account", targetId: a.id, lane: a.id, priority: 250 });
@@ -95,7 +95,7 @@ function prePublishCandidates(now) {
         ORDER BY p.scheduled_at`,
     )
     .all(...trackedList(), now)
-    .filter((p) => !prechecked.has(p.id) && !open().prepare("SELECT 1 FROM event WHERE type = 'account.check_result' AND payload_json LIKE ?").get(`%"publishId":"${p.id}"%`));
+    .filter((p) => hasAccountLoginEvidence(getAccount(p.account_id)) && !prechecked.has(p.id) && !open().prepare("SELECT 1 FROM event WHERE type = 'account.check_result' AND payload_json LIKE ?").get(`%"publishId":"${p.id}"%`));
 }
 
 /** 计划发布前 2 小时额外查一次：到点的发布，其账号排一次登录检查。 */
@@ -177,14 +177,15 @@ export function startLoginChecker({ log = () => {}, offline = false, now = Date.
 export function dueAccounts({ now = Date.now(), intervalMs = CHECK_INTERVAL_MS } = {}) {
   return open()
     .prepare(
-      `SELECT id, platform, handle, last_checked_at, last_collected_at FROM account
+      `SELECT * FROM account
         WHERE is_manual = 0 AND removed_at IS NULL
           AND platform NOT IN (SELECT value FROM json_each(?))
           AND (last_checked_at IS NULL OR last_checked_at <= ?)
         ORDER BY last_checked_at IS NOT NULL, last_checked_at ASC`,
     )
     .all(JSON.stringify([...LOGIN_TRACKED]), now - intervalMs)
-    .filter((account) => !listCheckedToday(account, now));
+    .filter((account) => hasAccountLoginEvidence(account) && !listCheckedToday(account, now))
+    .map(({ id, platform, handle, last_checked_at, last_collected_at }) => ({ id, platform, handle, last_checked_at, last_collected_at }));
 }
 
 /**
@@ -229,10 +230,10 @@ export function sweepAccountLists({ now = Date.now(), random = Math.random, list
   if (!platforms.length || !postStorageReady()) return [];
   const conn = open();
   const accounts = conn.prepare(
-    `SELECT id, platform FROM account WHERE removed_at IS NULL AND is_manual = 0
+    `SELECT * FROM account WHERE removed_at IS NULL AND is_manual = 0
        AND state IN ('ok','expiring') AND (paused_until IS NULL OR paused_until <= ?)
        AND platform IN (SELECT value FROM json_each(?))`,
-  ).all(now, JSON.stringify(platforms));
+  ).all(now, JSON.stringify(platforms)).filter(hasAccountLoginEvidence);
   const insert = conn.prepare(
     `INSERT INTO run (id, kind, target_type, target_id, lane, priority, run_after, created_at)
      SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM run WHERE kind=? AND target_id=?)`,

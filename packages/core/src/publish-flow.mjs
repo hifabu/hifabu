@@ -14,13 +14,13 @@ import { AdapterError, ERROR_CODES, toAdapterError } from "./errors.mjs";
 import { assertPublishResult, assertPublishInput } from "./contract.mjs";
 import { nextCollectAt } from "./collect-plan.mjs";
 import { DEFAULT_PUBLISH_TIMEOUT_MS } from "./config.mjs";
-import { inTransaction, hasTikTokSubmission, recordTikTokSubmission, postStorageReady, publishCoverSelection, recordCollectedSnapshot, recordPublishedPost, resolvePublishCopy, copyRowFields } from "./store.mjs";
+import { inTransaction, hasTikTokSubmission, recordTikTokSubmission, postStorageReady, publishCoverSelection, recordCollectedSnapshot, recordPublishedPost, resolvePublishCopy, copyRowFields, expireAccountLogin, bilibiliLoginEvidence } from "./store.mjs";
 import { platformLabel } from "./cards.mjs";
 import { isRoute } from "./network-route.mjs";
 import { currentPageNetworkError } from "../../driver-browser/src/index.mjs";
 
 // 适配器取文案的入口：标题、正文、话题由 core 按平台稿解析（ACC-v2-copy-03），适配器不 JOIN work 表。
-export { resolvePublishCopy, copyRowFields };
+export { resolvePublishCopy, copyRowFields, bilibiliLoginEvidence };
 
 /** 本机发布机账本。原子替换文件，并保留旧版写入的账号数据。 */
 export function publishClickLedger(platform, label) {
@@ -372,24 +372,11 @@ export function applyPublishResult(publishId, result, input, { collect = true } 
   return { state: result.state, id: result.id, url: result.url, followups };
 }
 
-/** Only copy explicitly classified B 站 login evidence into event payloads. */
-export function bilibiliLoginEvidence(platform, source, error) {
-  if (platform !== "bilibili") return {};
-  return {
-    source,
-    ...([-101, -400].includes(error?.platformCode) && { platform_error: error.platformCode }),
-    ...(error?.httpStatus === 401 && { http_status: error.httpStatus }),
-    ...(["missing_file", "missing_fields"].includes(error?.credentialIssue) && { credential_issue: error.credentialIssue }),
-  };
-}
-
-const ACCOUNT_EVENT = { auth: "account.expired" };
-
 /**
  * Applies a coded failure. Returns `{ terminal, retryable }` so the caller knows whether the queue
  * should keep trying — the adapter describes the failure, the core decides the disposition.
  */
-export function applyPublishError(publishId, err) {
+export function applyPublishError(publishId, err, { account = null } = {}) {
   const error = toAdapterError(err);
   const spec = ERROR_CODES[error.code];
   const row = getPublishRow(publishId);
@@ -415,20 +402,10 @@ export function applyPublishError(publishId, err) {
     .run(error.code, String(error.message).slice(0, 500), Date.now(), publishId);
 
   if (error.code === "auth" || (row.platform === "shipinhao" && error.loginExpired === true)) {
-    open().prepare("UPDATE account SET state='expired' WHERE id=?").run(row.account_id);
+    expireAccountLogin(row.account_id, { source: "publish", publishId, expected: account, error });
     if (error.code === "auth" && ["queued", "auto_running", "draft_running", "draft_pending"].includes(row.state)) {
       transitionPublish(publishId, "blocked", { reason: "auth", patch: { error_code: "auth" } });
     }
-    emit({
-      type: ACCOUNT_EVENT.auth,
-      severity: "critical",
-      publishId,
-      payload: {
-        accountId: row.account_id, platform: row.platform, handle: row.handle,
-        ...bilibiliLoginEvidence(row.platform, "publish", error),
-      },
-      dedupeKey: `account:${row.account_id}:expired`,
-    });
     if (error.code === "auth") return { terminal: true, retryable: false, code: "auth" };
   }
 

@@ -3,15 +3,17 @@
 //
 // OAuth 客户端来自用户配置或安装包；授权时用哪个 Google 号由用户在浏览器里选。
 
+import { randomUUID } from "node:crypto";
+import { readStateFileSync } from "../../core/src/atomic-file.mjs";
 import { createServer } from "node:http";
 import { clearRefreshState, fingerprint, readLogoutMark, readRefreshState, withCredentialLock, withCredentialSave, writeRefreshState } from "../../core/src/credential-lock.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { callApi, callToken } from "./api.mjs";
 import { codeChallenge, newCodeVerifier, newState } from "./pkce.mjs";
-import { SCOPES, SCOPE_MANAGE, SCOPE_UPLOAD, authBase, builtinUnverified, credentialPath, credentialRefFor, readTokensAsync, requireClientCredentials, writeTokensAsync } from "./settings.mjs";
+import { SCOPES, SCOPE_MANAGE, SCOPE_UPLOAD, applicationCredentialError, authBase, builtinUnverified, clientFingerprint, credentialPath, credentialRefFor, legacyClientFingerprint, missingReadScope, MISSING_READ_SCOPE_HINT, readTokens, readTokensAsync, requireClientCredentials, writeTokensAsync } from "./settings.mjs";
 
 export const CALLBACK_PATH = "/callback/youtube/";
-export const MISSING_READ_SCOPE_HINT = "YouTube 授权里缺「查看你的 YouTube 账号」这一项：到系统页重新授权";
+export { MISSING_READ_SCOPE_HINT, missingReadScope };
 const SCOPE_READONLY = "https://www.googleapis.com/auth/youtube.readonly";
 const REFRESH_MARGIN_MS = 5 * 60e3;
 
@@ -92,9 +94,11 @@ export async function fetchChannel(accessToken, { signal } = {}) {
   return { channel_id: ch.id, title: ch.snippet?.title ?? null, avatar_url: ch.snippet?.thumbnails?.default?.url ?? null };
 }
 
-function tokenRecord(token, now, { profile, previous, source = previous?.client_source }) {
+function tokenRecord(token, now, { profile, previous, app, source = previous?.client_source }) {
   return {
     version: 1,
+    authorization_id: previous?.authorization_id ?? (previous ? null : randomUUID()),
+    client_fingerprint: app,
     scope: token.scope ?? previous?.scope ?? SCOPES.join(" "),
     access_token: token.access_token,
     expires_at: now + Number(token.expires_in ?? 0) * 1000,
@@ -116,6 +120,7 @@ export const hasReadScope = (record) => hasScope(record, SCOPE_READONLY) || hasS
  */
 export async function connect({ accountId, onUrl, timeoutMs = 5 * 60e3, signal } = {}) {
   const { clientId, clientSecret, source } = requireClientCredentials({ includeSource: true });
+  const app = clientFingerprint({ clientId, clientSecret, source });
   const verifier = newCodeVerifier();
   const state = newState();
   const listener = await listenForCallback({ state, timeoutMs });
@@ -135,7 +140,9 @@ export async function connect({ accountId, onUrl, timeoutMs = 5 * 60e3, signal }
     const ref = credentialRefFor(accountId);
     const file = credentialPath(ref);
     await withCredentialSave(file, async () => {
-      await writeTokensAsync(ref, tokenRecord(token, Date.now(), { profile, previous: null, source }));
+      await writeTokensAsync(ref, tokenRecord(token, Date.now(), { profile, previous: null, source, app }), {
+        beforeReplace: () => assertCurrentApp(app),
+      });
       clearRefreshState(file);
     }, { signal });
     return { accountId, credentialRef: ref, displayName: profile.title, avatarUrl: profile.avatar_url, openId: profile.channel_id, expiresAt: null };
@@ -146,71 +153,150 @@ export async function connect({ accountId, onUrl, timeoutMs = 5 * 60e3, signal }
   }
 }
 
-const relogin = (why) => new AdapterError("auth", `YouTube 需要重新登录（${why}）：到系统页重新授权`);
-/** 续期期间别处重新授权或退出过，就不是同一份了。 */
-const sameCredential = (a, b) => a?.refresh_token === b.refresh_token && a?.access_token === b.access_token;
+const relogin = (why, loginStillCurrent) => Object.assign(
+  new AdapterError("auth", `YouTube 需要重新登录（${why}）：到系统页重新授权`), { loginStillCurrent },
+);
+const changedApp = () => applicationCredentialError("youtube_app_changed",
+  "YouTube 应用凭证已更换：到系统页恢复原应用凭证，或使用新的应用凭证重新授权");
+const superseded = () => applicationCredentialError("youtube_login_changed",
+  "YouTube 授权在请求期间已更新：请使用当前授权重新操作");
 
-/**
- * 返回一个可用的 access_token：离过期不到 5 分钟就用 refresh_token 续期并写回。
- * 同一份凭证跨进程一次只有一个续期在跑；等到的一方先重新读凭证，换过了就直接用。
- * 没授权过、续期被拒（令牌被撤销或过期）→ AdapterError("auth")，core 据此转「需要重新登录」。
- */
-export async function ensureAccessToken(credentialRef, { now, signal, lockTimeoutMs } = {}) {
-  const usable = (record) => ({ token: record.access_token, record });
-  const rec = credentialRef ? await readTokensAsync(credentialRef) : null;
-  if (!rec?.access_token) throw relogin("这个账号还没有授权");
-  if (rec.expires_at - (now ?? Date.now()) > REFRESH_MARGIN_MS) return usable(rec);
-  if (!rec.refresh_token) throw relogin("没有长期授权");
+function assertCurrentApp(app) {
+  const credentials = requireClientCredentials({ includeSource: true });
+  if (clientFingerprint(credentials) !== app) throw changedApp();
+  return credentials;
+}
+
+function assertRecordApp(record, credentials, app) {
+  // 自备应用首次通过系统页更换时保留原项目的指纹，旧记录同样能识别这次切换。
+  const boundApp = record.client_fingerprint ?? (credentials.source !== "builtin" ? legacyClientFingerprint() : null);
+  if ((boundApp && boundApp !== app) ||
+      (record.client_source && (record.client_source === "builtin") !== (credentials.source === "builtin"))) {
+    throw changedApp();
+  }
+}
+
+const sameCredential = (a, b) => a?.authorization_id === b?.authorization_id &&
+  a?.refresh_token === b?.refresh_token && a?.access_token === b?.access_token &&
+  a?.updated_at === b?.updated_at;
+
+function logoutMarkSync(file) {
+  try {
+    return readStateFileSync(`${file}.logout`);
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+/** 刷新前后的凭证比较和失效判断共用同一版本，包括授权期间的退出标记。 */
+export async function ensureAccessToken(credentialRef, { now, signal, lockTimeoutMs, rejected } = {}) {
+  const credentials = requireClientCredentials({ includeSource: true });
+  const app = clientFingerprint(credentials);
+  if (rejected && rejected.app !== app) throw changedApp();
+  if (!credentialRef) throw relogin("这个账号还没有授权");
 
   const file = credentialPath(credentialRef);
+  const logoutMark = rejected ? rejected.logoutMark : await readLogoutMark(file);
+  const loggedOut = () => relogin("已退出登录", () => false);
+  const current = (record) => () => {
+    try {
+      assertCurrentApp(app);
+      return logoutMarkSync(file) === logoutMark && sameCredential(readTokens(credentialRef), record);
+    } catch {
+      return false;
+    }
+  };
+  const usable = (record) => ({ token: record.access_token, record, app, logoutMark, loginStillCurrent: current(record) });
+  const assertNotLoggedOut = () => { if (logoutMarkSync(file) !== logoutMark) throw loggedOut(); };
+  const read = async () => {
+    const record = await readTokensAsync(credentialRef);
+    assertNotLoggedOut();
+    assertCurrentApp(app);
+    if (!record) throw relogin("找不到这个账号的授权记录", current(null));
+    if (!record.access_token) {
+      throw applicationCredentialError("youtube_credentials_unreadable", "YouTube 授权记录不完整：请检查发布机凭证文件");
+    }
+    assertRecordApp(record, credentials, app);
+    return record;
+  };
+  const rec = rejected?.record ?? await read();
+  if (!rejected && rec.expires_at - (now ?? Date.now()) > REFRESH_MARGIN_MS) return usable(rec);
+
   return withCredentialLock(file, async () => {
-    const latest = await readTokensAsync(credentialRef);
-    if (!latest?.access_token) throw relogin("这个账号还没有授权");
+    const latest = await read();
     const at = now ?? Date.now();
-    const renewed = latest.access_token !== rec.access_token && latest.expires_at > at;
-    if (renewed || latest.expires_at - at > REFRESH_MARGIN_MS) return usable(latest);
-    if (!latest.refresh_token) throw relogin("没有长期授权");
+    if (!sameCredential(latest, rec)) {
+      if (rejected && ((latest.authorization_id ?? null) !== (rec.authorization_id ?? null) ||
+          (!latest.authorization_id && latest.refresh_token !== rec.refresh_token))) throw superseded();
+      if (latest.expires_at > at) return usable(latest);
+    }
+    if (!rejected && latest.expires_at - at > REFRESH_MARGIN_MS) return usable(latest);
+    if (!latest.refresh_token) {
+      if (rejected) throw applicationCredentialError("youtube_refresh_missing", "YouTube 授权缺少续期信息：到系统页重新授权");
+      throw relogin("没有长期授权", current(latest));
+    }
 
-    const { clientId, clientSecret } = requireClientCredentials();
-    const version = fingerprint(latest.refresh_token);
-    const app = fingerprint(clientId);
+    const version = fingerprint(JSON.stringify([app, latest.authorization_id, latest.refresh_token, latest.access_token]));
     const state = await readRefreshState(file, version);
-    if (state?.status === "rejected") throw relogin("续期失败，授权已被撤销或过期");
-    if (state?.status === "app_changed" && state.app !== app) throw relogin("应用凭证已更换");
+    if (state?.status === "rejected") throw relogin("续期失败，授权已被撤销或过期", current(latest));
 
-    const logoutMark = await readLogoutMark(file);
-    // 迟到的结果不能盖掉别处刚保存的授权。
+    // 拿保存锁以后再核对；换号可先保存，无需等正在进行的网络请求。
     const settle = (write) => withCredentialSave(file, async () => {
-      const current = await readTokensAsync(credentialRef);
-      if (sameCredential(current, latest)) {
-        const result = await write();
-        if (await readLogoutMark(file) !== logoutMark) throw relogin("已退出登录");
-        return result;
+      const stored = await read();
+      if (!sameCredential(stored, latest)) {
+        if (rejected) throw superseded();
+        return usable(stored);
       }
-      if (!current?.access_token) throw relogin("这个账号还没有授权");
-      return usable(current);
-    }, { timeoutMs: lockTimeoutMs });
+      return write();
+    }, { signal, timeoutMs: lockTimeoutMs });
 
     let token;
     try {
-      token = await callToken({ client_id: clientId, client_secret: clientSecret, grant_type: "refresh_token", refresh_token: latest.refresh_token }, { signal });
+      token = await callToken({
+        client_id: credentials.clientId, client_secret: credentials.clientSecret,
+        grant_type: "refresh_token", refresh_token: latest.refresh_token,
+      }, { signal });
     } catch (err) {
-      // 只有 invalid_grant 说明这份令牌失效；网络、限流、应用凭证错误不算用户掉线。
-      if (!(err instanceof AdapterError && err.code === "auth")) throw err;
-      if (!err.message.includes("invalid_grant")) throw new AdapterError("platform_reject", `Google 拒绝续期，检查应用凭证：${err.message}`);
+      if (err.platformCode !== "invalid_grant") throw err;
       return settle(async () => {
         await writeRefreshState(file, { version, status: "rejected" });
-        throw relogin("续期失败，授权已被撤销或过期");
+        assertNotLoggedOut();
+        assertCurrentApp(app);
+        throw relogin("续期失败，授权已被撤销或过期", current(latest));
       });
     }
     return settle(async () => {
-      if (fingerprint(requireClientCredentials().clientId) !== app) {
-        await writeRefreshState(file, { version, status: "app_changed", app });
-        throw relogin("应用凭证已更换");
-      }
-      const next = tokenRecord(token, Date.now(), { profile: null, previous: latest });
-      await writeTokensAsync(credentialRef, next);
+      const next = tokenRecord(token, Date.now(), { previous: latest, app });
+      await writeTokensAsync(credentialRef, next, {
+        beforeReplace() {
+          assertNotLoggedOut();
+          assertCurrentApp(app);
+          signal?.throwIfAborted();
+        },
+      });
       return usable(next);
     });
   }, { signal, timeoutMs: lockTimeoutMs });
+}
+
+/** One refresh and one replay, only for a confirmed HTTP 401 from a read. */
+export async function readWithRefresh(credentialRef, authorization, request, { signal } = {}) {
+  const send = (auth) => {
+    if (!hasReadScope(auth.record)) throw missingReadScope();
+    return request(auth.token);
+  };
+  try {
+    return { data: await send(authorization), authorization };
+  } catch (error) {
+    if (error.platformCode !== "youtube_http_401") throw error;
+  }
+  const renewed = await ensureAccessToken(credentialRef, { signal, rejected: authorization });
+  try {
+    return { data: await send(renewed), authorization: renewed };
+  } catch (error) {
+    if (error.platformCode !== "youtube_http_401") throw error;
+    if (!renewed.loginStillCurrent()) throw superseded();
+    throw relogin("续期后平台仍拒绝令牌", renewed.loginStillCurrent);
+  }
 }

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 
 process.env.HIFABU_OFFLINE = "1";
 const ROOT = mkdtempSync(join(tmpdir(), "vk-dl-"));
@@ -106,7 +107,7 @@ test("ACC-delete-06/11、ACC-iface-02 首次收到的顺序决定询问，收下
 
   const daemon = await startDaemon({ handlers: f.handlers, port: 0, offline: true, runQueue: false });
   const cli = (...args) => promisify(execFile)(process.execPath,
-    [new URL("../../cli/src/hifabu.mjs", import.meta.url).pathname, "relay", ...args]);
+    [fileURLToPath(new URL("../../cli/src/hifabu.mjs", import.meta.url)), "relay", ...args]);
   let accepted;
   try {
     const { id, workId, version } = answer(current);

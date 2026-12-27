@@ -728,12 +728,38 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
           return `<div class="work-line"><a class="wrow" href="/work?id=${encodeURIComponent(w.id)}">${cover(w.coverVersionId, 96, 54)}` +
             `<div class="grow"><div class="t">${esc(w.title)}</div>${uploaded ? `<div class="faint">${esc(uploaded)}</div>` : ""}</div>` +
             `${badges ? `<div class="pfs">${badges}</div>` : ""}${sayHtml(cls, txt)}</a>` +
-            (w.canDeleteWork ? `<details class="work-more"><summary class="btn" aria-label="${esc(w.title)}的更多操作">⋯</summary><div><button class="btn more-item" type="button" data-delete-path="/api/works/${encodeURIComponent(w.id)}/delete">删除作品</button></div></details>` : "") + "</div>";
+            `<div data-work-actions="${esc(w.id)}"></div></div>`;
         }).join("")}</div>`
       : `<div class="panel empty">${
           !state.works.length ? "这个账号组里还没有作品。新作品送到后会出现在这里。"
             : state.q ? `没有标题里带"${esc(state.q)}"的作品。` : "这个状态下没有作品。"
         } ${state.works.length ? '<button class="link" type="button" data-f="all">看全部</button>' : ""}</div>`;
+    const list = document.getElementById("list");
+    const workById = new Map(rows.map((work) => [work.id, work]));
+    const actions = [...list.querySelectorAll("[data-work-actions]")];
+    if (actions.length) void loadDeletionMenus(actions, workById);
+  }
+
+  const deletionPreviews = new WeakMap();
+
+  async function loadDeletionMenus(actions, workById) {
+    for (let i = 0; i < actions.length; i += 6) {
+      const batch = actions.slice(i, i + 6).filter((node) => node.isConnected);
+      await Promise.all(batch.map(async (node) => {
+        const id = node.dataset.workActions;
+        const work = workById.get(id);
+        const path = `/api/works/${encodeURIComponent(id)}/delete`;
+        if (!deletionPreviews.has(work)) {
+          deletionPreviews.set(work, VK.request(path, { method: "POST", body: {} }).catch(() => {
+            deletionPreviews.delete(work);
+            return null;
+          }));
+        }
+        const list = await deletionPreviews.get(work);
+        if (!node.isConnected || !(list?.removesWork || list?.delete?.length)) return;
+        node.innerHTML = `<details class="work-more"><summary class="btn" aria-label="${esc(work.title)}的更多操作">⋯</summary><div><button class="btn more-item" type="button" data-delete-path="${esc(path)}">删除作品</button></div></details>`;
+      }));
+    }
   }
 
 

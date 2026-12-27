@@ -245,7 +245,13 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   }
 
   async function load({ advance = false, canDraw } = {}) {
-    const { work } = await VK.work(id);
+    const [{ work }, deletion] = await Promise.all([
+      VK.work(id),
+      VK.request(`/api/works/${encodeURIComponent(id)}/delete`, { method: "POST", body: {} }).catch(() => null),
+    ]);
+    const deletablePublishes = new Set(deletion?.delete?.map(({ publishId }) => publishId));
+    work.canDeleteWork = Boolean(deletion?.removesWork || deletablePublishes.size);
+    for (const { p } of allEntries(work)) p.canDelete = deletablePublishes.has(p.id);
     if (canDraw && !canDraw()) return false;
     if (canDraw && JSON.stringify(state.work) === JSON.stringify(work)) return;
     state.work = work;

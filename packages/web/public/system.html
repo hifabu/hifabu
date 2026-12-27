@@ -1180,7 +1180,7 @@
       if (errorCode === "delivery_work_deleted" && action?.workId && action?.version) {
         const args = `data-delivery-id="${esc(id)}" data-work-id="${esc(action.workId)}" data-question-version="${esc(action.version)}"`;
         return notice("wait", `${heading}<p class="sub">${esc(reason)}？</p>`,
-          B(`data-relay-decision="accept" ${args}`, "重新收下", "btn pri", disabled)
+          B(`data-relay-decision="accept" ${args}`, "重新收下", "btn", disabled)
           + B(`data-relay-decision="decline" ${args}`, "不要了", "btn", disabled));
       }
       if (ui.relayDismissAsk === id) {

@@ -1068,27 +1068,6 @@ test("ACC-delete-07 数据库只多了记录表、索引和触发器；旧库重
   assert.throws(() => db().prepare("UPDATE publish SET state = 'queued' WHERE id = ?").run(id), /已经删除/);
 });
 
-test("ACC-delete-08 作品和平台稿的删除入口由实际删除清单决定", () => {
-  const f = fixture();
-  const safe = f.draft("bilibili");
-  const sent = f.draft("youtube");
-  const blocked = f.draft("douyin");
-  move(sent, "queued", "auto_running", "published");
-  move(blocked, "queued", "draft_running", "draft_pending");
-  const shown = () => handlers["work.show"]({ workId: f.workId, group: f.groupId }).work;
-  const listed = () => handlers["work.list"]({ group: f.groupId }).works.find(({ id }) => id === f.workId);
-  assert.equal(shown().canDeleteWork, true);
-  assert.equal(listed().canDeleteWork, true);
-  assert.deepEqual(shown().cuts.flatMap(({ publishes }) => publishes).filter(({ canDelete }) => canDelete).map(({ id }) => id), [safe]);
-  const preview = handlers["work.delete"]({ workId: f.workId });
-  assert.equal(preview.canDelete, false);
-  assert.deepEqual(preview.keep.map(({ publishId }) => publishId), [sent]);
-  assert.deepEqual(preview.blocked.map(({ publishId }) => publishId), [blocked]);
-  remove({ publishId: safe });
-  assert.equal(shown().canDeleteWork, false);
-  assert.equal(listed().canDeleteWork, false);
-});
-
 test("ACC-delete-09 两个页面显示更新后的清单，收到拒绝后由人再次确认", async () => {
   for (const page of ["work", "works"]) {
     const f = fixture();

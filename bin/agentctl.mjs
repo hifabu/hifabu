@@ -2306,18 +2306,19 @@ async function cmdScopeAccept(repo, { issue: number, reason }) {
       // 只给升级时漏记的单补：已有未作废的验收结论。没验收过的单走首次开工。
       const { pulls } = await loadBoard(repo, { allPages: true });
       const pull = findPull(pulls, issue);
-      const verdict = pull && latestVerdict(await listComments(repo, pull.number), voidedCommentIds(record, pull.number));
-      if (!verdict) throw new Error(`#${number} 缺少口径基线，也没有有效的验收结论，请核对本机流程记录`);
+      const verdicts = pull ? effectiveVerdictComments(await listComments(repo, pull.number), voidedCommentIds(record, pull.number)) : [];
+      if (!verdicts.some((c) => parseVerdict(c.body).headSha)) throw new Error(`#${number} 缺少口径基线，也没有有效的验收结论，请核对本机流程记录`);
       if (!current.length) throw new Error(`#${number} 正文没有口径编号，不能补记基线`);
     }
-    if (missing || added.length || removed.length) {
+    if (change?.commentPending) {
+      // 先把上次没发出去的裁定补上，这次不记新的调整。
+      done = added.length || removed.length ? "已补发上次的裁定评论；正文又有新差异，请再运行一次记录" : "已补发口径裁定评论";
+    } else if (missing || added.length || removed.length) {
       const at = new Date().toISOString();
       change = { previous: record.baseline?.ids ?? null, current, added, removed, reason: reason.trim(), at, commentPending: true };
       (record.scopeChanges ??= []).push(change);
       record.baseline = { ids: current, source: "scope-accept", at };
       save();
-    } else if (change?.commentPending) {
-      done = "已补发口径裁定评论";
     } else {
       throw new Error(`#${number} 没有口径差异`);
     }

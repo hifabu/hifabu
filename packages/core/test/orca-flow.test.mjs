@@ -2055,6 +2055,10 @@ test("ACC-harness-orca-29：升级时已冻结的单用 scope-accept 补记基�
   const record = () => JSON.parse(readFileSync(runner.recordPath(1332), "utf8"));
 
   await assert.rejects(accept(1333), /没有有效的验收结论/);
+  const verdict = comments[1348][0].body;
+  comments[1348][0].body = "verdict: FAIL";
+  await assert.rejects(accept(1332), /没有有效的验收结论/);
+  comments[1348][0].body = verdict;
   const body = frozen.body;
   frozen.body = "没有编号";
   await assert.rejects(accept(1332), /没有口径编号/);
@@ -2064,7 +2068,11 @@ test("ACC-harness-orca-29：升级时已冻结的单用 scope-accept 补记基�
   assert.deepEqual(record().baseline.ids, ["ACC-harness-route-06"]);
   assert.equal(record().scopeChanges[0].previous, null);
   down = false;
-  await accept(1332);
+  frozen.body += "\n- [ACC-harness-route-08]";
+  assert.match((await accept(1332)).stdout, /正文又有新差异/);
+  assert.deepEqual(record().baseline.ids, ["ACC-harness-route-06"]);
+  assert.doesNotMatch(comments[1332].at(-1).body, /route-08/);
+  frozen.body = body;
   assert.equal(record().scopeChanges.length, 1);
   assert.match(comments[1332].at(-1).body, /原来缺失.*ACC-harness-route-06[\s\S]*升级时漏记/);
   await assert.rejects(accept(1332), /没有口径差异/);

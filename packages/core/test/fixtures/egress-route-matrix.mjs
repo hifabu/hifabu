@@ -146,7 +146,7 @@ export function runRoutePassMatrix(cases) {
             assert.equal(await runner.tick(), 0);
           }
           assert.doesNotMatch(JSON.stringify([view(), expired, logs]),
-            /127\.0\.0\.1|5432[123]|ignored\.test|private-(?:operator|first|second|pac|socks)|broken-first|broken-second/);
+            /127\.0\.0\.1|(?<!\d)5432[123](?!\d)|ignored\.test|private-(?:operator|first|second|pac|socks)|broken-first|broken-second/);
         });
       }
     }

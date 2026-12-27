@@ -400,7 +400,7 @@ test("ACC-egress-pass-01 真实 probeNow 同一回显 IP 下识别不同代理�
   assert.equal(notice("intl").publishPass.label, "仍然接着发");
   assert.equal(events("egress.pass_expired").length, 1);
   assert.equal(events("egress.pass_expired")[0].reason, "route_changed");
-  assert.doesNotMatch(JSON.stringify(view()), /54321|54322|routeFingerprint/);
+  assert.doesNotMatch(JSON.stringify(view()), /(?<!\d)5432[12](?!\d)|routeFingerprint/);
 });
 
 test("ACC-egress-pass-01 探测期间换路后，旧线路的已知国家不能解除暂停", async (t) => {
@@ -656,5 +656,5 @@ test("ACC-egress-pass-01 Windows 可比对已读取的 PAC 地址和互相冲突
   assert.ok(read(inconsistent).legacy);
   assert.notEqual(read(inconsistent).legacy, read(changed).legacy);
   assert.doesNotMatch(JSON.stringify([before, after, inconsistent, changed, read(before), read(changed)]),
-    /private-(?:pac|proxy)\.test|5432[12]/);
+    /private-(?:pac|proxy)\.test|(?<!\d)5432[12](?!\d)/);
 });

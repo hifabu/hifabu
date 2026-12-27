@@ -686,6 +686,7 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
       if (err.by && typeof err.by === "object") detail.by = err.by;
       // 带问题的平台稿不能确认：哪个平台、什么原因、下一步（ACC-confirm-fb-03）。
       if (Array.isArray(err.blocked)) detail.blocked = err.blocked;
+      if (Array.isArray(err.deleted)) detail.deleted = err.deleted;
       if (Array.isArray(err.blockers)) {
         detail.blockers = err.blockers;
         for (const key of ["platform", "reason", "nextStep"]) if (typeof err[key] === "string") detail[key] = err[key];

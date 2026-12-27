@@ -3,6 +3,7 @@ import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,9 +19,11 @@ const cli = (...args) => promisify(execFile)(process.execPath, [cliFile, ...args
 const core = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
+const { call } = await import("../../cli/src/client.mjs");
 const { createRunner } = await import("../src/runner.mjs");
 const { startDaemon } = await import("../src/daemon.mjs");
-const { findCommand } = await import("../src/commands.mjs");
+const { cardCallbackValue, findCommand } = await import("../src/commands.mjs");
+const { handleCardEvent } = await import("../src/notify.mjs");
 const { ROUTES } = await import("../src/routes.mjs");
 const { applyApproval, signApproval } = await import("../src/approval.mjs");
 const { AdapterError } = await import("../src/errors.mjs");
@@ -47,9 +50,9 @@ function fixture(cuts = ["长片"]) {
   const work = store.upsertWork({ title: `作品 ${n}`, source: join(home, `source-${n}`), cuts: cuts.map((title) => ({ title, versions: [{ language: "zh", asset }] })) });
   const cutIds = store.showWork(work.id).cuts.map(({ id }) => id);
   const accounts = {};
-  const draft = (platform, { cut = 0, mode = "auto", at = Date.now() + 5 * 3600e3 } = {}) => {
+  const draft = (platform, { cut = 0, mode = "auto", at = Date.now() + 5 * 3600e3, timeSource = "user" } = {}) => {
     accounts[platform] ??= store.addAccount({ platform, handle: `@${platform}${n}`, groupId }).id;
-    return store.createPublish({ workId: work.id, cutId: cutIds[cut], accountId: accounts[platform], mode, timeSource: "user", scheduledAt: at }).id;
+    return store.createPublish({ workId: work.id, cutId: cutIds[cut], accountId: accounts[platform], mode, timeSource, scheduledAt: at }).id;
   };
   return { groupId, workId: work.id, cutIds, draft, accounts, title: `作品 ${n}` };
 }
@@ -723,6 +726,27 @@ test("ACC-delete-05 旧卡片按成片先不发时会说明被删除的平台稿
   assert.deepEqual(row(id), before);
 });
 
+test("ACC-delete-05 旧飞书卡片对已删除的唯一平台稿说明删除原因", async () => {
+  const f = fixture();
+  const [cutId] = f.cutIds;
+  const publishId = f.draft("bilibili");
+  const now = Date.now();
+  const action = cardCallbackValue("publish.skip", { cutId }, { key: `old-skip:${cutId}`, now, ttlMs: 60e3 });
+  remove({ publishId });
+  const operator = "offline-delete-test";
+  const updates = [];
+  const result = await handleCardEvent({
+    evt: { action_value: action, operator_id: operator, message_id: "old-skip" },
+    channel: { channel: "feishu", updateCard: async ({ card }) => { updates.push(card); } },
+    binding: { external_user_id: operator },
+    handlers, now,
+  });
+  assert.equal(result.ok, false);
+  assert.equal(updates.length, 1);
+  assert.match(JSON.stringify(updates[0]), /已经删除/);
+  assert.equal(row(publishId).state, "canceled");
+});
+
 test("ACC-delete-05 整个作品删掉后，成片和作品的入口也说已经删除", async () => {
   const f = fixture();
   f.draft("bilibili");
@@ -804,3 +828,203 @@ test("ACC-delete-01/02 CLI、HTTP 结果一致：先看清单，带版本才删�
     await daemon.close();
   }
 });
+
+test("ACC-delete-05 成片确认和先不发的各出口保留原结果，只附加本成片的删除清单", async (t) => {
+  const now = Date.now();
+  const at = now + 5 * 3600e3;
+  const approve = ({ cutId }, args) => store.approvePublishes({ cutId, now, ...args });
+  const skip = ({ cutId }, args) => handlers["publish.skip"]({ cutId, ...args });
+  const unset = (f) => f.draft("xiaohongshu", { timeSource: "system", at });
+  const marks = ({ cutId }) => store.confirmChoice({ cutId, now }).seen;
+  const cases = [
+    { name: "确认", action: approve, setup: (f) => f.draft("xiaohongshu"), check: (r) => assert.equal(r.approved.length, 1) },
+    { name: "按选定时间确认", action: approve, setup: unset, args: (f) => ({ seen: marks(f), at }), check: (r) => assert.equal(r.approved[0].scheduledAt, at) },
+    { name: "重复确认", action: approve, setup: (f) => move(f.draft("xiaohongshu"), "queued"), check: (r) => assert.equal(r.already, true) },
+    { name: "时段挡住", action: approve, setup: (f) => {
+      move(f.draft("xiaohongshu", { cut: 1, at: now }), "queued");
+      f.draft("xiaohongshu", { at });
+    }, args: () => ({ when: "now" }), check: (r) => assert.deepEqual([r.approved.length, r.held[0].code], [0, "plan_min_gap"]) },
+    { name: "全部被挡", action: approve, setup: (f) => {
+      f.draft("xiaohongshu");
+      store.setAccountState(f.accounts.xiaohongshu, "banned");
+    }, error: "publish_blocked", check: (e) => assert.equal(e.blocked[0].blockers[0].code, "account_banned") },
+    { name: "缺平台设置", action: approve, setup: (f) => f.draft("tiktok-api"), error: undefined, check: (e) => assert.match(e.message, /先选隐私级别/) },
+    { name: "只剩单独确认的稿", action: approve, setup: (f) => f.draft("tiktok-api", { mode: "draft" }), error: undefined,
+      check: (e) => assert.match(e.hint, /--publish/) },
+    { name: "没可确认的稿", action: approve, error: "publish_deleted", check: (e) => assert.match(e.message, /没有等确认/) },
+    { name: "还没选时间", action: approve, setup: unset, error: "time_not_chosen", check: (e) => assert.ok(e.choice.at > now) },
+    { name: "选了过去的时间", action: approve, setup: unset, args: (f) => ({ seen: marks(f), at: now - 1 }),
+      error: "E_TIME_PAST", check: (e) => assert.ok(e.choice.seen.length && e.conflicts[0].code === "E_TIME_PAST") },
+    { name: "选了不存在的钟点", action: approve, setup: unset, args: (f) => ({ seen: marks(f), at, missingClock: true }),
+      error: "E_TIME_NONEXISTENT", check: (e) => assert.ok(e.choice.seen.length && e.conflicts[0].code === "E_TIME_NONEXISTENT") },
+    { name: "所选时段与另一条稿太近", action: approve, setup: (f) => {
+      unset(f);
+      move(f.draft("xiaohongshu", { cut: 1, at }), "queued");
+    }, args: (f) => ({ seen: marks(f), at }), error: "plan_min_gap",
+      check: (e) => assert.ok(e.choice.seen.length && e.conflicts[0].code === "plan_min_gap") },
+    { name: "所选日期达到每日上限", action: approve, setup: (f) => {
+      unset(f);
+      f.cutIds.slice(3).forEach((_, i) => move(f.draft("xiaohongshu", { cut: i + 3, at }), "queued"));
+    }, args: (f) => ({ seen: marks(f), at }), error: "plan_daily_cap", extraCuts: 10,
+      check: (e) => assert.ok(e.choice.seen.length && e.conflicts[0].code === "plan_daily_cap") },
+    { name: "确认前时段被占", action: approve, setup: (f) => {
+      f.live = f.draft("xiaohongshu", { at });
+      f.seen = marks(f);
+      move(f.draft("xiaohongshu", { cut: 1, at }), "queued");
+    }, args: (f) => ({ seen: f.seen }), error: "confirm_stale",
+      check: (e, f) => assert.match(e.current.find(({ publishId }) => publishId === f.live).reason, /最早|可用时间/) },
+    { name: "同账号的两支片需分开选", action: approve, setup: (f) => {
+      unset(f);
+      f.draft("xiaohongshu", { cut: 1, timeSource: "system", at });
+    }, args: (f) => ({ cutId: null, seen: f.cutIds.slice(0, 2).flatMap((cutId) => marks({ cutId })) }),
+      error: "confirm_split", check: (e) => assert.equal(e.choice.split.length, 2) },
+    { name: "确认参数错误", action: approve, args: (f) => ({ publishId: f.id }), error: undefined, include: false,
+      check: (e) => assert.match(e.message, /二选一/) },
+    { name: "只传核对标记但跨作品", action: approve, setup: (f) => {
+      f.draft("xiaohongshu");
+      f.other = fixture();
+      f.other.draft("xiaohongshu");
+    }, args: (f) => ({ cutId: null, seen: [...marks(f), ...marks({ cutId: f.other.cutIds[0] })] }),
+      error: undefined, include: false, check: (e) => assert.match(e.message, /同一个作品/) },
+    { name: "批量操作写库失败", action: approve, setup: (f) => f.draft("xiaohongshu"), sqlFailure: true,
+      error: "ERR_SQLITE_ERROR", include: false, check: (e) => assert.match(e.message, /测试写库失败/) },
+    { name: "先不发", action: skip, setup: (f) => f.draft("xiaohongshu"), check: (r) => assert.equal(r.skipped.length, 1) },
+    { name: "已经先不发", action: skip, setup: (f) => move(f.draft("xiaohongshu"), "skipped"), check: (r) => assert.equal(r.already, true) },
+    { name: "没稿可先不发", action: skip, error: "publish_deleted", check: (e) => assert.match(e.message, /没有等确认.*可以跳过/) },
+    { name: "先不发参数错误", action: skip, args: (f) => ({ publishId: f.id }), error: "invalid_skip_target", include: false },
+    { name: "先不发写库失败", action: skip, setup: (f) => f.draft("xiaohongshu"), sqlFailure: true,
+      error: "ERR_SQLITE_ERROR", include: false, check: (e) => assert.match(e.message, /测试写库失败/) },
+    { name: "确认拿不到写锁", action: approve, lock: true, error: "publish_busy", include: false },
+    { name: "先不发拿不到写锁", action: skip, lock: true, error: "publish_busy", include: false },
+    { name: "确认整个已删作品的成片", action: approve, whole: true, error: "work_deleted" },
+    { name: "先不发整个已删作品的成片", action: skip, whole: true, error: "work_deleted" },
+  ];
+  for (const entry of cases) await t.test(entry.name, () => {
+    const f = fixture(["操作成片", "另一支成片", "这次不涉及的成片",
+      ...Array.from({ length: entry.extraCuts ?? 0 }, (_, i) => `其他排期成片 ${i + 1}`)]);
+    f.cutId = f.cutIds[0];
+    f.id = f.draft("bilibili");
+    const unrelated = f.draft("youtube", { cut: 2 });
+    if (entry.whole) remove({ workId: f.workId });
+    else {
+      remove({ publishId: f.id });
+      remove({ publishId: unrelated });
+    }
+    entry.setup?.(f);
+    const args = entry.args?.(f);
+    const run = () => entry.action(f, args);
+    const before = dump();
+    const blocker = entry.lock ? new DatabaseSync(core.paths().db) : null;
+    if (entry.sqlFailure) db().exec("CREATE TEMP TRIGGER fail_batch BEFORE UPDATE OF state ON publish BEGIN SELECT RAISE(ABORT, '测试写库失败'); END");
+    try {
+      blocker?.exec("BEGIN IMMEDIATE");
+      const check = (value) => {
+        if (entry.include === false) {
+          assert.equal(value.deleted, undefined);
+          assert.doesNotMatch(value.message, /B站这条已经删除/);
+        } else {
+          assert.deepEqual(value.deleted.map(({ publishId }) => publishId), [f.id]);
+          assert.match(value.deleted[0].reason, /已经删除/);
+          if (value instanceof Error) assert.ok(value.message.includes(value.deleted[0].reason));
+        }
+        entry.check?.(value, f);
+      };
+      if ("error" in entry) {
+        assert.throws(run, (err) => {
+          assert.equal(err.code, entry.error);
+          check(err);
+          return true;
+        });
+        assert.equal(dump(), before);
+      } else check(run());
+    } finally {
+      blocker?.close();
+      if (entry.sqlFailure) db().exec("DROP TRIGGER fail_batch");
+    }
+  });
+});
+
+test("ACC-delete-05 只传 seen 跨成片确认，附带每支相邻删除稿，其他成片不涉及", () => {
+  const f = fixture(["甲", "乙", "丙"]);
+  const live = [f.draft("xiaohongshu"), f.draft("douyin", { cut: 1 })];
+  const deleted = [f.draft("bilibili"), f.draft("youtube", { cut: 1 }), f.draft("tiktok", { cut: 2 })];
+  deleted.forEach((publishId) => remove({ publishId }));
+  const seen = f.cutIds.slice(0, 2).flatMap((cutId) => store.confirmChoice({ cutId }).seen);
+  const r = handlers["publish.approve"]({ seen });
+  assert.deepEqual(new Set(r.approved.map(({ publishId }) => publishId)), new Set(live));
+  assert.deepEqual(new Set(r.deleted.map(({ publishId }) => publishId)), new Set(deleted.slice(0, 2)));
+});
+
+test("ACC-delete-05 删除稿已在 current 里，原字段保留，HTTP 和 CLI 客户端只报告一次", async () => {
+  const f = fixture();
+  const [cutId] = f.cutIds;
+  const publishId = f.draft("bilibili");
+  const args = { cutId, seen: store.confirmChoice({ cutId }).seen };
+  remove({ publishId });
+  const daemon = await startDaemon({ offline: true, port: 0, handlers });
+  try {
+    const res = await fetch(`http://127.0.0.1:${daemon.port}/api/publishes/approve`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(args),
+    });
+    const { error } = await res.json();
+    assert.equal(error.code, "confirm_stale");
+    assert.equal(error.current[0].publishId, publishId);
+    assert.equal(error.current[0].state, "canceled");
+    assert.equal(error.current[0].reason, error.deleted[0].reason);
+    assert.equal(error.message.split(error.deleted[0].reason).length, 2);
+    await assert.rejects(call("publish.approve", args), (err) => {
+      assert.deepEqual([err.code, err.message, err.current, err.deleted], [error.code, error.message, error.current, error.deleted]);
+      return true;
+    });
+  } finally {
+    await daemon.close();
+  }
+});
+
+test("ACC-delete-05 提交结果未知，确认和跳过都不附带删除清单", (t) => {
+  const f = fixture();
+  const [cutId] = f.cutIds;
+  remove({ publishId: f.draft("bilibili") });
+  f.draft("xiaohongshu");
+  const before = dump();
+  const conn = db();
+  const exec = conn.exec.bind(conn);
+  t.mock.method(conn, "exec", (sql) => {
+    if (sql === "COMMIT") throw new Error("测试提交异常");
+    exec(sql);
+    if (sql === "ROLLBACK") throw new Error("测试回滚回执丢失");
+  });
+  for (const name of ["publish.approve", "publish.skip"]) {
+    assert.throws(() => handlers[name]({ cutId }), (err) => err.code === "publish_outcome_unknown"
+      && err.deleted === undefined && !err.message.includes("已经删除"));
+    assert.equal(dump(), before);
+  }
+});
+
+for (const platform of ["youtube", "tiktok", "tiktok-api"]) {
+  for (const hasSubmission of [true, false]) {
+    test(`ACC-restore-01 ${platform} 结果不明且${hasSubmission ? "有" : "没有"}提交记录，恢复后再确认不创建发布任务`, () => {
+      const publishId = fixture().draft(platform, { mode: platform === "tiktok-api" ? "draft" : "auto" });
+      const ledger = publishSubmissionLedger(platform);
+      attempt(publishId);
+      if (hasSubmission) ledger.recordPublishClick(publishId, Date.now());
+      applyPublishError(publishId, new AdapterError("result_unconfirmed", "上次没确认到结果"));
+      const runs = () => db().prepare("SELECT * FROM run WHERE kind = 'publish' AND target_id = ?").all(publishId);
+      const before = runs();
+      handlers["publish.drop"]({ publishId });
+      assert.equal(row(publishId).state, "canceled");
+      assert.equal(row(publishId).error_code, "result_unconfirmed");
+      const message = row(publishId).error_message;
+      const restored = handlers["publish.restore"]({ publishId });
+      assert.equal(restored.state, "pending_confirm");
+      assert.match(restored.reconfirmReason, /先到.*看一眼/);
+      assert.deepEqual([row(publishId).error_code, row(publishId).error_message], ["result_unconfirmed", message]);
+      assert.deepEqual(runs(), before);
+      assert.equal(ledger.hasPublishClick(publishId), hasSubmission);
+      const { approved } = handlers["publish.approve"]({ publishId });
+      assert.deepEqual([approved[0].state, approved[0].runId], ["notify_pending", null]);
+      assert.deepEqual([row(publishId).state, row(publishId).error_code], ["notify_pending", "result_unconfirmed"]);
+      assert.deepEqual(runs(), before);
+    });
+  }
+}

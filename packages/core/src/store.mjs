@@ -4667,14 +4667,21 @@ export function approvePublishes({ cutId = null, publishId = null, when = "sched
 }
 
 function approveBatchIn({ cutId, when, seen, at, missingClock, now, pendingMarks }, preflightDraft) {
-  const immediate = when === "now";
-  const cut = cutId ? requireCut(cutId) : null;
-  const all = cut ? confirmRows("p.cut_id = ?", cutId)
+  const all = cutId ? confirmRows("p.cut_id = ?", cutId)
     : confirmRows("p.id IN (SELECT value FROM json_each(?))", JSON.stringify(seen.map(markedId)));
   if (new Set(all.map((r) => r.work_id)).size > 1) fail("一次只能确认同一个作品的平台稿");
+  const scope = cutId ? all : confirmRows("p.cut_id IN (SELECT value FROM json_each(?))",
+    JSON.stringify([...new Set(all.map((r) => r.cut_id).filter(Boolean))]));
+  const deletionScope = cutId ? all : [...scope, ...all.filter((r) => !r.cut_id)];
+  return withDeletedDrafts(deletionScope, (deleted) =>
+    approveBatchRows({ cut: cutId ? requireCut(cutId) : null, all, scope, deleted, when, seen, at, missingClock, now, pendingMarks }, preflightDraft));
+}
+
+function approveBatchRows({ cut, all, scope, deleted, when, seen, at, missingClock, now, pendingMarks }, preflightDraft) {
+  const cutId = cut?.id;
+  const immediate = when === "now";
   const what = cut ? `成片「${cut.title}」` : "这几条";
   const { removed, incomplete, blocked, batch: ready, perItem } = confirmBatch(all, preflightDraft);
-  const deleted = deletedDrafts(all);
   const named = new Set((seen ?? []).map(markedId));
   // 带了标记就只确认看过的；整支先不发的稿没在看的那份里，不顺带确认。
   const batch = seen ? ready.filter((r) => named.has(r.id) || r.state === "pending_confirm") : ready;
@@ -4690,15 +4697,13 @@ function approveBatchIn({ cutId, when, seen, at, missingClock, now, pendingMarks
     if (blocked.length) {
       throw coded("publish_blocked", `${what}还不能确认：${blocked.map((b) => `${blockedReason(b)}（${b.nextStep}）`).join("；")}。这次没有确认任何一条`, { blocked, ...(cut ? { cutId } : {}) });
     }
-    if (incomplete.length) fail(`${what}还不能确认：${incomplete.map((x) => x.reason).join("；")}`);
-    if (perItem.length) fail(`${what}只剩 TikTok 官方接口平台稿，请在该条填写设置并确认`, `vk publish approve --publish ${perItem[0].publishId}`);
+    if (incomplete.length) refuseBatch(`${what}还不能确认：${incomplete.map((x) => x.reason).join("；")}`);
+    if (perItem.length) refuseBatch(`${what}只剩 TikTok 官方接口平台稿，请在该条填写设置并确认`, `vk publish approve --publish ${perItem[0].publishId}`);
     if (all.some((r) => r.state === "queued" && r.removed_at == null && !PER_ITEM_PLATFORMS.includes(r.platform))) {
       const message = cut ? "这支已经确认过了" : "这几条已经确认过了";
-      return { ...(cut ? { cutId, title: cut.title } : {}), when, approved: [], perItem, already: true, message,
-        ...(deleted.length ? { deleted } : {}) };
+      return { ...(cut ? { cutId, title: cut.title } : {}), when, approved: [], perItem, already: true, message };
     }
-    if (deleted.length) throw coded("publish_deleted", `${what}没有等确认的平台稿：${deleted.map((x) => x.reason).join("；")}`);
-    fail(`${what}没有等确认的平台稿`);
+    refuseBatch(`${what}没有等确认的平台稿`, null, deleted.length ? "publish_deleted" : null);
   }
   const held = [];
   const approved = [];
@@ -4715,7 +4720,7 @@ function approveBatchIn({ cutId, when, seen, at, missingClock, now, pendingMarks
   }
   // 只交了标记的，同几支成片里没放进去的稿（看的时候就被挡住）也在回执里说明。
   if (!cut) {
-    const beside = confirmBatch(confirmRows("p.cut_id IN (SELECT value FROM json_each(?))", JSON.stringify([...new Set(all.map((r) => r.cut_id).filter(Boolean))])).filter((r) => !named.has(r.id)), preflightDraft);
+    const beside = confirmBatch(scope.filter((r) => !named.has(r.id)), preflightDraft);
     blocked.push(...beside.blocked);
     removed.push(...beside.removed);
     incomplete.push(...beside.incomplete);
@@ -4729,7 +4734,6 @@ function approveBatchIn({ cutId, when, seen, at, missingClock, now, pendingMarks
     ...(blocked.length ? { blocked, message: [`已确认 ${approved.length} 条`, ...blocked.map((b) => `${blockedReason(b)}，没带上`)].join("；") } : {}),
     ...(removed.length ? { removed } : {}),
     ...(incomplete.length ? { incomplete } : {}),
-    ...(deleted.length ? { deleted } : {}),
   };
 }
 
@@ -4753,30 +4757,52 @@ export function publishManual({ publishId }) {
 
 /** publish.skip：「这支先不发」——整支成片的待确认平台稿都跳过，**包括小红书**。以后还能再确认。 */
 export function skipCut({ cutId }) {
-  const cut = requireCut(cutId);
-  const all = confirmRows("p.cut_id = ?", cutId);
-  const deleted = deletedDrafts(all);
-  const details = deleted.length ? { deleted } : {};
-  const rows = all.filter((r) => r.state === "pending_confirm");
-  if (!rows.length) {
-    if (all.some((r) => r.state === "skipped")) {
-      return { cutId, title: cut.title, skipped: [], already: true, message: "这支已经先不发了", ...details };
-    }
-    if (deleted.length) throw coded("publish_deleted", `成片「${cut.title}」没有等确认的平台稿：${deleted.map(({ reason }) => reason).join("；")}`, details);
-    fail(`成片「${cut.title}」没有等确认的平台稿可以跳过`);
-  }
-  const skipped = inTransaction(() =>
-    rows.map((r) => {
-      transitionPublish(r.id, "skipped", { reason: "skipped_by_operator" });
-      return { publishId: r.id, platform: r.platform, handle: r.handle, state: "skipped" };
-    }),
-  );
-  return { cutId, title: cut.title, skipped, next: `以后想发：vk publish approve --cut ${cutId}`, ...details };
+  return withPublishWriteLock(() => {
+    const all = confirmRows("p.cut_id = ?", cutId);
+    return withDeletedDrafts(all, (deleted) => {
+      const cut = requireCut(cutId);
+      const rows = all.filter((r) => r.state === "pending_confirm");
+      if (!rows.length) {
+        if (all.some((r) => r.state === "skipped")) {
+          return { cutId, title: cut.title, skipped: [], already: true, message: "这支已经先不发了" };
+        }
+        refuseBatch(`成片「${cut.title}」没有等确认的平台稿可以跳过`, null, deleted.length ? "publish_deleted" : null);
+      }
+      const skipped = rows.map((r) => {
+        transitionPublish(r.id, "skipped", { reason: "skipped_by_operator" });
+        return { publishId: r.id, platform: r.platform, handle: r.handle, state: "skipped" };
+      });
+      return { cutId, title: cut.title, skipped, next: `以后想发：vk publish approve --cut ${cutId}` };
+    });
+  }, CONFIRM_WAIT_MS);
 }
 
-function deletedDrafts(rows) {
-  return rows.filter((r) => r.state === "canceled" && isPublishDeleted(r.id))
+class BatchRefusal extends Error {}
+
+function refuseBatch(message, hint, code) {
+  throw Object.assign(new BatchRefusal(message), hint ? { hint } : {}, code ? { code } : {});
+}
+
+const BATCH_REFUSAL_CODES = new Set([
+  "work_deleted", "publish_blocked", "confirm_stale", "confirm_split", "time_not_chosen",
+  "plan_daily_cap", "plan_min_gap", "E_TIME_PAST", "E_TIME_NONEXISTENT",
+]);
+
+// 在写锁里给回执和业务拒绝添同一份清单。提交和回滚异常由外层事务处理。
+function withDeletedDrafts(rows, run) {
+  const deleted = rows.filter((r) => r.state === "canceled" && isPublishDeleted(r.id))
     .map((r) => ({ publishId: r.id, platform: r.platform, handle: r.handle, reason: deletedMessage(r) }));
+  try {
+    const result = run(deleted);
+    return deleted.length ? { ...result, deleted } : result;
+  } catch (err) {
+    if (deleted.length && (err instanceof BatchRefusal || BATCH_REFUSAL_CODES.has(err?.code))) {
+      const reasons = [...new Set(deleted.map(({ reason }) => reason))].filter((reason) => !err.message.includes(reason));
+      if (reasons.length) err.message += `。${reasons.join("；")}`;
+      err.deleted = deleted;
+    }
+    throw err;
+  }
 }
 
 export function skipPublish({ cutId = null, publishId = null }) {

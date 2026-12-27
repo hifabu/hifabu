@@ -540,21 +540,18 @@ export function buildHandlers(adapters, {
 
       const running = row.mode === "draft" ? "draft_running" : "auto_running";
       if (!stillCurrent()) return { skipped: true };
-      // The run owns the lane while a temporarily released publish prepares to submit.
-      // Keep the publish queued until the adapter returns a result so revocation can defer it.
-      const deferRunningState = Boolean(passGuard && row.state === "queued");
-      const startPublish = () => {
-        if (row.state !== "queued") return true;
-        const write = () => {
-          if (!stillCurrent()) return false;
-          transitionPublish(publishId, running);
-          if (tracked && run.id) recordInternationalExecution(open().prepare("SELECT * FROM run WHERE id=?").get(run.id), { running: true });
-          return true;
-        };
-        return usesLedger && run.id && !open().isTransaction ? submissionTransaction(write) : write();
-      };
       passGuard?.();
-      if (!deferRunningState && !startPublish()) return { skipped: true };
+      if (row.state === "queued") {
+        if (usesLedger && run.id) {
+          const started = submissionTransaction(() => {
+            if (!stillCurrent()) return false;
+            transitionPublish(publishId, running);
+            if (tracked) recordInternationalExecution(open().prepare("SELECT * FROM run WHERE id=?").get(run.id), { running: true });
+            return true;
+          });
+          if (!started) return { skipped: true };
+        } else transitionPublish(publishId, running);
+      }
 
       // ACC-pubtimeout-01：进展只续空闲时限。绝对上限仍约束整次发布。
       const controller = new AbortController();
@@ -659,10 +656,9 @@ export function buildHandlers(adapters, {
         if (!stillCurrent()) return { skipped: true };
         if (result?.dryRun) return result;
         const usesList = ["api", "web"].includes(adapter.list) && postStorageReady();
-        const saveResult = () => {
-          if (!stillCurrent() || (deferRunningState && !startPublish())) return null;
-          return applyPublishResult(publishId, result, input, { collect: !usesList && adapter.collect !== "none" });
-        };
+        const saveResult = () => stillCurrent()
+          ? applyPublishResult(publishId, result, input, { collect: !usesList && adapter.collect !== "none" })
+          : null;
         savingResult = true;
         const applied = usesLedger ? submissionTransaction(saveResult) : saveResult();
         savingResult = false;

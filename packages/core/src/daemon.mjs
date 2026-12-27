@@ -1205,7 +1205,11 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
         }
       }
       runner.stop();
-      resetEgressPasses();
+      try {
+        resetEgressPasses();
+      } catch (err) {
+        log(`[egress] 关闭时无法记录放行已失效：${err.message}`);
+      }
       await stuckSweep;
       try {
         removeDaemonFile(infoFile);

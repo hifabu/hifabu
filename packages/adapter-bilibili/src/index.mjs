@@ -241,12 +241,15 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
   onStep?.("续期 B 站登录");
   await renewLogin(row.credential_ref, { env, signal, queued });
 
+  let dispatched = false;
   const upload = (options) => {
     onStep?.("等待视频上传完成");
     beforeSubmit?.();
-    return biliup(["-u", row.credential_ref, ...args, ...options], {
+    const pending = biliup(["-u", row.credential_ref, ...args, ...options], {
       env, signal, onUploadProgress, onUploaded: () => onStep?.("向 B 站提交稿件"),
     });
+    dispatched = true;
+    return pending;
   };
   if (signal?.aborted) throw new AdapterError("timeout", "B 站续期后已中止，尚未上传");
   // Write before spawning: a killed worker can leave the CLI running or lose its receipt.
@@ -262,6 +265,10 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       out = await upload([]);
     }
   } catch (err) {
+    if (!dispatched && err.egressPassEnded) {
+      ledger.reject(publishId, reservation);
+      throw err;
+    }
     const failure = cliFailure(err);
     if (!signal?.aborted && (err?.code === "component_missing" || isLoginFailure(failure))) {
       ledger.reject(publishId, reservation);

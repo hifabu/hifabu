@@ -27,6 +27,7 @@ const core = await import("../../core/src/index.mjs");
 const { createCoreHandlers } = await import("../../core/src/handlers.mjs");
 const { AdapterError, describeError } = await import("../../core/src/errors.mjs");
 const { applyPublishError, publishSubmissionLedger } = await import("../../core/src/publish-flow.mjs");
+const { changePublishPass, recordProbe, resetEgressPasses, view: egressView } = await import("../../core/src/egress.mjs");
 const { readSystemProxy } = await import("../../core/src/system-proxy.mjs");
 const { buildHandlers, checkAccount, setLoginRecording } = await import("../../core/src/adapters.mjs");
 const { validateAdapter } = await import("../../core/src/contract.mjs");
@@ -287,6 +288,55 @@ test("ACC-net-route-11 B 站队列使用本机盐，盐缺失时已提交和新�
   assert.equal(db().prepare("SELECT error_code FROM publish WHERE id=?").get(old.publishId).error_code, "result_unconfirmed");
   assert.equal(db().prepare("SELECT error_code FROM publish WHERE id=?").get(fresh.publishId).error_code, "route_unknown");
   assert.equal(ledger.read(fresh.publishId), null);
+});
+
+test("ACC-egress-pass-02 B 站在启动 biliup 前核对放行，启动后撤销保留投稿证据和结果", { skip: posixOnly }, async (t) => {
+  t.after(resetEgressPasses);
+  let at = Date.now() - 10;
+  const probe = (countryCode) => recordProbe({ at: ++at, lines: [{ key: "cn", countryCode, country: countryCode, error: countryCode ? null : "查不到" }] });
+  const act = (action) => changePublishPass({ line: "cn", action, confirmationCode: egressView().notices[0].publishPass.code });
+  const ledger = publishSubmissionLedger("bilibili");
+  const runnerFor = (revokeAt) => createRunner({ handlers: buildHandlers([{ ...validated, adapter: {
+    ...adapter,
+    publish: (input) => adapter.publish({
+      ...input,
+      onStep(step) {
+        input.onStep(step);
+        if (revokeAt === step) act("revoke");
+      },
+      onUploadProgress(progress) {
+        input.onUploadProgress(progress);
+        if (revokeAt === "spawned" && egressView().paused[0].publishPass) act("revoke");
+      },
+    }),
+  } }]) });
+  const createHeld = () => {
+    const row = seed();
+    probe("CN");
+    probe("JP");
+    probe(null);
+    queuePublish({ id: row.publishId, accountId: row.accountId });
+    act("grant");
+    return row;
+  };
+  const beforeLaunch = createHeld();
+  const runner = runnerFor("等待视频上传完成");
+  assert.equal(await runner.tick(), 1);
+  assert.equal(await runner.tick(), 0);
+  assert.deepEqual(calls(), ["renew"]);
+  assert.equal(ledger.read(beforeLaunch.publishId), null);
+  assert.deepEqual({ ...db().prepare("SELECT state, attempts FROM run WHERE target_id=?").get(beforeLaunch.publishId) },
+    { state: "queued", attempts: 0 });
+
+  writeFileSync(callLog, "");
+  process.env.STYLE = "disconnect";
+  act("grant");
+  const afterLaunch = runnerFor("spawned");
+  assert.equal(await afterLaunch.tick(), 1);
+  assert.equal(await afterLaunch.tick(), 0);
+  assert.deepEqual(calls().filter((command) => command === "upload"), ["upload"]);
+  assert.ok(ledger.read(beforeLaunch.publishId));
+  assert.equal(db().prepare("SELECT error_code FROM publish WHERE id=?").get(beforeLaunch.publishId).error_code, "result_unconfirmed");
 });
 
 test("ACC-net-route-11 B 站记录冲突或写入失败时不启动投稿", { skip: posixOnly }, async () => {

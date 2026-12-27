@@ -8,7 +8,9 @@ import * as store from "../src/store.mjs";
 import * as egress from "../src/egress.mjs";
 import { buildHandlers } from "../src/adapters.mjs";
 import { createCoreHandlers } from "../src/handlers.mjs";
-import { createRunner, EGRESS_PASS_ENDED, queuePublish } from "../src/runner.mjs";
+import { createRunner, queuePublish } from "../src/runner.mjs";
+import { publishClickLedger } from "../src/publish-flow.mjs";
+import { ADAPTER_SAMPLE_REQUESTS } from "../../driver-browser/test/fixtures/sample-requests.mjs";
 
 let home, db, group, domestic, overseas, now;
 const result = (key, countryCode, fields = {}) => ({
@@ -140,7 +142,7 @@ test("ACC-egress-pass-01/ACC-egress-hold-02 新增、移除、重新登录、线
   assert.equal(egress.publishPassIds().size, 0);
   assert.throws(() => change(), { code: "egress_pass_stale" });
   assert.deepEqual(events("egress.pass_expired").map((event) => event.reason),
-    ["login", "hold_ended", "route_changed", "service_stopped", "route_changed"]);
+    ["login", "hold_removed", "route_changed", "service_stopped", "route_changed"]);
   assert.equal(events("egress.restored").length, 0);
 });
 
@@ -198,8 +200,23 @@ test("ACC-egress-pass-02 真实队列只领取已确认且到时间的发布，�
     assert.deepEqual({ ...runFor(publish) }, { state: "queued", attempts: 0 });
   }
   assert.equal(db.prepare("SELECT count(*) AS n FROM run WHERE lane=? AND kind!='publish' AND state='queued'").get(domestic).n, 3);
-  assert.equal(events("publish.attempt_failed").at(-1).error_code, EGRESS_PASS_ENDED);
+  assert.equal(events("publish.attempt_failed").at(-1).error_code, core.EGRESS_PASS_ENDED);
   assert.equal(store.getPublish(accepted.id).state, "queued");
+});
+
+test("ACC-egress-pass-02 放行后的采样入口仍拒绝暂停账号", async () => {
+  const account = add("bilibili");
+  store.setEgressBaselines({ ...store.getEgressBaselines(), [account]: { country: "CN" } });
+  probe(jp);
+  probe(unknown("cn"));
+  change();
+  assert.ok(egress.publishPassIds().has(account));
+  const handlers = createCoreHandlers({
+    adapters: [{ platform: "bilibili", adapter: { sample: () => assert.fail("放行后仍不能取样") } }],
+    samples: { requests: ADAPTER_SAMPLE_REQUESTS, done: [] },
+    collectClock: { now: () => now },
+  });
+  await assert.rejects(handlers["samples.capture"]({ account }), { code: "samples_egress_changed" });
 });
 
 for (const mode of ["auto", "draft"]) {
@@ -267,3 +284,52 @@ test("ACC-egress-auto-01 临时放行保留每分钟复查，恢复后回到十�
   stop();
   assert.equal(next, null);
 });
+
+test("ACC-egress-pass-01 两组同类账号均暂停，甲组一次放行和撤销不影响乙组", async () => {
+  const secondGroup = store.addGroup({ name: "另一个组" }).id;
+  const otherAccount = store.addAccount({ platform: "douyin", groupId: secondGroup }).id;
+  store.setEgressBaselines({ ...store.getEgressBaselines(), [otherAccount]: { country: "CN" } });
+  probe(jp);
+  probe(unknown("cn"));
+  const code = notice().publishPass.code;
+  const handlers = createCoreHandlers({ adapters: [] });
+  assert.throws(() => handlers["egress.pass"]({ group: secondGroup, line: "cn", confirmationCode: code }),
+    { code: "egress_pass_stale" });
+  assert.deepEqual(change().granted, [domestic]);
+  assert.deepEqual(egress.view({ groupId: secondGroup }).paused.map((a) => [a.accountId, a.publishPass]), [[otherAccount, undefined]]);
+  const otherPublish = queued(otherAccount);
+  const ownPublish = queued(domestic);
+  const runner = createRunner({ now: () => now });
+  assert.equal(runner.claim().target_id, ownPublish.id);
+  assert.equal(runner.claim(), undefined);
+  assert.equal(db.prepare("SELECT state FROM run WHERE id=?").get(otherPublish.runId).state, "queued");
+  const revoke = notice().publishPass.code;
+  assert.throws(() => handlers["egress.revoke"]({ group: secondGroup, line: "cn", confirmationCode: revoke }),
+    { code: "egress_pass_stale" });
+  assert.deepEqual(change("revoke").revoked, [domestic]);
+});
+
+for (const running of ["auto_running", "draft_running"]) {
+  test(`ACC-egress-pass-02 ${running} 仅凭原租约且未提交才能退回原队列`, () => {
+    const publish = queued(domestic);
+    change();
+    const lease = createRunner({ now: () => now }).claim();
+    core.transitionPublish(publish.id, running);
+    const transition = (egressLease = lease, reason = core.EGRESS_PASS_ENDED) => store.withEgressWrite(() =>
+      core.transitionPublish(publish.id, "queued", { reason, egressLease }));
+    assert.throws(() => transition(lease, "unexpected_reason"), /非法状态迁移/);
+    assert.throws(() => transition({ ...lease, heartbeat_at: lease.heartbeat_at + 1 }), { code: "egress_deferral_unsafe" });
+    const ledger = publishClickLedger("douyin", "抖音");
+    ledger.recordPublishClick(publish.id, now);
+    assert.throws(() => transition(), { code: "egress_deferral_unsafe" });
+    ledger.clearPublishClick(publish.id);
+    db.prepare("UPDATE publish SET external_url='https://example.test/submitted' WHERE id=?").run(publish.id);
+    assert.throws(() => transition(), { code: "egress_deferral_unsafe" });
+    db.prepare("UPDATE publish SET external_url=NULL WHERE id=?").run(publish.id);
+    assert.equal(store.getPublish(publish.id).state, running);
+    transition();
+    const row = store.getPublish(publish.id);
+    assert.equal(row.state, "queued");
+    assert.equal(row.scheduled_at, now);
+  });
+}

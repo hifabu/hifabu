@@ -479,7 +479,7 @@ export function geoDbNote(geo, { paused = false } = {}) {
 
 const activeAccounts = (groupId = null) => store.listAccounts({ groupId }).filter((a) => !a.removed_at);
 const HOLD_UNKNOWN_NOTE = "这次没查到位置，先继续暂停。查到当前位置后才能确认用新位置。";
-export const PASS_NOTE = "位置仍查不到，发布已临时放行";
+const PASS_NOTE = "位置仍查不到，发布已临时放行";
 const PASS_EFFECT = "现在查不到位置。继续后，已确认且到时间的稿件可能立即发出。发布机会继续检查，发现位置不同时再次暂停。";
 const knownCountry = (line) => Boolean(line?.countryCode && !line.error);
 
@@ -596,15 +596,16 @@ function passEvent(accounts, line, type, payload) {
 
 export function resetEgressPasses() {
   const byLine = Map.groupBy(publishPasses.values(), (pass) => pass.line);
-  for (const [line, passes] of byLine) {
-    passEvent(passes, line, "expired", { reason: "service_stopped" });
-    updatePasses(passes, line, false);
+  try {
+    for (const [line, passes] of byLine) passEvent(passes, line, "expired", { reason: "service_stopped" });
+  } finally {
+    publishPasses.clear();
+    passVersions.clear();
+    passProbeFences.clear();
+    serviceId = randomUUID();
+    serviceRevision = randomUUID();
+    passRevision++;
   }
-  passVersions.clear();
-  passProbeFences.clear();
-  serviceId = randomUUID();
-  serviceRevision = randomUUID();
-  passRevision++;
 }
 
 function passBinding(snapshot, accountId) {
@@ -616,7 +617,8 @@ function invalidPassReason(snapshot, pass) {
   const { accountId, line, binding } = pass;
   const latest = lineResult(snapshot.state, line);
   const current = passBinding(snapshot, accountId);
-  if (!snapshot.holds[accountId] || knownCountry(latest)) return "hold_ended";
+  if (knownCountry(latest)) return "location_known";
+  if (!snapshot.holds[accountId]) return "hold_removed";
   if (blockedPassLine(latest) || binding[1] !== current[1] || binding[2] !== current[2]) return "route_changed";
   if (binding[4] !== current[4]) return "login";
   return JSON.stringify(binding) === JSON.stringify(current) ? null : "hold_changed";
@@ -664,10 +666,10 @@ function applyProbe(result, { holds, sequence, logins = new Map() }) {
     .filter(([, fence]) => sequence <= fence).map(([line]) => line);
   if (olderLines.length) {
     // A probe already in flight when permission was granted cannot change that line's hold.
+    const keys = new Set([...result.lines.map((line) => line.key), ...olderLines]);
     result = {
       ...result,
-      lines: [...result.lines.filter((line) => !olderLines.includes(line.key)),
-        ...olderLines.map((line) => lineResult(previous, line)).filter(Boolean)],
+      lines: [...keys].map((line) => lineResult(olderLines.includes(line) ? previous : result, line)).filter(Boolean),
     };
   }
   const accounts = activeAccounts();
@@ -980,6 +982,7 @@ export function acceptNewPlace({ groupId = null, accountId = null, line = null, 
   const result = store.withEgressWrite(() => {
     const holds = egressHolds();
     const snapshot = store.getEgressSnapshot();
+    prunePasses(snapshot);
     const rows = pausedRows(judge({ accounts: activeAccounts(groupId), ...snapshot }).filter((r) => r.paused), { accountId, line });
     const expected = confirmationFor(snapshot, rows, { groupId, accountId, line });
     const failure = !confirmationCode
@@ -987,7 +990,8 @@ export function acceptNewPlace({ groupId = null, accountId = null, line = null, 
       : confirm !== true
         ? ["egress_accept_confirmation_required", "继续用新位置要再确认一次。"]
         : rows.some((r) => r.locationUnknown)
-          ? ["egress_accept_location_unknown", HOLD_UNKNOWN_NOTE]
+          ? ["egress_accept_location_unknown", rows.some((r) => publishPasses.has(r.accountId))
+            ? `${PASS_NOTE}。查到当前位置后才能确认用新位置。` : HOLD_UNKNOWN_NOTE]
           : expected !== confirmationCode
             ? ["egress_accept_stale", "待确认的位置或账号已变化，请重新确认。"]
             : null;

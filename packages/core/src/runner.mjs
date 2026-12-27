@@ -8,7 +8,7 @@
 //   · a lane (usually account_id) runs only one job at a time — two publishes on one account is
 //     the fastest way to get rate-limited or flagged
 
-import { enqueue, emit, open, newId, transitionPublish, WAITING_FOR_QUOTA_RESET } from "./index.mjs";
+import { enqueue, emit, open, newId, transitionPublish, verifyEgressDeferral, EGRESS_PASS_ENDED, WAITING_FOR_QUOTA_RESET } from "./index.mjs";
 import { AdapterError, ERROR_CODES } from "./errors.mjs";
 import { pausedAccountIds, publishPassIds } from "./egress.mjs";
 import { collectBudgetDay, collectUsage, getCollectBudget, matchesInternationalExecution, recordInternationalExecution, nextCollectBudgetWindow, pauseForPlatformError, postStorageReady, expireAccountLogin, getAccount, hasAccountLoginEvidence, recordCollectSession, reserveCollectDetail, reserveCollectPage, reserveListSession, refundCollectSession, releaseListPage } from "./store.mjs";
@@ -18,7 +18,6 @@ import { applyPublishError, getPublishRow, INTERNATIONAL_SUBMISSION_PLATFORMS, p
 
 export const BACKOFF_MS = [60_000, 5 * 60_000, 30 * 60_000];
 export const MAX_ATTEMPTS = 3;
-export const EGRESS_PASS_ENDED = "egress_pass_ended";
 
 const BUDGETED_KINDS = new Set(["list", "list_head", "check", "collect"]);
 const isCollection = (kind) => isListKind(kind) || kind === "collect";
@@ -447,15 +446,20 @@ export function createRunner({
       finishOwned(null);
     } catch (err) {
       if (passEnded && err === passEnded) {
-        submissionTransaction(() => {
-          if (!owned()) return;
-          const row = getPublishRow(run.target_id);
-          if (row.state === "auto_running") transitionPublish(row.id, "queued", { reason: EGRESS_PASS_ENDED });
-          db().prepare("UPDATE run SET state='queued', lease_until=NULL WHERE id=?").run(run.id);
-          if (tracked) recordInternationalExecution(db().prepare("SELECT * FROM run WHERE id=?").get(run.id));
-          emit({ type: "publish.attempt_failed", severity: "warn", publishId: row.id,
-            payload: { error_code: EGRESS_PASS_ENDED, message: err.message, runId: run.id } });
-        });
+        try {
+          submissionTransaction(() => {
+            if (!owned()) return;
+            const row = getPublishRow(run.target_id);
+            if (row.state === "queued") verifyEgressDeferral(row, lease);
+            else transitionPublish(row.id, "queued", { reason: EGRESS_PASS_ENDED, egressLease: lease });
+            db().prepare("UPDATE run SET state='queued', lease_until=NULL WHERE id=?").run(run.id);
+            if (tracked) recordInternationalExecution(db().prepare("SELECT * FROM run WHERE id=?").get(run.id));
+            emit({ type: "publish.attempt_failed", severity: "warn", publishId: row.id,
+              payload: { error_code: EGRESS_PASS_ENDED, message: err.message, runId: run.id } });
+          });
+        } catch (error) {
+          finishOwned(new AdapterError("result_unconfirmed", "发布任务的投稿状态已变化，请核对发布结果。", { cause: error }));
+        }
         return;
       }
       if (run.lane && isListKind(run.kind)) {

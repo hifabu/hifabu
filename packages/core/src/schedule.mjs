@@ -5,7 +5,7 @@
 // Web 和 CLI 都只读这里的结果——同一个数字只算一遍，才不会「页面 ≠ CLI --json ≠ /api」。
 
 import { open, transitionPublish, emit } from "./index.mjs";
-import { assertNotClaimed, assertWorkNotDeleted, isPublishDeleted, markPublishTimeChosen, inTransaction, whenLabel } from "./store.mjs";
+import { appendDeletedDrafts, assertNotClaimed, assertWorkNotDeleted, deletedDrafts, isPublishDeleted, markPublishTimeChosen, inTransaction, whenLabel } from "./store.mjs";
 
 /** 同一账号前后两条排期相隔不超过这个分钟数就算撞车：一个号不可能同时发两条。 */
 export const CONFLICT_WINDOW_MIN = 30;
@@ -211,6 +211,22 @@ function workPublishes(conn, workId) {
   return { work, rows };
 }
 
+function withWorkSchedule(workId, run) {
+  return inTransaction(() => {
+    const conn = open();
+    const { work, rows } = workPublishes(conn, workId);
+    try {
+      return run(conn, work, rows);
+    } catch (err) {
+      if (err.code === "E_SCHEDULE_NOTHING" || err.code === "E_SCHEDULE_RUNNING") {
+        const drafts = rows.map(({ publish_id: id, state, platform, handle }) => ({ id, state, platform, handle }));
+        appendDeletedDrafts(err, deletedDrafts(drafts));
+      }
+      throw err;
+    }
+  }, { immediate: true });
+}
+
 /** 如果把这个作品的 movable 行挪到 at，会和谁撞。 */
 function conflictsIfMoved(conn, work, movable, at) {
   if (!movable.length) return [];
@@ -240,12 +256,11 @@ export function moveSchedule({ workId, at, force = false, now = Date.now() }) {
   if (!Number.isInteger(at) || at < 0) throw coded("E_BAD_TIME", "改到的时间必须是毫秒时间戳");
   if (at <= now) throw coded("E_SCHEDULE_PAST", `不能改到过去的时间：${whenLabel(at, now)}`);
 
-  return inTransaction(() => moveScheduleIn({ workId, at, force }), { immediate: true });
+  return withWorkSchedule(workId, (conn, work, rows) => moveScheduleIn(conn, work, rows, { at, force }));
 }
 
-function moveScheduleIn({ workId, at, force }) {
-  const conn = open();
-  const { work, rows } = workPublishes(conn, workId);
+function moveScheduleIn(conn, work, rows, { at, force }) {
+  const workId = work.id;
   const running = rows.filter((r) => RUNNING.has(r.state));
   if (running.length) {
     throw coded("E_SCHEDULE_RUNNING", `${running.map((r) => r.platform).join("、")} 正在发布，等它结束再改期`);
@@ -296,8 +311,11 @@ const CANCELLABLE = new Set(["queued", "notify_pending", "draft_pending", "faile
  * 用 canceled 而不是 failed：failed 会触发 publish.failed 卡片叫醒人，而且可以被重试拉回队列。
  */
 export function cancelSchedule({ workId }) {
-  const conn = open();
-  const { work, rows } = workPublishes(conn, workId);
+  return withWorkSchedule(workId, cancelScheduleIn);
+}
+
+function cancelScheduleIn(conn, work, rows) {
+  const workId = work.id;
   const running = rows.filter((r) => RUNNING.has(r.state));
   if (running.length) {
     throw coded("E_SCHEDULE_RUNNING", `${running.map((r) => r.platform).join("、")} 正在发布，等它结束再取消`);
@@ -313,20 +331,13 @@ export function cancelSchedule({ workId }) {
     throw coded("E_SCHEDULE_NOTHING", "这个作品没有可以取消的发布（已发出的不能取消）");
   }
 
-  conn.exec("BEGIN");
-  try {
-    const run = conn.prepare("UPDATE run SET state = 'canceled' WHERE kind = 'publish' AND target_type = 'publish' AND target_id = ? AND state = 'queued'");
-    for (const r of targets) {
-      transitionPublish(r.publish_id, "canceled", {
-        reason: "schedule_cancelled_by_operator",
-        patch: { error_code: E_USER_CANCELLED, error_message: "排期已被手动取消" },
-      });
-      run.run(r.publish_id);
-    }
-    conn.exec("COMMIT");
-  } catch (err) {
-    conn.exec("ROLLBACK");
-    throw err;
+  const run = conn.prepare("UPDATE run SET state = 'canceled' WHERE kind = 'publish' AND target_type = 'publish' AND target_id = ? AND state = 'queued'");
+  for (const r of targets) {
+    transitionPublish(r.publish_id, "canceled", {
+      reason: "schedule_cancelled_by_operator",
+      patch: { error_code: E_USER_CANCELLED, error_message: "排期已被手动取消" },
+    });
+    run.run(r.publish_id);
   }
   return {
     ok: true,

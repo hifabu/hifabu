@@ -651,6 +651,7 @@ test("ACC-delete-05 删掉的稿在每个入口都拒绝或跳过，并说已经
   remove({ publishId: id });
   const before = row(id);
   const at = Date.now() + 9 * 3600e3;
+  const deletedRefusal = { code: "publish_deleted", message: /已经删除/ };
   const entries = {
     "恢复": () => handlers["publish.restore"]({ publishId: id }),
     "重发": () => handlers["publish.retry"]({ publishId: id }),
@@ -664,8 +665,18 @@ test("ACC-delete-05 删掉的稿在每个入口都拒绝或跳过，并说已经
     "确认发出": () => handlers["publish.confirm"]({ publishId: id }),
     "授权链接重试": () => applyApproval(token, "retry"),
     "授权链接取消": () => applyApproval(token, "cancel"),
+    "生成授权链接": [() => handlers["approval.link"]({ publishId: id }), deletedRefusal],
+    "知道了": [() => handlers["publish.ack"]({ publishId: id }), deletedRefusal],
+    "确认已改": [() => handlers["publish.markEdited"]({ publishId: id }), deletedRefusal],
+    "放弃修改": [() => handlers["publish.discardEdit"]({ publishId: id }), deletedRefusal],
+    "单条立即采集": [() => handlers["collect.now"]({ publishId: id }), deletedRefusal],
   };
-  for (const [name, run] of Object.entries(entries)) await assert.rejects(async () => run(), /已经删除/, name);
+  for (const [name, entry] of Object.entries(entries)) {
+    const [run, expected = /已经删除/] = [].concat(entry);
+    const before = [dump(), counts()];
+    await assert.rejects(async () => run(), expected, name);
+    assert.deepEqual([dump(), counts()], before, name);
+  }
   await assert.rejects(async () => handlers["publish.reschedule"]({ requestId: "deleted-1", items: [{ publishId: id, at: before.scheduled_at, state: "canceled", rev: 0, to: at }] }), (err) => /已经删除/.test(JSON.stringify([err.message, err.conflicts])));
 
   const applied = handlers["plan.apply"]({ cutId: f.cutIds[0], group: f.groupId });
@@ -685,6 +696,115 @@ test("ACC-delete-05 删掉的稿在每个入口都拒绝或跳过，并说已经
   const canceled = handlers["schedule.cancel"]({ workId: f.workId });
   assert.ok(canceled.skipped.some((s) => s.publishId === id && s.reason === "这条已经删除"));
   assert.deepEqual(row(id), before, "哪个入口都没动它");
+});
+
+test("ACC-delete-05 单条采集在适配器不采集或账号已移除时仍说明已删除", () => {
+  const f = fixture();
+  const id = f.draft("tiktok-api");
+  remove({ publishId: id });
+  const noCollection = createCoreHandlers({
+    adapters: [{ platform: "tiktok-api", collect: "none", adapter: { ready: () => null } }], log: () => {},
+  });
+  const check = (run) => {
+    const before = [dump(), counts()];
+    assert.throws(() => run({ publishId: id }), { code: "publish_deleted", message: /已经删除/ });
+    assert.deepEqual([dump(), counts()], before);
+  };
+  check(noCollection["collect.now"]);
+  store.removeAccount(f.accounts["tiktok-api"]);
+  check(handlers["collect.now"]);
+});
+
+test("ACC-delete-05 改期和取消排期的业务拒绝保留原文案并列出已删除稿", async (t) => {
+  const at = Date.now() + 9 * 3600e3;
+  const cases = [
+    ["schedule.move", "E_SCHEDULE_NOTHING", "这个作品没有还在排队的发布，没有可以改期的"],
+    ["schedule.move", "E_SCHEDULE_RUNNING", "xiaohongshu 正在发布，等它结束再改期", "running"],
+    ["schedule.move", "E_SCHEDULE_RUNNING", "小红书 已经开始发布，这次修改没有保存", "claimed"],
+    ["schedule.cancel", "E_SCHEDULE_NOTHING", "这个作品没有可以取消的发布（已发出的不能取消）"],
+    ["schedule.cancel", "E_SCHEDULE_RUNNING", "xiaohongshu 正在发布，等它结束再取消", "running"],
+  ];
+  for (const [entry, code, message, phase] of cases) {
+    for (const deleted of [false, true]) await t.test(`${entry} ${code} ${phase ?? ""} 有删除稿=${deleted}`, () => {
+      const f = fixture();
+      const id = f.draft("bilibili");
+      if (deleted) remove({ publishId: id });
+      if (phase === "running") move(f.draft("xiaohongshu"), "queued", "auto_running");
+      if (phase === "claimed") {
+        const live = f.draft("xiaohongshu");
+        handlers["publish.approve"]({ publishId: live });
+        running(live);
+      }
+      if (entry === "schedule.cancel" && !phase) f.draft("xiaohongshu");
+
+      const before = [dump(), counts()];
+      const reason = "B站这条已经删除";
+      assert.throws(() => handlers[entry]({ workId: f.workId, at }), (err) => {
+        assert.equal(err.message, deleted ? `${message}。${reason}` : message);
+        assert.deepEqual({ ...err }, { code, ...(deleted ? {
+          deleted: [{ publishId: id, platform: "bilibili", handle: store.getAccount(f.accounts.bilibili).handle, reason }],
+        } : {}) });
+        return true;
+      });
+      assert.deepEqual([dump(), counts()], before);
+    });
+  }
+});
+
+test("ACC-delete-05 批量改时间优先说明已删除并原子拒绝整批", async (t) => {
+  for (const [name, state, mixed] of [
+    ["删除前状态", "pending_confirm", false],
+    ["删除后状态", "canceled", false],
+    ["同批还有正常稿", "pending_confirm", true],
+  ]) await t.test(name, () => {
+    const f = fixture();
+    const id = f.draft("bilibili");
+    const { rev } = db().prepare("SELECT rev FROM cut WHERE id = ?").get(f.cutIds[0]);
+    const item = (publishId, state) => {
+      const { scheduled_at: at } = row(publishId);
+      return { publishId, at, state, rev, to: at + 3600e3 };
+    };
+    const items = [item(id, state)];
+    if (mixed) items.unshift(item(f.draft("xiaohongshu"), "pending_confirm"));
+    remove({ publishId: id });
+    const before = [dump(), counts()];
+    assert.throws(() => handlers["publish.reschedule"]({ requestId: `deleted-reschedule-${seq}`, items }), (err) => {
+      assert.equal(err.code, "E_STALE");
+      assert.match(err.message, /已经删除.*一条都没改/);
+      assert.deepEqual(err.conflicts, [{ publishId: id, platform: "bilibili", code: "E_STALE", reason: "B站这条已经删除" }]);
+      return true;
+    });
+    assert.deepEqual([dump(), counts()], before);
+  });
+});
+
+test("ACC-delete-05 排期的参数、作品不存在和写库错误不附加删除清单", () => {
+  const f = fixture();
+  remove({ publishId: f.draft("bilibili") });
+  handlers["publish.approve"]({ publishId: f.draft("xiaohongshu") });
+  const at = Date.now() + 9 * 3600e3;
+  const cases = [
+    ["schedule.move", { workId: f.workId, at: "无效" }, "E_BAD_TIME"],
+    ["schedule.move", { workId: "missing", at }, "E_NOT_FOUND"],
+    ["schedule.cancel", { workId: "missing" }, "E_NOT_FOUND"],
+    ["schedule.move", { workId: f.workId, at }, "ERR_SQLITE_ERROR"],
+    ["schedule.cancel", { workId: f.workId }, "ERR_SQLITE_ERROR"],
+  ];
+  const before = [dump(), counts()];
+  db().exec("CREATE TEMP TRIGGER fail_schedule BEFORE UPDATE ON publish BEGIN SELECT RAISE(ABORT, '测试排期写库失败'); END");
+  try {
+    for (const [entry, args, code] of cases) {
+      assert.throws(() => handlers[entry](args), (err) => {
+        assert.equal(err.code, code);
+        assert.equal(err.deleted, undefined);
+        assert.doesNotMatch(err.message, /已经删除/);
+        return true;
+      });
+      assert.deepEqual([dump(), counts()], before);
+    }
+  } finally {
+    db().exec("DROP TRIGGER fail_schedule");
+  }
 });
 
 test("ACC-delete-05 领任务时跳过已删除的稿，别的任务照常领", () => {

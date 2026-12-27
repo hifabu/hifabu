@@ -3901,7 +3901,7 @@ export const isPublishDeleted = (publishId) =>
   Boolean(open().prepare("SELECT 1 FROM publish_deletion WHERE publish_id = ?").get(publishId));
 export const isWorkDeleted = (workId) =>
   Boolean(open().prepare("SELECT 1 FROM work_deletion WHERE work_id = ?").get(workId));
-const deletedMessage = (row) => `${platformName(row.platform)}这条已经删除`;
+export const deletedMessage = (row) => `${platformName(row.platform)}这条已经删除`;
 
 const windowsPathTail = (source) => /^[a-z]:\\/i.test(source ?? "") ? source.slice(2) : null;
 const legacyRootKey = (workId) => `relay.legacy-root.${workId}`;
@@ -4269,6 +4269,7 @@ export function ackPublish({ publishId, followupKind }) {
   return inTransaction(() => {
     const row = getPublish(publishId);
     if (!row) fail(`没有这条发布：${publishId}`);
+    assertPublishNotDeleted(row);
     if (followupKind !== undefined) return ackBilibiliFollowup(row, followupKind);
     if (!isForcedPrivate(row)) throw coded("not_acknowledgeable", "只有已发出但被平台锁成私享的稿可以标为「知道了」");
     const ackedAt = row.acked_at ?? Date.now();
@@ -4283,6 +4284,7 @@ export function ackPublish({ publishId, followupKind }) {
 function requirePublishedForEdit(publishId) {
   const row = getPublish(publishId);
   if (!row) throw coded("publish_not_found", `没有这条发布：${publishId}`);
+  assertPublishNotDeleted(row);
   if (!PUBLISHED_STATES.has(row.state)) throw coded("publish_not_edited", "只有已经发出的稿可以处理平台修改");
   return row;
 }
@@ -4788,19 +4790,26 @@ const BATCH_REFUSAL_CODES = new Set([
   "plan_daily_cap", "plan_min_gap", "E_TIME_PAST", "E_TIME_NONEXISTENT",
 ]);
 
+export function deletedDrafts(rows) {
+  return rows.filter((r) => r.state === "canceled" && isPublishDeleted(r.id))
+    .map((r) => ({ publishId: r.id, platform: r.platform, handle: r.handle, reason: deletedMessage(r) }));
+}
+
+export function appendDeletedDrafts(err, deleted) {
+  if (!deleted.length) return;
+  const reasons = [...new Set(deleted.map(({ reason }) => reason))].filter((reason) => !err.message.includes(reason));
+  if (reasons.length) err.message += `。${reasons.join("；")}`;
+  err.deleted = deleted;
+}
+
 // 在写锁里给回执和业务拒绝添同一份清单。提交和回滚异常由外层事务处理。
 function withDeletedDrafts(rows, run) {
-  const deleted = rows.filter((r) => r.state === "canceled" && isPublishDeleted(r.id))
-    .map((r) => ({ publishId: r.id, platform: r.platform, handle: r.handle, reason: deletedMessage(r) }));
+  const deleted = deletedDrafts(rows);
   try {
     const result = run(deleted);
     return deleted.length ? { ...result, deleted } : result;
   } catch (err) {
-    if (deleted.length && (err instanceof BatchRefusal || BATCH_REFUSAL_CODES.has(err?.code))) {
-      const reasons = [...new Set(deleted.map(({ reason }) => reason))].filter((reason) => !err.message.includes(reason));
-      if (reasons.length) err.message += `。${reasons.join("；")}`;
-      err.deleted = deleted;
-    }
+    if (err instanceof BatchRefusal || BATCH_REFUSAL_CODES.has(err?.code)) appendDeletedDrafts(err, deleted);
     throw err;
   }
 }

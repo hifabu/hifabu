@@ -2265,6 +2265,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     "approval.link": ({ publishId }) => {
       const row = store.getPublish(publishId);
       if (!row) fail(`没有这条发布：${publishId}`);
+      store.assertPublishNotDeleted(row);
       return { publishId, url: approvalLink(publishId), path: approvalPath(publishId), state: row.state };
     },
 
@@ -2354,6 +2355,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const conn = open();
       const publish = publishId && store.getPublish(publishId);
       if (publishId && !publish) fail(`没有这条发布：${publishId}`);
+      if (publish) store.assertPublishNotDeleted(publish);
       const accounts = publish ? [store.getAccount(publish.account_id)].filter(Boolean)
         : store.listAccounts().filter((account) => !platform || account.platform === platform);
       const canList = store.postStorageReady(conn);

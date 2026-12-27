@@ -805,11 +805,15 @@ const STOP_POLL_MS = 500;
 const stopPoll = new Int32Array(new SharedArrayBuffer(4));
 
 function stoppedDispatch(id, timeout = STOP_CHECK_MS) {
-  const { dispatch } = orca(["orchestration", "worker-show", "--dispatch", id], { strict: true, timeout });
+  const { dispatch, worker, observation } = orca(["orchestration", "worker-show", "--dispatch", id], { strict: true, timeout });
   if (dispatch?.id !== id || typeof dispatch.status !== "string") {
     throw new Error("worker-show 回执缺失或 dispatch 编号不符");
   }
-  return dispatch.status;
+  // 启动被判失败的 dispatch 停掉后仍是 failed，要靠同一份回执里的几项一起认（ACC-harness-orca-27）。
+  const stopped = dispatch.status === "failed" && dispatch.lastFailure === "stopped" &&
+    worker?.state === "stopped" && (worker.dispatchId === undefined || worker.dispatchId === id) &&
+    observation?.status === "exited" && observation.exactWorker === true;
+  return stopped ? "stopped" : dispatch.status;
 }
 
 function confirmWorkerStop(id) {

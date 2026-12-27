@@ -241,6 +241,8 @@
   };
   const polls = new Map();
   const accountCheckAttempts = new Map();
+  const AUTO_CHECK_AFTER = 10 * 60e3;
+  let autoCheckArmed = false;
 
   const platformInfo = (p) => ui.platforms.find((x) => x.platform === p) ?? null;
   const qrCapability = (p) => platformInfo(p)?.qrLogin;
@@ -374,7 +376,7 @@
     ui.machine = machine;
     ui.update = update;
     ui.relay = relay;
-
+    autoCheckUpdate();
   }
 
   async function loadFeishu() {
@@ -2168,17 +2170,28 @@
     setTimeout(tick, delay);
   }
 
-  async function checkUpdate() {
+  /** 本次打开第一次拿到更新状态时判断一次：太久没查过就顺手查一下（ACC-update-12）。 */
+  function autoCheckUpdate() {
+    if (!autoCheckArmed || !ui.update) return;
+    autoCheckArmed = false;
+    const lastAt = Math.max(ui.update.lastCheckAt ?? 0, ui.update.lastCheckError?.at ?? 0);
+    if (ui.machine?.online && Date.now() - lastAt > AUTO_CHECK_AFTER) void checkUpdate({ auto: true });
+  }
+
+  /** auto：打开页面时自己查的，失败不展开详情，也不先抹掉上一次更新的结果。 */
+  async function checkUpdate({ auto = false } = {}) {
     if (ui.checking || updateBusy()) return;
-    ui.checking = true; ui.checkError = ""; ui.updNote = "";
+    ui.checking = true; ui.checkError = "";
+    if (!auto) ui.updNote = "";
     draw();
     try {
       await post("/api/update", { check: true });
       ui.update = await VK.request("/api/update");
+      if (updateAvailable(ui.update)) ui.updNote = "";
     } catch (err) {
       ui.checkError = plainVersion(err.message || "发布机没有返回结果。");
       ui.update = await VK.request("/api/update").catch(() => ui.update);
-      ui.detailsOpen = true;
+      if (!auto) ui.detailsOpen = true;
     }
     ui.checking = false;
     draw();
@@ -2645,7 +2658,9 @@
       ui.upd = savedUpdate?.running ?? (updateBusy() ? { since: Date.now() } : null);
       ui.updNote = ui.upd ? "" : (savedUpdate?.result ?? "");
       if (ui.upd) watchUpdate();
+      autoCheckArmed = true; // 要等重载前发起的更新接上之后，才知道是不是正在更新
       draw();
+      autoCheckUpdate();
       void restoreWindows();
       checkStaleAccounts();
       watchEgress();

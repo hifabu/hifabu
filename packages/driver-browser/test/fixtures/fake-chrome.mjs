@@ -89,15 +89,7 @@ server.on("upgrade", (req, socket) => {
     const header = out.length < 126 ? Buffer.from([0x81, out.length]) : Buffer.from([0x81, 126, out.length >> 8, out.length & 0xff]);
     socket.write(Buffer.concat([header, out]));
   };
-  socket.on("data", async (buf) => {
-    // 客户端帧一律带掩码。假 Chrome 的 CDP 消息都是单帧文本。
-    if ((buf[0] & 0x0f) !== 1) return; // 关闭帧等非文本帧忽略
-    const extended = (buf[1] & 0x7f) === 126;
-    const len = extended ? buf.readUInt16BE(2) : buf[1] & 0x7f;
-    const start = extended ? 4 : 2;
-    const mask = buf.subarray(start, start + 4);
-    const text = Buffer.from(buf.subarray(start + 4, start + 4 + len).map((b, i) => b ^ mask[i % 4])).toString();
-    const msg = JSON.parse(text);
+  const handle = async (msg) => {
     if (cdpLog) appendFileSync(cdpLog, `${JSON.stringify({ target: req.url, method: msg.method, params: msg.params })}\n`);
     if (browser && msg.method === "Browser.close" && !process.argv.includes("--fake-hang-close")) process.exit(0);
     // .invalid 像断网/DNS 失败；domReady 模拟 DOM 就绪、资源还在加载。
@@ -144,6 +136,26 @@ server.on("upgrade", (req, socket) => {
     if (msg.method === "IO.close") streams.delete(msg.params.handle);
     if (msg.method === "Runtime.evaluate") result = { result: { value: pageError ?? "loading" } };
     writeMessage({ id: msg.id, result });
+  };
+  let pending = Buffer.alloc(0);
+  socket.on("data", (chunk) => {
+    // A TCP chunk can contain part of a frame or more than one frame.
+    pending = Buffer.concat([pending, chunk]);
+    while (pending.length >= 2) {
+      const lengthField = pending[1] & 0x7f;
+      const start = lengthField === 127 ? 10 : lengthField === 126 ? 4 : 2;
+      if (pending.length < start + 4) return;
+      const length = lengthField === 127 ? Number(pending.readBigUInt64BE(2)) : lengthField === 126 ? pending.readUInt16BE(2) : lengthField;
+      const end = start + 4 + length;
+      if (pending.length < end) return;
+      const frame = pending.subarray(0, end);
+      pending = pending.subarray(end);
+      // 客户端帧一律带掩码。假 Chrome 的 CDP 消息都是单帧文本。
+      if ((frame[0] & 0x0f) !== 1) continue;
+      const mask = frame.subarray(start, start + 4);
+      const message = frame.subarray(start + 4).map((byte, index) => byte ^ mask[index % 4]);
+      void handle(JSON.parse(message.toString("utf8"))).catch((err) => socket.destroy(err));
+    }
   });
   socket.on("error", () => {});
 });

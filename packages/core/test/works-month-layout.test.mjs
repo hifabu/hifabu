@@ -235,6 +235,92 @@ test("ACC-layout-17 样式：今天被选中时墨底里仍有今天的框，拖
   assert.match(readWeb("works.html"), /\n\.md\.today\[aria-pressed=true\]:not\(\.drop\)\{box-shadow:inset 0 0 0 2px var\(--ink\),inset 0 0 0 3px var\(--ctl\)\}/);
 });
 
+// ------------------------------------------------------------------ 窄屏周视图收起过去已发布的（ACC-cal-edit-03）
+
+// 本周是 11 月 30 日（周一）到 12 月 6 日，今天是 12 月 2 日。
+const pub = { cal: "pub", calLabel: "已发布" };
+const card = (id, month, day, extra = {}) => row(id, month, day, 10, { workId: id, title: id, ...extra });
+const renderFold = (rows) => renderMonth(rows, { hash: "#view=week" });
+const agenda = (html) => html.split('<div class="agenda">')[1];
+const weekGrid = (html) => html.split('<div class="agenda">')[0];
+const unfoldText = (html) => html.match(/data-unfold="[^"]*">([^<]*)</)?.[1];
+
+test("ACC-cal-edit-03 周视图窄屏列表：过去全发完的卡先收起，按钮在最上面按条数写；时间表照旧全列", async () => {
+  const page = await renderFold([
+    card("周一发过", 11, 30, pub),
+    // 同一张卡两条都发了：算两条。
+    card("周二发过", 12, 1, pub),
+    card("周二发过b", 12, 1, { ...pub, workId: "周二发过", title: "周二发过", platform: "douyin" }),
+    card("今天发过", 12, 2, pub),
+    card("以后的", 12, 4),
+  ]);
+  const list = agenda(page.list());
+  assert.match(list, /^<button class="btn unfold" type="button" data-unfold="2026-11-30">前面还有 3 条已发布<\/button><section/);
+  assert.deepEqual(titles(list), ["今天发过", "以后的"], "今天已发布的不收");
+  assert.deepEqual([...list.matchAll(/<section data-date="([^"]+)">/g)].map((m) => m[1]), ["2026-12-02", "2026-12-04"], "收空的日子不留表头");
+  assert.deepEqual(titles(weekGrid(page.list())), ["周一发过", "周二发过", "今天发过", "以后的"]);
+  assert.doesNotMatch(weekGrid(page.list()), /data-unfold/);
+  assert.equal(page.count(), "这一周 5 条");
+
+  await page.click("data-unfold", "2026-11-30");
+  assert.deepEqual(titles(agenda(page.list())), ["周一发过", "周二发过", "今天发过", "以后的"]);
+  assert.equal(unfoldText(page.list()), undefined);
+});
+
+test("ACC-cal-edit-03 过去的卡里有没发完、出了问题或等确认的，不收起", async () => {
+  const page = await renderFold([
+    card("没发完", 12, 1),
+    card("出问题", 12, 1, { cal: "bad", calLabel: "出了问题" }),
+    card("等确认", 12, 1, { cal: "wait", calLabel: "等你确认" }),
+    card("暂停中的", 12, 1, { calLabel: "暂停中", paused: true }),
+    // 同一作品同一时刻一条发了一条没发：本来就是两张卡，只收发完的那张。
+    card("混着", 12, 1, pub),
+    card("混着b", 12, 1, { workId: "混着", title: "混着", platform: "douyin", reschedulable: false }),
+    card("发完了", 12, 1, pub),
+  ]);
+  const list = agenda(page.list());
+  assert.equal(unfoldText(list), "前面还有 2 条已发布");
+  const mixed = list.split(/(?=<div class="wcard)/).filter((s) => s.includes(">混着</a>"));
+  assert.equal(mixed.length, 1);
+  assert.match(mixed[0], /data-logo="douyin"/);
+  assert.doesNotMatch(mixed[0], /data-logo="bilibili"/);
+  for (const name of ["没发完", "出问题", "等确认", "暂停中的", "混着"]) assert.ok(titles(list).includes(name), name);
+  assert.ok(!titles(list).includes("发完了"));
+});
+
+test("ACC-cal-edit-03 没有可收起的就不出按钮", async () => {
+  for (const rows of [[], [card("今天", 12, 2, pub), card("以后", 12, 3, pub)], [card("没发完", 12, 1)]]) {
+    assert.doesNotMatch((await renderFold(rows)).list(), /data-unfold|前面还有/);
+  }
+});
+
+test("ACC-cal-edit-03 换一周或换视图后恢复收起", async () => {
+  const page = await renderFold([card("本周发过", 12, 1, pub), card("上周发过", 11, 24, pub)]);
+  const unfold = async (monday) => {
+    await page.click("data-unfold", monday);
+    assert.equal(unfoldText(page.list()), undefined);
+  };
+  await unfold("2026-11-30");
+  await page.click("data-go", "-1");
+  assert.equal(unfoldText(page.list()), "前面还有 1 条已发布");
+  await unfold("2026-11-23");
+  await page.click("data-go", "0");
+  assert.equal(unfoldText(page.list()), "前面还有 1 条已发布");
+  for (const view of ["month", "list"]) {
+    await unfold("2026-11-30");
+    await page.click("data-view", view);
+    assert.doesNotMatch(page.list(), /data-unfold/, `${view} 视图没有这个按钮`);
+    await page.click("data-view", "week");
+    assert.equal(unfoldText(page.list()), "前面还有 1 条已发布", view);
+  }
+});
+
+test("ACC-cal-edit-03 收起按钮触控高度 44px，只在 640px 及以下的列表里出现", () => {
+  const css = readWeb("works.html");
+  assert.match(css, /\n\.agenda \.unfold\{[^}]*min-height:44px/);
+  assert.match(css, /\n\.agenda\{display:none\}/);
+});
+
 const skipBrowser = browserReady() ?? (process.env.CI === "true" ? "CI 不跑真浏览器用例（实例竞态）" : false);
 
 test("ACC-layout-17 今天被选中时墨底和今天的框同时生效，其他状态不变（真浏览器）", { skip: skipBrowser, timeout: 90e3 }, async () => {

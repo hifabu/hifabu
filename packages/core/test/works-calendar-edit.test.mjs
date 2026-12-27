@@ -383,6 +383,25 @@ test("ACC-cal-edit-03 月视图每天最多三张，出问题和等确认的先�
   assert.match(old.list().split('<section class="dayl"')[1], /上个月发过的/, "选中过去的一天，已发布的照列");
 });
 
+test("ACC-cal-edit-03 390 宽度的周视图：上一周已发布的先收起，出问题和等确认的留着，点开全部列出", async () => {
+  const g = newGroup();
+  const monday = mondayOf(new Date());
+  const at = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() - 6, 9).getTime();
+  settled(g, newWork("发过了"), "bilibili", at, "published");
+  settled(g, newWork("限流发过"), "douyin", at, "published_limited");
+  settled(g, newWork("坏了的"), "bilibili", at + 3600e3, "failed");
+  draft(g, newWork("还没确认"), "bilibili", at + 7200e3, { approve: false });
+  const page = await openPage(g, weekHash(at), { width: 390 });
+  const listed = () => [...page.list().split('<div class="agenda">')[1].matchAll(/<a class="tt"[^>]*>([^<]+)</g)].map((m) => m[1]);
+  assert.match(page.list(), /<div class="agenda"><button [^>]*data-unfold="[^"]+">前面还有 2 条已发布</);
+  assert.deepEqual(listed(), ["坏了的", "还没确认"]);
+  assert.equal(page.cards().length, 4, "时间表不收");
+  const unfold = page.list().match(/data-unfold="([^"]+)"/)[1];
+  await page.click({ "[data-unfold]": { dataset: { unfold } } });
+  assert.deepEqual(listed().sort(), ["发过了", "限流发过", "坏了的", "还没确认"].sort());
+  assert.doesNotMatch(page.list(), /data-unfold/);
+});
+
 // ------------------------------------------------------------------ 拖动
 
 function pair(title, at = wall(2031, 3, 4, 20, 25), options) {

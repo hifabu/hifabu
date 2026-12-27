@@ -253,6 +253,7 @@ test("[03] 标题刚好 55 字可以，56 字在开浏览器之前就报错（as
 
   const bad = setup({ title: "字".repeat(56) });
   const err = await rejects(bad.adapter.publish(bad.input()), "asset_invalid");
+  assert.equal(err.failedBeforeSubmission, true);
   assert.match(err.message, /标题最多 55 字，现在是 56 字/);
   assert.equal(bad.sim.site.opened, 0, "超长标题不许开浏览器");
 });
@@ -444,6 +445,7 @@ test("ACC-dy-cover-02 依次取消、关闭、点图标和 Esc 仍关不掉，�
   const { adapter, sim, pub } = setup({ cover: COVER, faults: { coverNeverCloses: true } });
   const err = await rejects(buildHandlers([validateAdapter(adapter)]).publish({ id: `run_${pub}`, target_id: pub }), "flaky_ui");
   assert.equal(err.message, "抖音封面弹窗关不掉，没有发布");
+  assert.equal(err.failedBeforeSubmission, true);
   assert.ok(hasShot(err));
   const { log, coverDoneClicks } = sim.site;
   assert.equal(coverDoneClicks.length, 3);

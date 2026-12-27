@@ -532,12 +532,17 @@ export function buildHandlers(adapters, {
       }
 
       if (adapter.platform === "bilibili" && adapter.publish === "cli" && !componentBinary("biliup")) {
-        const error = new AdapterError("component_missing");
+        const error = new AdapterError("component_missing", undefined, { failedBeforeSubmission: true });
         applyPublishError(publishId, error);
         throw error;
       }
 
       const running = row.mode === "draft" ? "draft_running" : "auto_running";
+      const beforeSubmit = () => {
+        if (!stillCurrent() || execution?.stillCurrent() === false || getPublishRow(publishId)?.state !== running) {
+          throw new AdapterError("timeout", "发布任务已被收回");
+        }
+      };
       if (!stillCurrent()) return { skipped: true };
       if (row.state === "queued") {
         if (usesLedger && run.id) {
@@ -614,6 +619,7 @@ export function buildHandlers(adapters, {
           ...(usesLedger ? { beforeSubmit: () => {
             if (!stillCurrent()) throw new AdapterError("timeout", "发布任务已被收回");
           } } : {}),
+          ...(["douyin", "shipinhao"].includes(row.platform) && { beforeSubmit }),
           ...(row.platform === "bilibili" && { queued: true }),
           onStep: (label) => {
             if (!label || finished) return;
@@ -621,7 +627,13 @@ export function buildHandlers(adapters, {
             reportProgress();
           },
           ...(row.platform === "xiaohongshu" ? {
-            onPublishSubmitted: () => { publishSubmitted = true; },
+            onPublishSubmitted: () => {
+              submissionTransaction(() => {
+                beforeSubmit();
+                publishSubmissionLedger(row.platform).recordPublishClick(publishId, Date.now());
+              });
+              publishSubmitted = true;
+            },
             onVerificationWait: (remainingMs) => {
               if (finished) return;
               if (remainingMs == null) {

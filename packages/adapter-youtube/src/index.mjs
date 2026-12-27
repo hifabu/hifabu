@@ -84,12 +84,12 @@ export function buildRequest({ copy, meta = {}, overrides = {}, visibility = "pu
   const params = { ...asObject(meta.youtube), ...asObject(overrides.youtube) };
   const cover = selectedCover === undefined ? overrides.cover ?? params.cover ?? meta.cover : selectedCover;
   const title = String(copy.title ?? "").trim();
-  if (!title) throw new AdapterError("asset_invalid", "这条平台稿没有标题：YouTube 必须有标题，先补上再发（没有上传）");
-  if (chars(title) > MAX_TITLE_CHARS) throw new AdapterError("asset_invalid", `标题 ${chars(title)} 字，YouTube 最多 ${MAX_TITLE_CHARS} 字：改短后再发（没有上传）`);
+  if (!title) throw new AdapterError("asset_invalid", "这条平台稿没有标题：YouTube 必须有标题，先补上再发（没有上传）", { failedBeforeSubmission: true });
+  if (chars(title) > MAX_TITLE_CHARS) throw new AdapterError("asset_invalid", `标题 ${chars(title)} 字，YouTube 最多 ${MAX_TITLE_CHARS} 字：改短后再发（没有上传）`, { failedBeforeSubmission: true });
   const tags = (copy.tags ?? []).map((t) => String(t).replace(/^#+/, "").trim()).filter(Boolean);
   const description = [String(copy.body ?? "").trim(), tags.map((t) => `#${t}`).join(" ")].filter(Boolean).join("\n\n");
   if (chars(description) > MAX_DESCRIPTION_CHARS) {
-    throw new AdapterError("asset_invalid", `简介（正文加话题）${chars(description)} 字，YouTube 最多 ${MAX_DESCRIPTION_CHARS} 字：改短后再发（没有上传）`);
+    throw new AdapterError("asset_invalid", `简介（正文加话题）${chars(description)} 字，YouTube 最多 ${MAX_DESCRIPTION_CHARS} 字：改短后再发（没有上传）`, { failedBeforeSubmission: true });
   }
 
   const wanted = youtubeVisibilityOf({ visibility, overrides_json: overrides, work_meta_json: meta });
@@ -351,9 +351,9 @@ async function publish({ publishId, asset, copy: givenCopy = null, covers: selec
   const copy = givenCopy ?? resolvePublishCopy(publishId);
   const meta = asObject(copy.metaJson);
   const overrides = asObject(row.overrides_json);
-  if (!existsSync(asset)) throw new AdapterError("asset_invalid", `找不到视频文件：${asset}`);
+  if (!existsSync(asset)) throw new AdapterError("asset_invalid", `找不到视频文件：${asset}`, { failedBeforeSubmission: true });
   const size = statSync(asset).size;
-  if (!size) throw new AdapterError("asset_invalid", `视频文件是空的：${asset}`);
+  if (!size) throw new AdapterError("asset_invalid", `视频文件是空的：${asset}`, { failedBeforeSubmission: true });
   const type = VIDEO_TYPES[extname(asset).toLowerCase()];
   const info = mp4Info(asset);
   const verdict = shortsVerdict(info);
@@ -378,7 +378,7 @@ async function publish({ publishId, asset, copy: givenCopy = null, covers: selec
   }
   const recorded = publishClickError(publishId);
   if (recorded) throw recorded;
-  if (!type) throw new AdapterError("asset_invalid", `YouTube 不收这种文件（${extname(asset) || "没有扩展名"}）：换成 mp4 / mov / webm 再发`);
+  if (!type) throw new AdapterError("asset_invalid", `YouTube 不收这种文件（${extname(asset) || "没有扩展名"}）：换成 mp4 / mov / webm 再发`, { failedBeforeSubmission: true });
 
   const { clientId, source } = requireClientCredentials({ includeSource: true });
   const builtin = source === "builtin";

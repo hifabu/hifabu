@@ -67,7 +67,7 @@ async function withEvidence(tab, accountId, tag, err) {
   return e;
 }
 
-async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, onNote, tab: injectedTab = null, fillOptions = {} } = {}) {
+async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, onNote, beforeSubmit, tab: injectedTab = null, fillOptions = {} } = {}) {
   if (typeof publishId !== "string" || !publishId.trim()) throw new AdapterError("unknown", "publishId 必须是非空字符串");
   if (!dryRun) {
     const recorded = publishClickError(publishId);
@@ -84,7 +84,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
   const copy = givenCopy ?? resolvePublishCopy(publishId);
   const plan = planDraft(copy);
   const file = text(given ?? resolvePublishAsset(publishId).asset);
-  if (!file || !existsSync(file)) throw new AdapterError("asset_invalid", `找不到成片：${file || "（路径为空）"}`);
+  if (!file || !existsSync(file)) throw new AdapterError("asset_invalid", `找不到成片：${file || "（路径为空）"}`, { failedBeforeSubmission: true });
 
   // dryRun: true = 契约里的「发布前彩排」：只做本地校验，不开浏览器、不联网（check:contract 钉着这条）。
   // dryRun: "form" = 真的打开视频号助手把表单填完、读回、截图，停在「发表」前一步。
@@ -116,7 +116,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       listTimeoutMs: fillOptions.listTimeoutMs, step, signal,
       recordClick() {
         const clickedAt = Date.now();
-        if (!ledger.recordPublishClick(publishId, clickedAt)) throw publishClickError(publishId);
+        if (!ledger.recordPublishClick(publishId, clickedAt, beforeSubmit)) throw publishClickError(publishId);
         clicked = true;
         return clickedAt;
       },

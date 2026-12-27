@@ -57,12 +57,13 @@ export const IMAGE_NOTE_VISIBILITY_TEXT = {
  */
 export function planImageNote({ asset = null, files = [], visibility = "public" } = {}) {
   if (!Array.isArray(files) || !files.length) {
-    throw new AdapterError("asset_invalid", `图文笔记至少要 1 张图片：${asset ?? "素材"} 里没有可上传的图片`);
+    throw new AdapterError("asset_invalid", `图文笔记至少要 1 张图片：${asset ?? "素材"} 里没有可上传的图片`, { failedBeforeSubmission: true });
   }
   if (files.length > MAX_IMAGE_NOTE_IMAGES) {
     throw new AdapterError(
       "asset_invalid",
       `小红书图文最多 ${MAX_IMAGE_NOTE_IMAGES} 张图片（现在是 ${files.length} 张）：删掉多余的图片再发`,
+      { failedBeforeSubmission: true },
     );
   }
   const bad = files.find((file) => !IMAGE_NOTE_EXTENSIONS.has(extname(String(file)).toLowerCase()));
@@ -70,6 +71,7 @@ export function planImageNote({ asset = null, files = [], visibility = "public" 
     throw new AdapterError(
       "asset_invalid",
       `小红书图文只收 jpg / png / webp：${basename(String(bad))} 不是支持的图片格式，换一张图或用视频路径发`,
+      { failedBeforeSubmission: true },
     );
   }
 
@@ -80,6 +82,7 @@ export function planImageNote({ asset = null, files = [], visibility = "public" 
     throw new AdapterError(
       "asset_invalid",
       `小红书不认识的可见性「${visibility}」：用 public / private / friends / private_then_public`,
+      { failedBeforeSubmission: true },
     );
   }
 

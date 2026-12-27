@@ -187,7 +187,7 @@ test("ACC-shipinhao-02 位置、标注是平台稿参数：改位置、关掉标
 test("ACC-shipinhao-02 短标题：16 字（含空格）、标点白名单；不合规在确认前就拦下并说明", () => {
   assert.equal(checkShortTitle("三分钟看懂汇率《指南》：50%？"), "三分钟看懂汇率《指南》：50%？");
   assert.equal(checkShortTitle("一二三四五六七八九十一二三四五六"), "一二三四五六七八九十一二三四五六", "恰好 16 字可以");
-  assert.throws(() => checkShortTitle("一二三四五六七八九十一二三四五六七"), (e) => e.code === "asset_invalid" && /超过 16 字.*现在是 17 字/.test(e.message));
+  assert.throws(() => checkShortTitle("一二三四五六七八九十一二三四五六七"), (e) => e.code === "asset_invalid" && e.failedBeforeSubmission === true && /超过 16 字.*现在是 17 字/.test(e.message));
   assert.throws(() => checkShortTitle("一二三四五六七八九十一二三 四五六"), (e) => e.code === "asset_invalid" && /空格也算/.test(e.message), "空格也算一个字：17 个");
   for (const bad of ["你好，世界", "真的吗！", "a/b", "好#话题", "（括号）"]) {
     assert.throws(() => checkShortTitle(bad), (e) => e.code === "asset_invalid" && /不允许的符号/.test(e.message), bad);

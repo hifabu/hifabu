@@ -14,7 +14,7 @@ import { AdapterError, ERROR_CODES, toAdapterError } from "./errors.mjs";
 import { assertPublishResult, assertPublishInput } from "./contract.mjs";
 import { nextCollectAt } from "./collect-plan.mjs";
 import { DEFAULT_PUBLISH_TIMEOUT_MS } from "./config.mjs";
-import { inTransaction, hasTikTokSubmission, recordTikTokSubmission, postStorageReady, publishCoverSelection, recordCollectedSnapshot, recordPublishedPost, resolvePublishCopy, copyRowFields, expireAccountLogin, bilibiliLoginEvidence } from "./store.mjs";
+import { inTransaction, withPublishWriteLock, hasTikTokSubmission, recordTikTokSubmission, postStorageReady, publishCoverSelection, recordCollectedSnapshot, recordPublishedPost, resolvePublishCopy, copyRowFields, expireAccountLogin, bilibiliLoginEvidence } from "./store.mjs";
 import { platformLabel } from "./cards.mjs";
 import { isRoute } from "./network-route.mjs";
 import { currentPageNetworkError } from "../../driver-browser/src/index.mjs";
@@ -29,7 +29,7 @@ export function publishClickLedger(platform, label) {
   function readAll() {
     try {
       const data = JSON.parse(readStateFileSync(file()));
-      if (!data?.accounts || (data.publishClicks !== undefined && (!data.publishClicks || typeof data.publishClicks !== "object" || Array.isArray(data.publishClicks)))) {
+      if (!data?.accounts || typeof data.accounts !== "object" || Array.isArray(data.accounts) || (data.publishClicks !== undefined && (!data.publishClicks || typeof data.publishClicks !== "object" || Array.isArray(data.publishClicks)))) {
         throw new Error("记账格式无效");
       }
       return { ...data, publishClicks: data.publishClicks ?? {} };
@@ -50,12 +50,16 @@ export function publishClickLedger(platform, label) {
   }
 
   /** 在发出鼠标点击前占位。进程在点击前后任意时刻中断，都不会再次点击。 */
-  function recordPublishClick(publishId, at) {
-    const data = readAll();
-    if (Object.hasOwn(data.publishClicks, publishId)) return false;
-    Object.defineProperty(data.publishClicks, publishId, { value: at, enumerable: true });
-    writeAll(data);
-    return true;
+  function recordPublishClick(publishId, at, beforeSubmit) {
+    const record = () => {
+      beforeSubmit?.();
+      const data = readAll();
+      if (Object.hasOwn(data.publishClicks, publishId)) return false;
+      Object.defineProperty(data.publishClicks, publishId, { value: at, enumerable: true });
+      writeAll(data);
+      return true;
+    };
+    return beforeSubmit ? withPublishWriteLock(record, 5000) : record();
   }
 
   function clearPublishClick(publishId) {
@@ -212,19 +216,19 @@ export function resolvePublishAsset(publishId) {
     .get(publishId);
   if (!row) throw new AdapterError("unknown", `没有这条发布：${publishId}`);
   if (!row.version_id) {
-    throw new AdapterError("asset_invalid", `平台稿 ${publishId} 没有挂语言版本（version_id 为空），不知道该发哪个文件；没有调用平台，请在作品里重新生成这条平台稿`);
+    throw new AdapterError("asset_invalid", `平台稿 ${publishId} 没有挂语言版本（version_id 为空），不知道该发哪个文件；没有调用平台，请在作品里重新生成这条平台稿`, { failedBeforeSubmission: true });
   }
   if (!row.version_cut) {
-    throw new AdapterError("asset_invalid", `平台稿 ${publishId} 指向的语言版本 ${row.version_id} 不存在，不知道该发哪个文件；没有调用平台`);
+    throw new AdapterError("asset_invalid", `平台稿 ${publishId} 指向的语言版本 ${row.version_id} 不存在，不知道该发哪个文件；没有调用平台`, { failedBeforeSubmission: true });
   }
   if (row.cut_id && row.version_cut !== row.cut_id) {
-    throw new AdapterError("asset_invalid", `平台稿 ${publishId} 的语言版本 ${row.version_id} 不属于它的成片 ${row.cut_id}，没有调用平台`);
+    throw new AdapterError("asset_invalid", `平台稿 ${publishId} 的语言版本 ${row.version_id} 不属于它的成片 ${row.cut_id}，没有调用平台`, { failedBeforeSubmission: true });
   }
   let published;
   try { published = JSON.parse(row.overrides_json)?.relayPublishedV1; } catch { /* old overrides may not be JSON */ }
   const asset = published?.asset ?? row.asset;
   if (typeof asset !== "string" || !asset.trim()) {
-    throw new AdapterError("asset_invalid", `平台稿 ${publishId} 的语言版本 ${row.version_id}（${row.language}）没有素材路径；没有调用平台`);
+    throw new AdapterError("asset_invalid", `平台稿 ${publishId} 的语言版本 ${row.version_id}（${row.language}）没有素材路径；没有调用平台`, { failedBeforeSubmission: true });
   }
   return { asset, versionId: row.version_id, language: published?.language ?? row.language, cutId: row.version_cut };
 }
@@ -372,28 +376,50 @@ export function applyPublishResult(publishId, result, input, { collect = true } 
   return { state: result.state, id: result.id, url: result.url, followups };
 }
 
+const requestMayHaveBeenSent = (error) => error.requestSent === true || error.cause?.requestSent === true;
+
+function recordPreSubmissionFailure(publishId, error) {
+  if (error.failedBeforeSubmission !== true || requestMayHaveBeenSent(error)) return;
+  const message = String(error.message).slice(0, 500);
+  open().prepare("UPDATE publish SET failed_before_submission=1 WHERE id=?").run(publishId);
+  emit({
+    type: "publish.attempt_failed", severity: "warn", publishId,
+    payload: { error_code: error.code, message, failedBeforeSubmission: true },
+  });
+}
+
 /**
  * Applies a coded failure. Returns `{ terminal, retryable }` so the caller knows whether the queue
  * should keep trying — the adapter describes the failure, the core decides the disposition.
  */
 export function applyPublishError(publishId, err, { account = null } = {}) {
-  const error = toAdapterError(err);
+  return withPublishWriteLock(() => writePublishError(publishId, toAdapterError(err), account), 5000);
+}
+
+function writePublishError(publishId, error, account) {
   const spec = ERROR_CODES[error.code];
   const row = getPublishRow(publishId);
   if (!row) return { terminal: true, retryable: false, code: error.code };
+  if (requestMayHaveBeenSent(error)) {
+    emit({
+      type: "publish.attempt_failed", severity: "warn", publishId,
+      payload: { error_code: error.code, message: error.message, requestSent: true },
+    });
+  }
 
   if (error.code === "route_unknown" || error.code === "route_conflict") {
     if (!["queued", "auto_running", "draft_running"].includes(row.state)) {
       return { terminal: true, retryable: false, code: error.code };
     }
     // A submission reservation survives a worker crash. A late route error must not make it retryable.
-    if (err?.requestSent === true || publishSubmissionLedger(row.platform).hasPublishClick(publishId)) {
-      return applyPublishError(publishId, new AdapterError("result_unconfirmed", "投稿结果待确认，请到平台核对稿件"));
+    if (requestMayHaveBeenSent(error) || publishSubmissionLedger(row.platform).hasPublishClick(publishId)) {
+      return writePublishError(publishId, new AdapterError("result_unconfirmed", "投稿结果待确认，请到平台核对稿件"), account);
     }
     transitionPublish(publishId, spec.publishState, {
       reason: error.code,
       patch: { error_code: error.code, error_message: error.message.slice(0, 500) },
     });
+    recordPreSubmissionFailure(publishId, error);
     return { terminal: true, retryable: false, code: error.code };
   }
 
@@ -419,6 +445,7 @@ export function applyPublishError(publishId, err, { account = null } = {}) {
   if (error.code === "asset_invalid" || error.code === "component_missing") {
     if (["queued", "auto_running", "draft_running"].includes(row.state)) {
       transitionPublish(publishId, "failed", { reason: error.code });
+      recordPreSubmissionFailure(publishId, error);
       if (error.code === "component_missing") emit({
         type: "component_missing", severity: "warn", publishId,
         payload: { component: "biliup", error_code: error.code, message: error.message },
@@ -469,7 +496,10 @@ const FALLBACK_OF = {
  * `auto_running` forever: the person is told, with the reason, and the row lands in notify_pending.
  */
 export function applyTerminalFailure(publishId, err) {
-  const error = toAdapterError(err);
+  return withPublishWriteLock(() => writeTerminalFailure(publishId, toAdapterError(err)), 5000);
+}
+
+function writeTerminalFailure(publishId, error) {
   const row = getPublishRow(publishId);
   if (!row) return null;
   if (!["queued", "auto_running", "draft_running", "draft_pending", "failed"].includes(row.state)) return null;
@@ -482,6 +512,7 @@ export function applyTerminalFailure(publishId, err) {
     reason: fallback,
     patch: { fallback_reason: fallback, error_code: error.code, error_message: String(error.message).slice(0, 500) },
   });
+  recordPreSubmissionFailure(publishId, error);
   return { state: "notify_pending", fallback };
 }
 

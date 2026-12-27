@@ -3,7 +3,7 @@
 // rather than a constraint error.
 import { test, before } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -11,7 +11,8 @@ process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-store-"));
 
 const core = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
-const { recordSnapshot } = await import("../src/publish-flow.mjs");
+const { applyPublishError, recordSnapshot } = await import("../src/publish-flow.mjs");
+const { AdapterError, toAdapterError } = await import("../src/errors.mjs");
 const { DatabaseSync } = await import("node:sqlite");
 
 const db = () => core.open();
@@ -158,4 +159,46 @@ test("ACC-publish-at-06/ACC-arch-09 新库与旧库都有可空 requested_at，�
   core.migrate();
   assert.deepEqual(snapshot(), upgraded);
   assert.equal(store.getPublish(id).requested_at, scheduledAt - 60e3);
+});
+
+test("ACC-fail-row-03 升级旧库为空，旧版同码同文案写入和状态写入清空标记", () => {
+  const original = process.env.HIFABU_HOME;
+  const oldHome = mkdtempSync(join(tmpdir(), "vk-old-publish-"));
+  process.env.HIFABU_HOME = oldHome;
+  try {
+    const { db: file } = core.migrate();
+    const group = store.addGroup({ name: "旧库" });
+    const account = store.addAccount({ platform: "shipinhao", handle: "旧账号", groupId: group.id });
+    const work = store.createWork({ title: "旧稿", assetPath: "/tmp/old.mp4" });
+    const { id } = store.createPublish({ workId: work.id, accountId: account.id, timeSource: "user" });
+    db().exec("DROP TRIGGER clear_publish_failed_before_submission; ALTER TABLE publish DROP COLUMN failed_before_submission;");
+    db().prepare("UPDATE publish SET state='failed', error_code='asset_invalid', error_message='素材错误' WHERE id=?").run(id);
+    core.close();
+    core.migrate();
+    assert.equal(store.getPublish(id).failed_before_submission, null);
+
+    const error = new AdapterError("asset_invalid", "素材错误", { failedBeforeSubmission: true });
+    assert.equal(toAdapterError({ code: "asset_invalid", failedBeforeSubmission: true }).failedBeforeSubmission, undefined);
+    for (const legacyWrite of [
+      "UPDATE publish SET error_code='asset_invalid', error_message='素材错误' WHERE id=?",
+      "UPDATE publish SET state='failed' WHERE id=?",
+    ]) {
+      db().prepare("UPDATE publish SET state='auto_running' WHERE id=?").run(id);
+      applyPublishError(id, error);
+      assert.equal(store.getPublish(id).failed_before_submission, 1);
+      core.close();
+      const legacy = new DatabaseSync(file);
+      legacy.prepare(legacyWrite).run(id);
+      legacy.close();
+      core.migrate();
+      assert.equal(store.getPublish(id).state, "failed");
+      assert.equal(store.getPublish(id).error_message, "素材错误");
+      assert.equal(store.getPublish(id).failed_before_submission, null);
+      assert.equal(store.directRetryRevision(store.getPublish(id)), null);
+    }
+  } finally {
+    core.close();
+    process.env.HIFABU_HOME = original;
+    rmSync(oldHome, { recursive: true, force: true });
+  }
 });

@@ -29,13 +29,13 @@ const text = (v) => (typeof v === "string" ? v.trim() : "");
 /** 短标题：最多 16 字（空格也算），标点只能是白名单里的。不合规就说清楚，不悄悄裁掉。 */
 export function checkShortTitle(raw) {
   const t = text(raw).replace(/\s+/g, " ");
-  if (!t) throw new AdapterError("asset_invalid", "视频号短标题为空：先在这条平台稿里写一个 16 字以内的短标题");
+  if (!t) throw new AdapterError("asset_invalid", "视频号短标题为空：先在这条平台稿里写一个 16 字以内的短标题", { failedBeforeSubmission: true });
   const bad = [...new Set([...t].filter((c) => !/[\p{L}\p{N}\s]/u.test(c) && !ALLOWED_PUNCT.includes(c)))];
   if (bad.length) {
-    throw new AdapterError("asset_invalid", `视频号短标题「${t}」里有平台不允许的符号：${bad.join(" ")}。标点只能用 ${[...ALLOWED_PUNCT].join(" ")}`);
+    throw new AdapterError("asset_invalid", `视频号短标题「${t}」里有平台不允许的符号：${bad.join(" ")}。标点只能用 ${[...ALLOWED_PUNCT].join(" ")}`, { failedBeforeSubmission: true });
   }
   if (chars(t) > MAX_SHORT_TITLE) {
-    throw new AdapterError("asset_invalid", `视频号短标题「${t}」超过 ${MAX_SHORT_TITLE} 字（空格也算，现在是 ${chars(t)} 字）：改短后再确认`);
+    throw new AdapterError("asset_invalid", `视频号短标题「${t}」超过 ${MAX_SHORT_TITLE} 字（空格也算，现在是 ${chars(t)} 字）：改短后再确认`, { failedBeforeSubmission: true });
   }
   return t;
 }
@@ -45,9 +45,9 @@ export function checkDescription({ body, title, tags = [] }) {
   const main = text(body) || text(title);
   const topics = (tags ?? []).map((t) => `#${String(t).trim().replace(/^#+/, "")}`).filter((t) => t.length > 1).join(" ");
   const full = [main, topics].filter(Boolean).join("\n\n");
-  if (!full) throw new AdapterError("asset_invalid", "视频号描述为空：写一段正文或标题");
+  if (!full) throw new AdapterError("asset_invalid", "视频号描述为空：写一段正文或标题", { failedBeforeSubmission: true });
   if (chars(full) > MAX_DESCRIPTION) {
-    throw new AdapterError("asset_invalid", `视频号描述超过 ${MAX_DESCRIPTION} 字（正文加话题合计 ${chars(full)} 字）：删减后再确认`);
+    throw new AdapterError("asset_invalid", `视频号描述超过 ${MAX_DESCRIPTION} 字（正文加话题合计 ${chars(full)} 字）：删减后再确认`, { failedBeforeSubmission: true });
   }
   return full;
 }

@@ -140,6 +140,7 @@ test("同一作品图片与视频混装：适配器在本地拒绝并说人话�
     (err) =>
       err instanceof AdapterError &&
       err.code === "asset_invalid" &&
+      err.failedBeforeSubmission === true &&
       /不能把图片和视频混在一起/.test(err.message) &&
       /note-mixed/.test(err.message),
   );

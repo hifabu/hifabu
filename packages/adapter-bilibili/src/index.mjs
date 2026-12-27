@@ -208,7 +208,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
   const recorded = !dryRun && publishClickError(publishId);
   if (recorded) throw recorded;
   const unavailable = !dryRun && componentUnavailable("biliup");
-  if (unavailable) throw new AdapterError("component_missing", unavailable);
+  if (unavailable) throw new AdapterError("component_missing", unavailable, { failedBeforeSubmission: true });
   const copy = givenCopy ?? resolvePublishCopy(publishId);
   const { row, meta, overrides } = load(publishId, copy);
   const title = String(copy.title).slice(0, 80);
@@ -228,7 +228,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
   // 也问 core，不自己读作品表的素材列——那一列只是第一支成片的第一个版本。
   const asset = given ?? resolvePublishAsset(publishId).asset;
 
-  if (!asset || !existsSync(asset)) throw new AdapterError("asset_invalid", "找不到 B 站投稿成片");
+  if (!asset || !existsSync(asset)) throw new AdapterError("asset_invalid", "找不到 B 站投稿成片", { failedBeforeSubmission: true });
 
   const at = row.scheduled_at ? Number(row.scheduled_at) : null;
   const dtime = at && at > Date.now() + MIN_SCHEDULE_MS ? ["--dtime", String(Math.floor(at / 1000))] : [];

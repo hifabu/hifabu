@@ -482,8 +482,15 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       next: `确认没发出去后：vk publish retry ${publishId} --again` };
   }
 
-  function retryPublish({ publishId, again = false }, adapters = byPlatform) {
+  function retryPublish({ publishId, again = false, failureRevision }, { webRetry = false } = {}, adapters = byPlatform) {
+    if (failureRevision !== undefined) {
+      if (again) fail("这次操作不能同时重试失败稿和确认重发，请刷新后查看");
+      return store.retryBeforeSubmission(publishId, failureRevision);
+    }
     let row = store.getPublish(publishId);
+    if (webRetry && (!row || !store.resultUnconfirmed(row))) {
+      throw Object.assign(new Error("请刷新，查看当前平台稿的状态和下一步"), { code: "publish_changed" });
+    }
     if (!row) fail(`没有这条发布：${publishId}`);
     if (row.state === "published" || row.state === "published_limited") fail("这条已经发布成功，不需要重试");
     if (row.state === "queued") return { publishId, already: true, state: "queued" };
@@ -520,7 +527,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     }
     if (!guarded && adapters === byPlatform && offline && !adapters.has(row.platform) && row.error_code === "result_unconfirmed") {
       return loadAdapters({ only: [row.platform] }).then(({ adapters: installed }) =>
-        retryPublish({ publishId, again }, new Map(installed.map((adapter) => [adapter.platform, adapter]))));
+        retryPublish({ publishId, again }, { webRetry }, new Map(installed.map((adapter) => [adapter.platform, adapter]))));
     }
     // 旧稿曾把 auto 写成 draft。只有人工重试仍可发布的直发平台旧稿才恢复 auto。
     const patch = {
@@ -1676,6 +1683,13 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         ...today,
         egress: { ...today.egress, notices: egress.view({ groupId }).notices },
         canceled: store.listDroppedPublishes(groupId),
+        problems: today.problems.map((problem) => {
+          const row = store.getPublish(problem.publishId);
+          if (!row || row.state !== problem.state || row.error_code !== problem.error?.code ||
+              row.error_message !== problem.error?.message) return problem;
+          const failureRevision = store.directRetryRevision(row);
+          return failureRevision && !store.coveredByFor(row) ? { ...problem, failureRevision } : problem;
+        }),
         awaiting: today.awaiting.map((w) => ({
           ...w,
           cuts: w.cuts.map((c) => ({
@@ -2243,7 +2257,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
     "approval.apply": ({ token, decision }) => applyApproval(token, decision, { actor: "cli" }),
 
-    "publish.retry": (args) => retryPublish(args),
+    "publish.retry": (args, context) => retryPublish(args, context),
 
     "publish.drop": (args) => {
       const result = store.dropPublish(args);

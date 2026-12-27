@@ -1248,6 +1248,7 @@ test("文件被 YouTube 判为损坏（failureReason）：asset_invalid 终态 +
   assert.equal(p.state, "failed");
   assert.equal(p.error_code, "asset_invalid");
   assert.match(p.error_message, /处理不了这个视频文件/);
+  assert.equal(p.failed_before_submission, null);
   assert.equal(inserts(), 1);
 });
 

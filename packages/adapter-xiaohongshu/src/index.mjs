@@ -140,12 +140,12 @@ export function planNote(row) {
   const body = text(meta.body) || title;
   const tags = Array.isArray(meta.tags) ? meta.tags.map(text).filter(Boolean) : [];
 
-  if (!title) throw new AdapterError("asset_invalid", "小红书标题为空");
+  if (!title) throw new AdapterError("asset_invalid", "小红书标题为空", { failedBeforeSubmission: true });
   if ([...title].length > MAX_TITLE) {
-    throw new AdapterError("asset_invalid", `小红书标题超过 ${MAX_TITLE} 字（现在是 ${[...title].length} 字）：换一个更短的标题`);
+    throw new AdapterError("asset_invalid", `小红书标题超过 ${MAX_TITLE} 字（现在是 ${[...title].length} 字）：换一个更短的标题`, { failedBeforeSubmission: true });
   }
-  if (body.length > MAX_BODY) throw new AdapterError("asset_invalid", `小红书正文超过 ${MAX_BODY} 字（现在是 ${body.length} 字）`);
-  if (tags.length > MAX_TAGS) throw new AdapterError("asset_invalid", `小红书话题最多 ${MAX_TAGS} 个`);
+  if (body.length > MAX_BODY) throw new AdapterError("asset_invalid", `小红书正文超过 ${MAX_BODY} 字（现在是 ${body.length} 字）`, { failedBeforeSubmission: true });
+  if (tags.length > MAX_TAGS) throw new AdapterError("asset_invalid", `小红书话题最多 ${MAX_TAGS} 个`, { failedBeforeSubmission: true });
   const cover = text(overrides.cover ?? overrides.xiaohongshu?.cover ?? meta.xiaohongshu?.cover ?? meta.cover) || null;
   return { title, body, tags, ...(cover ? { cover } : {}) };
 }
@@ -789,17 +789,18 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
     // 素材路径由 core 按平台稿的语言版本解析后传入（ACC-v2-confirm-07）；直接调用（dry-run、测试）时
     // 也问 core，不自己读作品表的素材列——那一列只是第一支成片的第一个版本。
     const asset = text(given ?? resolvePublishAsset(publishId).asset);
-    if (!existsSync(asset)) throw new AdapterError("asset_invalid", `找不到素材：${asset}`);
+    if (!existsSync(asset)) throw new AdapterError("asset_invalid", `找不到素材：${asset}`, { failedBeforeSubmission: true });
 
     // 能力声明的本地兜底：内核已在创建前拦过（ACC-publish-04 / ACC-publish-06），但库里可能
     // 还有旧行，或者有人直接调适配器。视频是「一个文件」，图文是「一个目录里的 1–18 张图片」；
     // 混装目录绝不能被当成视频硬传——那正是「发布无声卡死」的起点。
     const set = assetSetOf(asset);
-    if (!set.files.length) throw new AdapterError("asset_invalid", `找不到素材文件：${asset}`);
+    if (!set.files.length) throw new AdapterError("asset_invalid", `找不到素材文件：${asset}`, { failedBeforeSubmission: true });
     if (set.mixed) {
       throw new AdapterError(
         "asset_invalid",
         `同一个作品不能把图片和视频混在一起：${basename(asset)} 里两种都有。拆成两个作品再发，或只留其中一种`,
+        { failedBeforeSubmission: true },
       );
     }
     const kind = set.kind;
@@ -807,10 +808,11 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       throw new AdapterError(
         "asset_invalid",
         `认不出小红书素材类型：${basename(asset)}。发视频给一个视频文件，发图文给一个 1–18 张图片的目录`,
+        { failedBeforeSubmission: true },
       );
     }
     if (kind === "video" && set.files.length > 1) {
-      throw new AdapterError("asset_invalid", `视频作品只能放一个视频文件：${asset} 里有 ${set.files.length} 个文件`);
+      throw new AdapterError("asset_invalid", `视频作品只能放一个视频文件：${asset} 里有 ${set.files.length} 个文件`, { failedBeforeSubmission: true });
     }
     // 图文的平台口径（1–18 张、jpg/png/webp、可见性）在打开浏览器之前就判定。
     imagePlan = kind === "image" ? planImageNote({ asset, files: set.files, visibility: row.visibility ?? "public" }) : null;

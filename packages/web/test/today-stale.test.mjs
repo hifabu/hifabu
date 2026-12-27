@@ -92,7 +92,8 @@ test("ACC-today-stale-02 旧作品把现在就发放进菜单，先核对发往�
   assert.match(main.innerHTML, /<summary class="more"[^>]*>⋯<\/summary><div class="more-pop"><button class="more-item"[^>]+data-confirm="old" data-mode="now">现在就发/);
   assert.doesNotMatch(main.innerHTML, /确认，按时间发/);
   assert.match(main.innerHTML, /去设置/);
-  assert.match(main.innerHTML, /再试一次/);
+  assert.match(main.innerHTML, /去作品页核对/);
+  assert.doesNotMatch(main.innerHTML, /再试一次/);
 
   const confirmation = main.innerHTML.match(/<dialog[^>]*>(.*?)<\/dialog>/)[1];
   assert.match(confirmation, /B站/);

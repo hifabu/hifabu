@@ -128,6 +128,7 @@ export function checkDuration(creator, durationSec) {
     throw new AdapterError(
       "asset_invalid",
       `视频 ${Math.ceil(durationSec)} 秒，超过这个账号在 TikTok 允许的最长 ${max} 秒：剪短后再发（没有上传）`,
+      { failedBeforeSubmission: true },
     );
   }
 }
@@ -281,9 +282,9 @@ async function publish({ publishId, asset, copy: givenCopy = null, dryRun = fals
     const problem = tiktokDisclosureProblem(settings, settings.privacyLevel);
     if (problem) throw new AdapterError("platform_reject", problem);
   }
-  if (!existsSync(asset)) throw new AdapterError("asset_invalid", `找不到视频文件：${asset}`);
+  if (!existsSync(asset)) throw new AdapterError("asset_invalid", `找不到视频文件：${asset}`, { failedBeforeSubmission: true });
   const size = statSync(asset).size;
-  if (!size) throw new AdapterError("asset_invalid", `视频文件是空的：${asset}`);
+  if (!size) throw new AdapterError("asset_invalid", `视频文件是空的：${asset}`, { failedBeforeSubmission: true });
 
   onStep?.("检查 TikTok 授权");
   const { token } = await ensureAccessToken(row.credential_ref, { signal });

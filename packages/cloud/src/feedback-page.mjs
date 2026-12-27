@@ -37,7 +37,7 @@ const style = `
 .board-result { position: sticky; bottom: 12px; z-index: 1; background: var(--paper); }
 .board-result button, .board-result a { white-space: nowrap; }
 .board .waiting { border-top: 1px solid var(--line); padding-top: 10px; }
-@media (min-width: 761px) and (hover: hover) and (pointer: fine) {
+@media (hover: hover) and (pointer: fine) {
   .board-card:not(:hover):not(:focus-within) .board-actions { opacity: 0; }
 }
 .item:hover { border-color: var(--ink-muted); }
@@ -83,7 +83,7 @@ summary { cursor: pointer; min-height: 34px; padding-block: 5px; }
 .feedback [hidden] { display: none; }
 .empty { padding: 36px 0; text-align: center; }
 @media (any-pointer: coarse) {
-  .board-card .board-actions { opacity: 1; }
+  .board-card:not(:hover):not(:focus-within) .board-actions { opacity: 1; }
 }
 @media (max-width: 760px) {
   body { padding: 16px; }
@@ -128,6 +128,7 @@ function runFeedbackPage(routes, canonicalFeedbackId) {
   const refreshNeeded = new Set();
   const expanded = new Set();
   const narrow = matchMedia("(max-width: 760px)");
+  const finePointer = matchMedia("(any-pointer: fine)");
   let pointerType;
   let dragging;
   let resultBar;
@@ -254,7 +255,7 @@ function runFeedbackPage(routes, canonicalFeedbackId) {
   function boardCard(item) {
     const destinations = boardMoves[item.status];
     const disabled = saving.has(item.id) || refreshNeeded.has(item.id);
-    const dragEnabled = !narrow.matches && destinations.length > 0 && !disabled;
+    const dragEnabled = finePointer.matches && destinations.length > 0 && !disabled;
     const card = el("article", { class: "board-card", "data-card": item.id, draggable: String(dragEnabled),
       "aria-busy": String(saving.has(item.id)) }, itemLink(item));
     const title = card.firstElementChild;
@@ -410,7 +411,7 @@ function runFeedbackPage(routes, canonicalFeedbackId) {
     root.replaceChildren(el("div", { class: "section" },
       el("h1", {}, fresh.length ? "有 " + fresh.length + " 条反馈待确认" : "没有反馈待确认"),
       p(!items.length ? "用户在 Claude 里说「提个问题」就会到这里。" :
-        narrow.matches ? "用卡片上的按钮决定做不做。" : "把卡片拖到「在做」或「不做」，也可以用卡片上的按钮。", "muted")),
+        finePointer.matches ? "把卡片拖到「在做」或「不做」，也可以用卡片上的按钮。" : "用卡片上的按钮决定做不做。", "muted")),
     el("div", { class: "board" },
       dropColumn(el("section", { class: "section", "aria-label": "待确认" }, el("h2", {}, "待确认 " + fresh.length),
         group(fresh), waiting.length ? el("div", { class: "section waiting" }, el("h3", {}, "等对方补充"), group(waiting)) : null), "return"),
@@ -813,7 +814,11 @@ function runFeedbackPage(routes, canonicalFeedbackId) {
       location.reload();
     }
   });
-  if (admin && id === null) narrow.addEventListener("change", () => { if (adminSummaries) renderList(); });
+  if (admin && id === null) {
+    const refreshLayout = () => { if (adminSummaries) renderList(); };
+    narrow.addEventListener("change", refreshLayout);
+    finePointer.addEventListener("change", refreshLayout);
+  }
   if (id === null) loadList();
   else loadDetail();
 }

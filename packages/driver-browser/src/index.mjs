@@ -400,23 +400,50 @@ function removeMarker(profile) {
 const processQueryOptions = { encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true };
 const windowsTool = (...parts) => join(process.env.SystemRoot || "C:\\Windows", "System32", ...parts);
 
-function runPowerShell(command, env = process.env) {
-  return execFileSync(windowsTool("WindowsPowerShell", "v1.0", "powershell.exe"), [
+function powerShellArgs(command) {
+  return [
     "-NoProfile", "-NonInteractive", "-Command",
     `$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; ${command}`,
-  ], { ...processQueryOptions, env }).trim();
+  ];
 }
 
-function windowsProcesses() {
-  const output = runPowerShell("Get-CimInstance Win32_Process | ForEach-Object { @($_.ProcessId, $_.ParentProcessId, $_.CreationDate.Ticks) -join ' ' }");
+function runPowerShell(command, env = process.env) {
+  return execFileSync(windowsTool("WindowsPowerShell", "v1.0", "powershell.exe"), powerShellArgs(command), { ...processQueryOptions, env }).trim();
+}
+
+function runPowerShellAsync(command, env = process.env) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(windowsTool("WindowsPowerShell", "v1.0", "powershell.exe"), powerShellArgs(command), { ...processQueryOptions, env });
+    const chunks = [];
+    let bytes = 0;
+    child.stdout.on("data", (chunk) => {
+      bytes += chunk.length;
+      // 与 execFileSync 一样，限制 stdout 为 1 MiB。
+      if (bytes > 1024 * 1024) {
+        reject(new Error("PowerShell 进程查询输出超过 1 MiB"));
+        child.kill();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    child.once("error", reject);
+    child.once("close", (code, signal) => {
+      if (code === 0) resolve(Buffer.concat(chunks).toString(processQueryOptions.encoding).trim());
+      else reject(new Error(`PowerShell 进程查询失败（${signal ? `信号 ${signal}` : `退出码 ${code}`}）`));
+    });
+  });
+}
+
+export async function windowsProcesses(query = runPowerShellAsync) {
+  const output = await query("Get-CimInstance Win32_Process | ForEach-Object { @($_.ProcessId, $_.ParentProcessId, $_.CreationDate.Ticks) -join ' ' }");
   return output.split(/\r?\n/).filter(Boolean).map((line) => {
     const [pid, parent, created] = line.trim().split(/\s+/);
     return { pid: Number(pid), parent: Number(parent), created };
   });
 }
 
-function windowsDescendants(pid) {
-  const processes = windowsProcesses().filter((proc) => proc.created);
+export async function windowsDescendants(pid, query = runPowerShellAsync) {
+  const processes = (await windowsProcesses(query)).filter((proc) => proc.created);
   const root = processes.find((proc) => proc.pid === Number(pid));
   if (!root) return [];
   const tree = new Map([[root.pid, root.created]]);
@@ -432,14 +459,14 @@ function windowsDescendants(pid) {
   return [...tree];
 }
 
-async function reapWindowsDescendants(descendants) {
+export async function reapWindowsDescendants(descendants, { query = runPowerShellAsync, kill = killByPid, wait = waitPidGone } = {}) {
   // Chrome normally closes its own children. Give them time to finish after the browser exits.
-  const exited = await Promise.all(descendants.map(([pid]) => waitPidGone(pid, 2000)));
+  const exited = await Promise.all(descendants.map(([pid]) => wait(pid, 2000)));
   if (exited.every(Boolean)) return;
-  const current = new Map(windowsProcesses().map(({ pid, created }) => [pid, created]));
+  const current = new Map((await windowsProcesses(query)).map(({ pid, created }) => [pid, created]));
   const remaining = descendants.filter(([pid, created]) => current.get(pid) === created);
-  for (const [pid] of remaining) killByPid(pid);
-  const gone = await Promise.all(remaining.map(([pid]) => waitPidGone(pid, 2000)));
+  for (const [pid] of remaining) kill(pid);
+  const gone = await Promise.all(remaining.map(([pid]) => wait(pid, 2000)));
   if (gone.some((exited) => !exited)) throw new Error("Chrome 子进程未能关闭");
 }
 
@@ -1036,7 +1063,7 @@ async function closeVerifiedBrowser({ port, pid }, profile) {
 async function closeBrowser(port, pid, verify, child) {
   const hasPid = Number.isInteger(Number(pid)) && Number(pid) > 1;
   const waitForExit = (timeout) => hasPid ? waitPidGone(pid, timeout) : waitDown(port, timeout);
-  const descendants = isWindows && hasPid ? windowsDescendants(pid) : [];
+  const descendants = isWindows && hasPid ? await windowsDescendants(pid) : [];
   let ws;
   try {
     try {

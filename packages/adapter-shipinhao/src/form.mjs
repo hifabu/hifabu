@@ -61,25 +61,77 @@ export async function readForm(tab) {
 
 const squash = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
 
+const isVisible = `(e) => e.checkVisibility({ visibilityProperty: true, opacityProperty: true })`;
+const visibleEdits = `(R) => [...(R?.querySelectorAll('.edit-btn') ?? [])].filter(${isVisible})`;
 const dialogInput = `[...${R}.querySelectorAll('.weui-desktop-dialog__bd')].find((d) => d.offsetParent)?.querySelector('input[type=file][accept*=image]')`;
 const popover = `[...${R}.querySelectorAll('button')].find((e) => e.offsetParent && e.innerText.trim() === '直接编辑')`;
 const editorClosed = `!(${dialogInput} || ${popover})`;
 
-async function uploadCover(tab, nth, img) {
-  const visibleEdit = (nth) => `(R) => [...R.querySelectorAll('*')].filter((e) => e.children.length === 0 && e.innerText?.trim() === '编辑' && e.offsetParent)[${nth}]`;
+async function coverPageSummary(tab) {
+  const summary = await tab.eval(`(() => {
+    const R = ${R};
+    const visible = ${isVisible};
+    const roots = [document, R].filter(Boolean);
+    const dialogs = roots.flatMap((root) => [...root.querySelectorAll(
+      'dialog[open], [role=dialog], [role=alertdialog], [aria-modal=true], .weui-desktop-dialog__bd',
+    )]).filter(visible);
+    // 只记录固定控件文案；未知按钮可能带账号名或作品内容。
+    const labels = ['编辑', '直接编辑', '确认', '取消', '保存草稿', '手机预览', '发表'];
+    const buttons = roots.flatMap((root) => [...root.querySelectorAll('button, [role=button]')])
+      .filter(visible).slice(0, 10)
+      .map((button) => {
+        const label = button.innerText?.trim();
+        return label && labels.includes(label) ? label : '〈其他〉';
+      });
+    return {
+      cards: (${visibleEdits})(R).length,
+      dialog: dialogs.length > 0,
+      imageInput: dialogs.some((dialog) => dialog.querySelector('input[type=file][accept*=image]')),
+      buttons,
+    };
+  })()`);
+  return `可见 .edit-btn：${summary.cards}；可见弹窗：${summary.dialog ? "有" : "无"}；弹窗内图片上传框：${summary.imageInput ? "有" : "无"}；可见按钮：${summary.buttons.join("、") || "无"}`;
+}
+
+async function uploadCover(tab, nth, img, captureCoverFailure) {
+  const visibleEdit = `(R) => (${visibleEdits})(R)[${nth}]`;
   const preview = `(() => {
-    const card = [...${R}.querySelectorAll('.edit-btn')].filter((e) => e.offsetParent)[${nth}]?.parentElement;
+    const card = (${visibleEdit})(${R})?.parentElement;
     const img = card?.querySelector('img');
     return img?.currentSrc || img?.getAttribute('src') || card?.querySelector('[style*=background-image]')?.style.backgroundImage || '';
   })()`;
   const before = await tab.eval(preview);
   const confirmBtn = visibleBtn("确认", true);
   let opened = "";
+  let blocked = 0;
+  let clicks = 0;
   for (let i = 0; i < 3 && !opened; i++) {
-    await clickOn(tab, visibleEdit(nth), "封面编辑");
+    const point = await at(tab, visibleEdit);
+    if (!point) {
+      await sleep(800);
+      continue;
+    }
+    const clicked = await tab.click(point, { beforePress: () => tab.eval(`(() => {
+      const R = ${R};
+      const edit = (${visibleEdit})(R);
+      return !!edit && document.elementFromPoint(...${q(point)}) === R.host
+        && edit.contains(R.elementFromPoint(...${q(point)}));
+    })()`) });
+    await sleep(800);
+    if (clicked === false) {
+      blocked++;
+      continue;
+    }
+    clicks++;
     opened = await tab.waitFor(`${dialogInput} ? 'dialog' : ${popover} ? 'popover' : ''`, [], { timeout: 12e3, what: "封面编辑框" }).catch(() => "");
   }
-  if (!opened) throw new AdapterError("flaky_ui", "点了三次「编辑」，封面编辑框都没有打开");
+  if (!opened) {
+    const shot = await captureCoverFailure?.().catch(() => null);
+    const summary = await coverPageSummary(tab).catch(() => "页面结构摘要不可用");
+    const attempt = clicks === 3 ? "点了三次「编辑」" : `尝试三次，点了 ${clicks} 次「编辑」`;
+    const obstruction = blocked ? `（${blocked} 次落点被挡住或已不在封面卡片上）` : "";
+    throw new AdapterError("flaky_ui", `${attempt}，封面编辑框都没有打开${obstruction}；${summary}${shot ? `；现场截图：${shot}` : ""}`);
+  }
   if (opened === "popover") {
     await clickOn(tab, visibleBtn("直接编辑", true), "直接编辑");
     await tab.waitFor(`!!${dialogInput}`, [], { timeout: 15e3, what: "封面上传控件" });
@@ -98,7 +150,7 @@ async function uploadCover(tab, nth, img) {
 /**
  * 填表并逐项回读。
  * plan: { file, shortTitle, description, location, aiMark, covers: { profile?, share? } | null }
- * hooks: { step, signal, onUploadProgress, uploadTimeoutMs }
+ * hooks: { step, signal, onUploadProgress, uploadTimeoutMs, captureCoverFailure }
  */
 export async function fillDraft(tab, plan, options = {}) {
   try {
@@ -111,7 +163,7 @@ export async function fillDraft(tab, plan, options = {}) {
 }
 
 async function fillDraftSteps(tab, plan, options) {
-  const { step = () => {}, signal, onUploadProgress, uploadTimeoutMs = UPLOAD_TIMEOUT_MS } = options;
+  const { step = () => {}, signal, onUploadProgress, uploadTimeoutMs = UPLOAD_TIMEOUT_MS, captureCoverFailure } = options;
   step("打开视频号助手发表页");
   const where = await tab.waitFor(WHERE, [], { timeout: 90e3, every: 1000, what: "视频号助手发表页" });
   if (where === "login") throw new AdapterError("auth", EXPIRED);
@@ -139,7 +191,7 @@ async function fillDraftSteps(tab, plan, options) {
   if (covers) {
     step("设置封面");
     // 一张卡片传一张图：9:16 的成片一张（3:4 个人主页），16:9 的两张（再加 4:3 分享）。
-    const cards = await tab.eval(`(() => { const R = ${R}; return [...R.querySelectorAll('.edit-btn')].filter((e) => e.offsetParent).length; })()`);
+    const cards = await tab.eval(`(${visibleEdits})(${R}).length`);
     const want = Math.max(1, Math.min(cards, 2));
     const shots = [covers.profile, covers.share].slice(0, want);
     for (const [nth, img] of shots.entries()) {
@@ -150,7 +202,7 @@ async function fillDraftSteps(tab, plan, options) {
           notes.push(`封面没设上：${label}封面文件不存在或不是文件`);
           continue;
         }
-        await uploadCover(tab, nth, img);
+        await uploadCover(tab, nth, img, captureCoverFailure);
       } catch (err) {
         signal?.throwIfAborted();
         if (await tab.eval(ON_LOGIN)) throw new AdapterError("auth", EXPIRED, { cause: err });

@@ -32,6 +32,7 @@ export class El {
   add(k) { k.parent = this; this.children.push(k); return k; }
   get shown() { return !this.hidden && (!this.parent || this.parent.shown); }
   checkVisibility() { return this.shown; }
+  contains(node) { return node === this || this.all().includes(node); }
   get childNodes() { return [...this.children, { nodeType: 3, textContent: this.text }]; }
   get parentElement() { return this.parent; }
   get offsetParent() { return this.shown ? (this.parent ?? this) : null; }
@@ -97,6 +98,9 @@ export class ChannelsMock {
     this.covers = [];         // 每张卡片传了什么
     this.dialogFor = null;
     this.editClicks = 0;
+    this.blockedCoverHits = 0;
+    this.coverOverlay = leaf("cover-overlay", "遮挡");
+    this.coverOverlay.onclick = () => this.log.push("click:遮挡");
     this.ai = null;
     this.qrSerial = 1;
     this.loginPhase = "waiting";
@@ -118,6 +122,14 @@ export class ChannelsMock {
       },
       querySelector: (sel) => (sel === "wujie-app" ? self.host : self.top.querySelector(sel)),
       querySelectorAll: (sel) => self.top.querySelectorAll(sel),
+      elementFromPoint: (x, y) => {
+        const hit = self.hitAt(x, y);
+        if (hit === self.coverOverlay && self.o.coverOverlayRoot === "document") {
+          self.blockedCoverHits++;
+          return hit;
+        }
+        return hit && (hit === self.coverOverlay || self.body?.contains(hit)) ? self.host : hit;
+      },
       get body() { return self.top; },
       get activeElement() { return self.active; },
     };
@@ -130,6 +142,12 @@ export class ChannelsMock {
     const body = el("body", {}, []);
     this.host = el("wujie-app", {}, []);
     this.host.shadowRoot = el("root", {}, [body]);
+    this.host.shadowRoot.host = this.host;
+    this.host.shadowRoot.elementFromPoint = (x, y) => {
+      const hit = this.hitAt(x, y);
+      if (hit === this.coverOverlay) this.blockedCoverHits++;
+      return hit;
+    };
     this.body = body;
     if (this.path === HOME_PATH) {
       if (this.o.homeId !== "missing") (this.o.homeId === "document" ? this.top : body).add(leaf("account", "视频号ID：sph_test"));
@@ -143,6 +161,14 @@ export class ChannelsMock {
     file.onchange = () => this.onVideo();
     body.add(file);
     body.add(leaf("tip", "发表视频"));
+    if (this.o.unrelatedEdit) {
+      const edit = body.add(leaf("other-edit", "编辑", "button"));
+      edit.onclick = () => this.log.push("click:无关编辑");
+    }
+    if (this.o.diagnosticButtons) {
+      const dialog = body.add(el("div", { role: "dialog" }));
+      for (const label of this.o.diagnosticButtons) dialog.add(leaf("btn", label, "button"));
+    }
     if (this.uploaded) this.buildProcessed(body);
     const editor = leaf("input-editor", this.descriptionText ?? "");
     editor.attrs.contenteditable = "true";
@@ -290,6 +316,7 @@ export class ChannelsMock {
 
   /** 每读一次页面（求值）推进一步：上传处理、封面上传中的转圈都靠读的次数前进，不靠真实时间。 */
   tick() {
+    this.coverOverlayCleared = this.blockedCoverHits >= (this.o.coverOverlayChecks ?? Infinity);
     if (this.uploaded && this.path === CREATE_PATH) {
       this.polls += 1;
       if (this.o.expireAfterUpload && this.polls > 1) { this.path = LOGIN_PATH; this.rebuild(); return; }
@@ -317,8 +344,14 @@ export class ChannelsMock {
       a.value = this.shortTitle;
     }
   }
+  hitAt(x, y) {
+    const hit = [this.body, this.top].filter(Boolean).flatMap((r) => [r, ...r.all()]).find((e) =>
+      e.shown && Math.abs(e.getBoundingClientRect().y + 10 - y) < 1 && Math.abs(e.getBoundingClientRect().x + 30 - x) < 1);
+    if (hit?.className === "edit-btn" && this.o.coverOverlayRoot && !this.coverOverlayCleared) return this.coverOverlay;
+    return hit ?? null;
+  }
   clickAt([x, y]) {
-    const hit = [this.body, this.top].filter(Boolean).flatMap((r) => [r, ...r.all()]).find((e) => Math.abs(e.getBoundingClientRect().y + 10 - y) < 1 && Math.abs(e.getBoundingClientRect().x + 30 - x) < 1);
+    const hit = this.hitAt(x, y);
     if (!hit) return;
     let e = hit;
     const focusable = (n) => n.tag === "input" || n.className.includes("input-editor");
@@ -373,7 +406,8 @@ export function fakeTab(page, { hooks = {} } = {}) {
       }
     },
     async click(p, { beforePress } = {}) {
-      if (await beforePress?.() !== false) page.clickAt(p);
+      if (await beforePress?.() === false) return false;
+      page.clickAt(p);
     },
     async type(text) { page.typeText(text); },
     async key() {},

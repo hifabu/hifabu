@@ -700,7 +700,7 @@ window.VKPanel = function createPanel(state) {
     box.innerHTML = `<video muted playsinline preload="auto" data-frame-preview aria-hidden="true"></video><div class="tk-frame-controls"><h4>TikTok · ${esc(card.dataset.label)}</h4>` +
       '<p class="sub" data-frame-loading role="status">正在读取视频…</p><div class="tk-frame-strip" hidden><canvas aria-hidden="true" hidden></canvas><input type="range" min="0" max="0" step="100" aria-label="视频里的时间"></div>' +
       '<div class="tk-frame-step" hidden><button class="btn" type="button" data-frame-step="-100">往前 0.1 秒</button><output></output><button class="btn" type="button" data-frame-step="100">往后 0.1 秒</button></div>' +
-      '<p class="cvbad" data-frame-error role="alert" hidden></p><div class="tk-frame-actions"><button class="btn pri" type="button" data-frame-save disabled>用这一帧</button><button class="btn" type="button" data-frame-cancel>取消</button>' +
+      '<p class="cvbad" data-frame-error role="alert" hidden></p><div class="tk-frame-actions"><button class="btn" type="button" data-frame-save disabled>用这一帧</button><button class="btn" type="button" data-frame-cancel>取消</button>' +
       (Number(card.dataset.ms) ? '<button class="btn" type="button" data-frame-reset disabled>改回第一帧</button>' : "") + '</div></div>';
     const range = box.querySelector("input"), video = box.querySelector("video");
     const abort = new AbortController();

@@ -74,14 +74,14 @@ function runLocal(command, args, { signal, monitor }) {
   });
 }
 
-async function localFile(file, hashFile, signal) {
+async function localFile(file) {
   if (!isAbsolute(file.path)) throw problem("first_frame_source", "素材不是本机文件。");
   const path = await realpath(file.path);
   const info = await stat(path);
-  if (!info.isFile() || info.size !== file.size || await hashFile(path, { signal }) !== file.sha256.toLowerCase()) {
+  if (!info.isFile() || info.size !== file.size) {
     throw problem("first_frame_source", "素材在登记后发生变化。");
   }
-  return { path, info };
+  return { path, info, sha256: file.sha256.toLowerCase() };
 }
 
 async function assertUnchanged({ path, info }) {
@@ -147,7 +147,7 @@ export function createFirstFrame({ hashFile, disk = statfs, timeout = timeoutFor
     };
     try {
       arm(60_000);
-      const sourceFile = await localFile(fileOf(cut.video), hashFile, signal);
+      const sourceFile = await localFile(fileOf(cut.video));
       const source = sourceFile.path;
       const original = await metadata(source);
       const video = original.streams?.find((stream) => stream.codec_type === "video" && !stream.disposition?.attached_pic);
@@ -162,8 +162,13 @@ export function createFirstFrame({ hashFile, disk = statfs, timeout = timeoutFor
       const { width, height } = geometry(video);
       const cover = coverFor(cut, width, height);
       if (!cover) return null;
-      const imageFile = await localFile(fileOf(cover), hashFile, signal);
+      const imageFile = await localFile(fileOf(cover));
       const image = imageFile.path;
+      for (const file of [sourceFile, imageFile]) {
+        if (await hashFile(file.path, { signal }) !== file.sha256) {
+          throw problem("first_frame_source", "素材在登记后发生变化。");
+        }
+      }
       const maxBytes = Math.min(maxVideoBytes, cut.video.size * 3);
       const highDepth = /(?:10|12|14|16)(?:le|be)$/.test(video.pix_fmt);
       const pix = highDepth ? "yuv420p10le" : "yuv420p";

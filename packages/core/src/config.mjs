@@ -50,6 +50,7 @@ export const feishuAppId = () => readConfig().channel?.feishu?.app_id ?? null;
  */
 export const DEFAULT_PUBLISH_TIMEOUT_MS = 5 * 60e3;
 export const DEFAULT_PUBLISH_MAX_MS = 60 * 60e3;
+export const DEFAULT_PUBLISH_UPLOAD_MAX_MS = 4 * 60 * 60e3;
 
 export function publishTimeoutMs() {
   const raw = readEnv("HIFABU_PUBLISH_TIMEOUT_MS") ?? readConfig().publish?.timeout_ms;
@@ -57,8 +58,12 @@ export function publishTimeoutMs() {
   return Number.isFinite(ms) && ms > 0 ? ms : DEFAULT_PUBLISH_TIMEOUT_MS;
 }
 
-export function publishMaxMs() {
+export function explicitPublishMaxMs() {
   const raw = readEnv("HIFABU_PUBLISH_MAX_MS") ?? readConfig().publish?.max_ms;
   const ms = Number(raw);
-  return Number.isFinite(ms) && ms > 0 ? ms : DEFAULT_PUBLISH_MAX_MS;
+  return Number.isFinite(ms) && ms > 0 ? ms : null;
+}
+
+export function publishMaxMs() {
+  return explicitPublishMaxMs() ?? DEFAULT_PUBLISH_MAX_MS;
 }

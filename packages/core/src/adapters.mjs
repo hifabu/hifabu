@@ -10,9 +10,9 @@ import { join, dirname } from "node:path";
 import { open, transitionPublish, emit, enqueue } from "./index.mjs";
 import { validateAdapter } from "./contract.mjs";
 import { AdapterError, toAdapterError } from "./errors.mjs";
-import { recordSnapshot, applyPublishResult, applyPublishError, getPublishRow, publishInputFor, publishSubmissionLedger, submissionTransaction, submissionRouteFingerprint, SubmissionReservationError, usesSubmissionLedger, INTERNATIONAL_SUBMISSION_PLATFORMS } from "./publish-flow.mjs";
+import { recordSnapshot, applyPublishResult, applyPublishError, getPublishRow, publishInputFor, publishSubmissionLedger, submissionTransaction, submissionRouteFingerprint, SubmissionReservationError, BilibiliUploadIncomplete, usesSubmissionLedger, INTERNATIONAL_SUBMISSION_PLATFORMS } from "./publish-flow.mjs";
 import { nextCollectAt } from "./collect-plan.mjs";
-import { publishTimeoutMs as configuredPublishTimeoutMs, publishMaxMs as configuredPublishMaxMs } from "./config.mjs";
+import { publishTimeoutMs as configuredPublishTimeoutMs, explicitPublishMaxMs, DEFAULT_PUBLISH_MAX_MS, DEFAULT_PUBLISH_UPLOAD_MAX_MS } from "./config.mjs";
 import { LOGIN_TRACKED, takeCheckTrigger } from "./scheduler.mjs";
 import { recordLogin } from "./egress.mjs";
 import { computeLoginClock, loginRecords } from "./overview.mjs";
@@ -278,12 +278,14 @@ export const RUNNABLE_PUBLISH_STATES = ["queued", "auto_running", "draft_running
 
 export function buildHandlers(adapters, {
   resolveSubmissionRoute,
-  log = () => {}, publishTimeoutMs = configuredPublishTimeoutMs(), publishMaxMs = configuredPublishMaxMs(),
+  log = () => {}, publishTimeoutMs = configuredPublishTimeoutMs(), publishMaxMs,
 } = {}) {
   const byPlatform = new Map(adapters.map((a) => [a.platform, a]));
   const handlers = {};
   const timeoutMs = Number.isFinite(Number(publishTimeoutMs)) && Number(publishTimeoutMs) > 0 ? Number(publishTimeoutMs) : configuredPublishTimeoutMs();
-  const maxMs = Number.isFinite(Number(publishMaxMs)) && Number(publishMaxMs) > 0 ? Number(publishMaxMs) : configuredPublishMaxMs();
+  const explicitMaxMs = Number.isFinite(Number(publishMaxMs)) && Number(publishMaxMs) > 0
+    ? Number(publishMaxMs) : explicitPublishMaxMs();
+  const maxMs = explicitMaxMs ?? DEFAULT_PUBLISH_MAX_MS;
   const recordedPublishError = (adapter, publishId) => {
     try {
       return adapter.adapter.publishClickError?.(publishId);
@@ -562,12 +564,16 @@ export function buildHandlers(adapters, {
         } else transitionPublish(publishId, running);
       }
 
-      // ACC-pubtimeout-01：进展只续空闲时限。绝对上限仍约束整次发布。
+      // ACC-bigupload-01：上传和其余阶段分别扣除已用的绝对时限。
+      const reportsUploadStage = ["bilibili", "douyin"].includes(row.platform);
+      const splitMax = reportsUploadStage && explicitMaxMs === null;
       const controller = new AbortController();
       let step;
       let idleTimer;
       let maxTimer;
       let maxRemaining = maxMs;
+      let uploadRemaining = DEFAULT_PUBLISH_UPLOAD_MAX_MS;
+      let uploading = false;
       let maxStartedAt = Date.now();
       let verificationEvent;
       let publishSubmitted = false;
@@ -583,14 +589,16 @@ export function buildHandlers(adapters, {
       const expire = (absolute) => {
         if (finished) return;
         finished = true;
-        const seconds = Math.max(1, Math.round((absolute ? maxMs : timeoutMs) / 1000));
+        const budget = splitMax && uploading ? DEFAULT_PUBLISH_UPLOAD_MAX_MS : maxMs;
+        const seconds = Math.max(1, Math.round((absolute ? budget : timeoutMs) / 1000));
         const span = seconds >= 90 ? `${Math.round(seconds / 60)} 分钟` : `${seconds} 秒`;
         const where = step ? `停在「${step}」` : "还没进入具体步骤";
         const recorded = recordedPublishError(adapter, publishId);
         const reason = absolute ? `发布达到 ${span}的绝对上限` : `发布超过 ${span}没有结果`;
         const error = publishSubmitted
           ? new AdapterError("result_unconfirmed", `已点击发布、未确认结果，请到笔记管理核对：${reason}（${where}）`)
-          : new AdapterError("timeout", `${reason}（${where}）：已中止并关闭浏览器，可以重试`);
+          : new AdapterError("timeout", `${reason}（${where}）：${uploading
+            ? "视频还没传完，重试会从头上传" : "已中止并关闭浏览器，可以重试"}`);
         const timeout = recorded ?? error;
         // 点击后的超时先让视频号保留截图，再用持久账本兜住浏览器无响应的情况。
         if (row.platform === "shipinhao" && recorded?.code === "result_unconfirmed") {
@@ -609,7 +617,20 @@ export function buildHandlers(adapters, {
       // 保持定时器引用，确保适配器无响应时仍能把发布落到终态。
       const startMaxTimer = () => {
         maxStartedAt = Date.now();
-        maxTimer = setTimeout(() => expire(true), maxRemaining);
+        maxTimer = setTimeout(() => expire(true), splitMax && uploading ? uploadRemaining : maxRemaining);
+      };
+      const reportUploadStage = (active) => {
+        if (finished || active === uploading) return;
+        if (splitMax) {
+          const elapsed = Date.now() - maxStartedAt;
+          if (uploading) uploadRemaining -= elapsed;
+          else maxRemaining -= elapsed;
+          if ((uploading ? uploadRemaining : maxRemaining) <= 0) return expire(true);
+          clearTimeout(maxTimer);
+        }
+        uploading = active;
+        if (splitMax) startMaxTimer();
+        reportProgress();
       };
       startMaxTimer();
       reportProgress();
@@ -664,6 +685,7 @@ export function buildHandlers(adapters, {
             },
           } : {}),
           onUploadProgress: reportProgress,
+          ...(reportsUploadStage && { onUploadStage: reportUploadStage }),
           onNote: (note) => {
             if (!finished && typeof note === "string" && note) notes.add(note);
           },
@@ -731,8 +753,13 @@ export function buildHandlers(adapters, {
         }
         const saveError = () => {
           if (!stillCurrent()) return null;
+          if (row.platform === "bilibili" && err instanceof BilibiliUploadIncomplete &&
+              !controller.signal.aborted && publishSubmissionLedger(row.platform).reject(publishId, err.reservation)) {
+            return applyPublishError(publishId, err, { account: acc });
+          }
           const recordedSubmission = usesLedger && publishSubmissionLedger(row.platform).hasPublishClick(publishId);
-          if (recordedSubmission && err?.code !== "result_unconfirmed" && (autoRoute || row.platform === "bilibili")) {
+          if (err instanceof BilibiliUploadIncomplete ||
+              (recordedSubmission && err?.code !== "result_unconfirmed" && (autoRoute || row.platform === "bilibili"))) {
             err = new AdapterError("result_unconfirmed", "平台可能已收到发布请求，请核对发布结果。");
           }
           const disposition = applyPublishError(publishId, err, { account: acc });
@@ -748,7 +775,8 @@ export function buildHandlers(adapters, {
             : row.platform === "shipinhao" && typeof err?.evidence === "string" ? { screenshot: err.evidence } : null;
         const reservationFailed = err instanceof SubmissionReservationError;
         if (reservationFailed) log(`[publish] ${adapter.platform} ${publishId} ${err.message}（${err.code}）`);
-        if (reservationFailed || evidence || notes.size || (row.platform === "bilibili" && disposition.retryable)) {
+        if (reservationFailed || evidence || notes.size || err instanceof BilibiliUploadIncomplete ||
+            (row.platform === "bilibili" && disposition.retryable)) {
           emit({
             type: "publish.attempt_failed",
             severity: "warn",

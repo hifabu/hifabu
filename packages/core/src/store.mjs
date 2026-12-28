@@ -4,8 +4,8 @@
 // same five things everywhere (work row, publish row, queue entry, validation, readable error).
 
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, normalize, resolve, sep, win32 } from "node:path";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep, win32 } from "node:path";
 import { types } from "node:util";
 import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit, MISSED_WHILE_LOGGED_OUT, SHIPINHAO_PUBLIC_RECONFIRM, RESTORED_BY_OPERATOR, TIKTOK_APP_RECONFIRM, PUBLISH_TRANSITIONS } from "./index.mjs";
 import { queueCollect, queuePublish } from "./runner.mjs";
@@ -1228,7 +1228,7 @@ export function resolvePublishCopy(publishId) {
     .get(publishId);
   if (!row) fail(`没有这条发布：${publishId}`);
   const copy = effectiveCopyOfRow(row);
-  const { copy: _planCopy, deliveryPlatforms: _deliveryPlatforms, ...versionRest } = asObject(row.version_meta);
+  const { copy: _planCopy, deliveryPlatforms: _deliveryPlatforms, tiktokApiVideo: _tiktokApiVideo, ...versionRest } = asObject(row.version_meta);
   const frozen = effectiveOverrides(row.overrides_json, row.state).relayPublishedV1;
   // 重交时的文案和素材快照也可能挂在待发稿上，只有已发稿才从快照读取 AI 标记。
   const aiMeta = PUBLISHED_STATES.has(row.state) ? frozen ?? row.work_meta : row.work_meta;
@@ -1261,9 +1261,11 @@ function currentRelayEditBase(row) {
 
 function publishedSnapshot(conn, row, input) {
   const { title, body, tags, language, workTitle, cutTitle, metaJson } = input?.copy ?? resolvePublishCopy(row.id);
-  const asset = input?.asset ?? conn.prepare("SELECT asset_path FROM cut_version WHERE id = ?").get(row.version_id)?.asset_path;
+  const video = row.platform === TIKTOK_API ? resolveCoverFrameVideo(row.id) : null;
+  const asset = input?.asset ?? video?.asset ?? conn.prepare("SELECT asset_path FROM cut_version WHERE id = ?").get(row.version_id)?.asset_path;
   const { cover, covers } = asObject(metaJson);
-  return { title, body, tags, language, workTitle, cutTitle, asset, cover, ...(covers ? { covers } : {}), ai_generated: aiGeneratedOfWork(metaJson) };
+  return { title, body, tags, language, workTitle, cutTitle, asset, cover, ...(covers ? { covers } : {}),
+    ...(video?.firstFrameCover && asset === video.asset && { firstFrameCover: true }), ai_generated: aiGeneratedOfWork(metaJson) };
 }
 
 function overridesForState(json, state) {
@@ -1304,7 +1306,12 @@ function historicalRelayEditBase(row, snapshot) {
     if (manifestId !== id || !isVersionedDelivery(manifest) || manifest.work?.key !== row.work_key) return null;
     const plan = deliveryWorkPlan(manifest, (file) => join(inbox, id, file.sha256.toLowerCase(), file.name), DEFAULT_LANGUAGE);
     const { t, plan: cuts } = checkWorkPlan(plan, { deliveryV1: true, allowCopyOverlimit: true });
-    const matches = cuts.filter((cut) => cut.title === snapshot.cutTitle && cut.versions[0].asset === snapshot.asset);
+    const matches = cuts.filter((cut, index) => {
+      if (cut.title !== snapshot.cutTitle) return false;
+      const variant = row.platform === TIKTOK_API && manifest.cuts[index]?.tiktokApiVideo?.file;
+      const asset = variant && join(inbox, id, variant.sha256.toLowerCase(), variant.name);
+      return cut.versions[0].asset === snapshot.asset || asset === snapshot.asset;
+    });
     if (matches.length !== 1) return null;
     return relayMakerCopy({ versionMeta: matches[0].versions[0].meta, cutTitle: matches[0].title, workTitle: t }, row.platform);
   } catch (err) {
@@ -1541,7 +1548,7 @@ function publishCoverView(row, workMeta, coverSupport) {
 
 function publishCoverRow(publishId) {
   return open().prepare(
-    `SELECT p.state, p.overrides_json, a.platform, v.meta_json AS version_meta, w.meta_json AS work_meta
+    `SELECT p.id, p.state, p.overrides_json, a.platform, v.meta_json AS version_meta, w.meta_json AS work_meta
        FROM publish p JOIN account a ON a.id = p.account_id JOIN work w ON w.id = p.work_id
        LEFT JOIN cut_version v ON v.id = p.version_id WHERE p.id = ?`,
   ).get(publishId);
@@ -1555,7 +1562,8 @@ function coverSelectionOf(row, workMeta, capability) {
     meta.cover = frozen.cover;
     meta.covers = frozen.covers;
   }
-  return selectCovers({ platform: row.platform, capability, meta, overrides });
+  const firstFrameCover = row.platform === TIKTOK_API && resolveCoverFrameVideo(row.id)?.firstFrameCover;
+  return selectCovers({ platform: row.platform, capability, meta, overrides, firstFrameCover });
 }
 
 export function publishCoverSelection(publishId, capability) {
@@ -1570,8 +1578,15 @@ function publishCoversView(row, workMeta, capability) {
   }));
 }
 
-function coverFrameAsset(publishId) {
-  try { return resolvePublishAsset(publishId).asset; } catch { return null; }
+function resolveCoverFrameVideo(publishId) {
+  try { return resolvePublishAsset(publishId); } catch { return null; }
+}
+
+const coverFrameAsset = (publishId) => resolveCoverFrameVideo(publishId)?.asset ?? null;
+
+function withConfirmedTikTokVideo(overrides, video) {
+  return JSON.stringify({ ...overrides, tiktokConfirmedAsset: video.asset,
+    tiktokConfirmedFirstFrameCover: video.firstFrameCover });
 }
 
 function freezeExistingTikTokAssets(conn, versionId) {
@@ -1581,9 +1596,9 @@ function freezeExistingTikTokAssets(conn, versionId) {
   for (const row of rows) {
     const overrides = asObject(row.overrides_json);
     if (overrides.tiktokConfirmedAsset || overrides.relayPublishedV1?.asset) continue;
-    const asset = coverFrameAsset(row.id);
-    if (asset) conn.prepare("UPDATE publish SET overrides_json = ? WHERE id = ?")
-      .run(JSON.stringify({ ...overrides, tiktokConfirmedAsset: asset }), row.id);
+    const video = resolveCoverFrameVideo(row.id);
+    if (video) conn.prepare("UPDATE publish SET overrides_json = ? WHERE id = ?")
+      .run(withConfirmedTikTokVideo(overrides, video), row.id);
   }
 }
 
@@ -3611,9 +3626,8 @@ function admit(row, { now, immediate, schedule }) {
 function confirmationOverrides(row) {
   const json = overridesForState(row.overrides_json, row.state);
   if (row.platform !== TIKTOK_API || !CONFIRMABLE_STATES.includes(row.state)) return json;
-  const asset = coverFrameAsset(row.id);
-  if (!asset) return json;
-  return JSON.stringify({ ...asObject(json), tiktokConfirmedAsset: asset });
+  const video = resolveCoverFrameVideo(row.id);
+  return video ? withConfirmedTikTokVideo(asObject(json), video) : json;
 }
 
 const activeTransactions = new WeakSet();
@@ -4399,9 +4413,108 @@ export function deletePublish({ publishId, version = null }) {
   });
 }
 
+const firstFrameFilesKey = (workId) => `relay.first_frame_files.${workId}`;
+
+export function recordFirstFrameFiles(workId, scope = "", deliveryId, files) {
+  if (!files.length) return;
+  const key = firstFrameFilesKey(workId);
+  const registered = readMeta(key) ?? {};
+  for (const file of files) registered[file] = { scope, deliveryId };
+  putMeta(key, registered);
+}
+
+function managedFirstFrameFile(file, scope, deliveryId) {
+  const state = paths().state;
+  const parts = relative(state, file).split(sep);
+  const root = parts[0];
+  if (!/^dl_[0-9a-f]{12,32}$/.test(deliveryId) ||
+      (scope !== "" && !/^[0-9A-HJKMNP-TV-Z]{26}$/.test(scope)) ||
+      (root !== "relay-inbox" && !(scope && root === "inbox-files"))) return null;
+  const [id, sha, name, ...rest] = parts.slice(scope ? 2 : 1);
+  if (id !== deliveryId || !/^[0-9a-f]{64}$/.test(sha) || !name || rest.length ||
+      file !== join(state, root, scope, id, sha, name)) return null;
+  let path = realpathSync(state);
+  for (const [i, part] of parts.entries()) {
+    path = join(path, part);
+    const info = lstatSync(path);
+    if (i === parts.length - 1 ? !info.isFile() : !info.isDirectory()) return null;
+  }
+  return path;
+}
+
+/** Keep media referenced by original files, covers, other versions or live publish snapshots. */
+function firstFrameFileReferences(conn, workId) {
+  const references = new Set();
+  const pathFields = new Set(["asset", "cover", "cover34", "cover43", "tiktokConfirmedAsset"]);
+  function add(value, pathField = false) {
+    if (typeof value === "string" && (pathField || isAbsolute(value))) {
+      references.add(resolve(value));
+      try { references.add(realpathSync(value)); } catch { /* the original path is still protected */ }
+    } else if (value && typeof value === "object") {
+      for (const [key, child] of Object.entries(value)) add(child, pathField || key === "covers" || pathFields.has(key));
+    }
+  }
+  for (const { asset_path, meta_json } of conn.prepare("SELECT asset_path, meta_json FROM work").iterate()) {
+    if (asset_path) add(resolve(asset_path));
+    add(asObject(meta_json));
+  }
+  const versions = conn.prepare(`SELECT c.work_id, v.asset_path, v.meta_json
+    FROM cut_version v JOIN cut c ON c.id = v.cut_id`);
+  for (const row of versions.iterate()) {
+    if (row.asset_path) add(resolve(row.asset_path));
+    const meta = asObject(row.meta_json);
+    if (row.work_id === workId) delete meta.tiktokApiVideo;
+    add(meta);
+  }
+  const frozen = conn.prepare(`SELECT p.overrides_json FROM publish p WHERE p.overrides_json IS NOT NULL AND ${NOT_DELETED}`);
+  for (const { overrides_json } of frozen.iterate()) add(asObject(overrides_json));
+  return references;
+}
+
+function cleanupFirstFrameFiles(workId, log) {
+  const report = (error_code, message) => {
+    log(`[relay] ${message}（${error_code}）`);
+    emit({ type: "work.first_frame_cleanup", severity: "warn", payload: { workId, error_code, message } });
+  };
+  try {
+    inTransaction(() => {
+      const key = firstFrameFilesKey(workId);
+      const files = readMeta(key);
+      if (!files || !isWorkDeleted(workId)) return;
+      const conn = open();
+      const references = firstFrameFileReferences(conn, workId);
+      const relay = getRelayState();
+      const pending = [relay, ...Object.values(relay.pull_accounts ?? {})];
+      for (const [file, { scope, deliveryId }] of Object.entries(files)) {
+        const receipt = getRelayDelivery(scope ? `${scope}.${deliveryId}` : deliveryId);
+        if (receipt?.state !== "ingested" || receipt.workId !== workId ||
+            getDeletedDelivery(scope, deliveryId)?.state === "waiting" ||
+            pending.some(({ retries }) => retries?.[deliveryId] && !retries[deliveryId].reported)) continue;
+        try {
+          const managed = managedFirstFrameFile(file, scope, deliveryId);
+          if (!managed || references.has(file) || references.has(managed)) continue;
+          unlinkSync(managed);
+          delete files[file];
+        } catch (err) {
+          if (err.code === "ENOENT") {
+            delete files[file];
+            report("first_frame_file_missing", "删除作品时，首帧封面副本已不在本机。");
+          } else {
+            report("first_frame_file_delete_failed", "作品已删除，首帧封面副本暂时无法清理。");
+          }
+        }
+      }
+      if (Object.keys(files).length) putMeta(key, files);
+      else conn.prepare("DELETE FROM meta WHERE key = ?").run(key);
+    }, { immediate: true });
+  } catch {
+    log("[relay] 作品已删除，首帧封面副本清理记录暂时无法更新（first_frame_cleanup_failed）");
+  }
+}
+
 /** work.delete：删整个作品。已发布的留下；有任何一条不能删就整次不删。不带 version 只看清单。 */
-export function deleteWork({ workId, version = null }) {
-  return runDeletion(() => {
+export function deleteWork({ workId, version = null }, { log = () => {} } = {}) {
+  const result = runDeletion(() => {
     if (!getWork(workId)) throw coded("work_not_found", `没有这个作品：${workId}`);
     return { workId };
   }, version, {
@@ -4429,6 +4542,8 @@ export function deleteWork({ workId, version = null }) {
       return result;
     },
   });
+  if (version != null && result.workRemoved) cleanupFirstFrameFiles(workId, log);
+  return result;
 }
 
 /** 今天只展示人点过「不发了」的稿，账号换版等自动取消仍从作品查。 */

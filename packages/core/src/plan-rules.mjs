@@ -38,7 +38,13 @@ export function checkWorkPlan({ title, source = null, cuts, ai_generated }, { on
         const copy = mergeCopy(cutCopy, normaliseCopy(v?.copy, `${where}的文案`, onCopyViolation && ((violation) => onCopyViolation({ ...violation, cut: cutTitle, language })), copyOptions));
         const cover = normaliseCover(v, c, where);
         const covers = deliveryV1 ? normaliseCutCovers(c?.covers, where) : null;
-        const meta0 = copy ? { ...(v?.meta ?? {}), copy } : v?.meta ?? null;
+        let meta0 = copy ? { ...(v?.meta ?? {}), copy } : v?.meta ?? null;
+        if (meta0 && Object.hasOwn(meta0, "tiktokApiVideo")) {
+          const { tiktokApiVideo, ...rest } = meta0;
+          meta0 = deliveryV1 ? { ...rest, tiktokApiVideo: { ...tiktokApiVideo,
+            asset: requireString(tiktokApiVideo?.asset, `${where}的 TikTok 首帧封面副本路径`, { max: 4096 }),
+          } } : rest;
+        }
         const meta = cover || covers ? { ...(meta0 ?? {}), ...(cover ? { cover } : {}), ...(covers ? { covers } : {}) } : meta0;
         return { language, asset: requireString(v?.asset ?? "", `${where}的素材路径`, { max: 4096 }), meta };
       }),

@@ -6,7 +6,7 @@ import { createReadStream, createWriteStream, existsSync, mkdirSync, renameSync,
 import { dirname } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { CUT_COVERS, CUT_TARGETS, assertCutPlatforms, isVersionedDelivery, validateDeliveryEnvelope, unsupportedDelivery, usesCutCovers, usesCutTargets } from "./delivery-v1.mjs";
+import { CUT_COVERS, CUT_TARGETS, TIKTOK_API_VIDEO, assertCutPlatforms, isVersionedDelivery, validateDeliveryEnvelope, unsupportedDelivery, usesCutCovers, usesCutTargets, usesTikTokApiVideo } from "./delivery-v1.mjs";
 
 export class RelayError extends Error {
   constructor(message, { status = null, code = "relay_error", retryable = false, data = null } = {}) {
@@ -156,8 +156,14 @@ export function deliveryTargetGroup(snapshot, group) {
 const outdatedService = () => new RelayError("Hifabu 服务端还没更新完，过一会儿再试。", { code: "service_outdated" });
 const supports = (features, feature) => Array.isArray(features) && features.includes(feature);
 
-/** 服务端不支持仍须重试。发布机不支持时返回 true，文件可先交给 Hifabu。 */
+/** 旧发布机可以等更新后再收逐支去向和多封面。首帧封面副本要求两边都已支持。 */
 export function checkDeliveryFeatures(manifest, info) {
+  if (usesTikTokApiVideo(manifest)) {
+    if (!supports(info?.relay?.features, TIKTOK_API_VIDEO)) throw outdatedService();
+    if (!supports(info?.accepts, manifest.schema) || !supports(info?.features, TIKTOK_API_VIDEO)) {
+      throw new RelayError("发布机还不支持接收 TikTok 首帧封面副本，请更新发布机后重试。", { code: "publisher_outdated" });
+    }
+  }
   const required = [...(usesCutTargets(manifest) ? [CUT_TARGETS] : []), ...(usesCutCovers(manifest) ? [CUT_COVERS] : [])];
   if (required.some((feature) => !supports(info?.relay?.features, feature))) throw outdatedService();
   return required.length > 0 && (!supports(info?.accepts, manifest.schema) ||

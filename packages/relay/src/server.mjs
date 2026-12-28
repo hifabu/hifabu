@@ -30,7 +30,7 @@ import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createMachineTokenVerifier, machineTokenTtlMs } from "../../cloud/src/machine-token.mjs";
 import { createRelayControlVerifier, relayAccountId as ACCOUNT_ID } from "../../cloud/src/relay-control.mjs";
-import { CUT_COVERS, CUT_TARGETS, DELIVERY_FEATURES, isVersionedDelivery, supportedDeliveryFeatures, usesCutCovers, usesCutTargets, validateDeliveryEnvelope } from "./delivery-v1.mjs";
+import { CUT_COVERS, CUT_TARGETS, DELIVERY_FEATURES, TIKTOK_API_VIDEO, isVersionedDelivery, supportedDeliveryFeatures, usesCutCovers, usesCutTargets, usesTikTokApiVideo, validateDeliveryEnvelope } from "./delivery-v1.mjs";
 import { projectGroupSnapshot } from "./group-snapshot.mjs";
 import { createInbox, INBOX_RETENTION_MS } from "./inbox.mjs";
 import { MIN_FREE_BYTES, RETENTION_MS } from "./status.mjs";
@@ -52,7 +52,8 @@ const sizeOf = (p) => statSync(p, { throwIfNoEntry: false })?.size ?? null;
 function publisherCanReceive(manifest, declaration) {
   return (!isVersionedDelivery(manifest) || declaration?.accepts?.includes(manifest.schema)) &&
     (!usesCutTargets(manifest) || declaration?.features?.includes(CUT_TARGETS)) &&
-    (!usesCutCovers(manifest) || declaration?.features?.includes(CUT_COVERS));
+    (!usesCutCovers(manifest) || declaration?.features?.includes(CUT_COVERS)) &&
+    (!usesTikTokApiVideo(manifest) || declaration?.features?.includes(TIKTOK_API_VIDEO));
 }
 
 function storageAt(root) {

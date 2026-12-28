@@ -6,13 +6,15 @@ const object = (required, properties) => ({
 const label = (maxLength) => ({ type: "string", pattern: "\\S", maxLength });
 const file = { $ref: "#/$defs/file" };
 const copy = { $ref: "#/$defs/copy" };
+const sha256 = { type: "string", pattern: "^[0-9a-fA-F]{64}$" };
 
 export const DELIVERY_V1 = "hifabu.delivery/1";
 export const CUT_TARGETS = "cut-targets";
 export const CUT_COVERS = "cut-covers";
 export const COPY_OVERLIMIT = "copy-overlimit";
 export const PUBLISH_TIMES = "publish-times";
-export const DELIVERY_FEATURES = Object.freeze([CUT_TARGETS, CUT_COVERS, COPY_OVERLIMIT, PUBLISH_TIMES]);
+export const TIKTOK_API_VIDEO = "tiktok-api-video";
+export const DELIVERY_FEATURES = Object.freeze([CUT_TARGETS, CUT_COVERS, COPY_OVERLIMIT, PUBLISH_TIMES, TIKTOK_API_VIDEO]);
 export const supportedDeliveryFeatures = (features) => DELIVERY_FEATURES.filter((key) => Array.isArray(features) && features.includes(key));
 export const COVER_RATIOS = Object.freeze(["3:4", "4:3", "9:16", "16:9", "1:1"]);
 const platformKeys = ["bilibili", "douyin", "shipinhao", "tiktok", "xiaohongshu", "youtube"];
@@ -46,6 +48,9 @@ export const deliverySchema = {
           ...object([], Object.fromEntries(COVER_RATIOS.map((ratio) => [ratio, file]))),
           minProperties: 1, additionalProperties: false,
         },
+        tiktokApiVideo: object(["file", "firstFrameCover", "sourceSha256", "coverSha256"], {
+          file, firstFrameCover: { const: true }, sourceSha256: sha256, coverSha256: sha256,
+        }),
         copy: object([], { default: copy, bilibili: copy, douyin: copy, shipinhao: copy, tiktok: copy, xiaohongshu: copy, youtube: copy }),
       }),
     },
@@ -55,7 +60,7 @@ export const deliverySchema = {
   $defs: {
     file: object(["name", "sha256", "size"], {
       name: { type: "string", pattern: "^(?!\\.$)[^/\\\\\\u0000]+$", maxLength: 255 },
-      sha256: { type: "string", pattern: "^[0-9a-fA-F]{64}$" },
+      sha256,
       size: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
     }),
     copy: object([], {
@@ -71,6 +76,8 @@ export const usesCutTargets = (manifest) => manifest?.schema === DELIVERY_V1 && 
   manifest.cuts.some((cut) => cut && (Object.hasOwn(cut, "platforms") || Object.hasOwn(cut, "language")));
 export const usesCutCovers = (manifest) => manifest?.schema === DELIVERY_V1 && Array.isArray(manifest.cuts) &&
   manifest.cuts.some((cut) => cut && Object.hasOwn(cut, "covers"));
+export const usesTikTokApiVideo = (manifest) => manifest?.schema === DELIVERY_V1 && Array.isArray(manifest.cuts) &&
+  manifest.cuts.some((cut) => cut && Object.hasOwn(cut, "tiktokApiVideo"));
 export const usesPublishTimes = (manifest) => manifest?.schema === DELIVERY_V1 && Array.isArray(manifest.cuts) &&
   manifest.cuts.some((cut) => Object.keys(cut?.publish_at ?? {}).length > 0);
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -161,6 +168,17 @@ export function validateDeliveryV1(manifest, { legacyTitles = false } = {}) {
   validatePublishTimes(manifest);
   assertNoLocalPaths(manifest);
   validate(manifest, deliverySchema, "manifest");
+  for (const [i, { video, cover, covers, tiktokApiVideo }] of manifest.cuts.entries()) {
+    if (!tiktokApiVideo) continue;
+    const { sourceSha256, coverSha256 } = tiktokApiVideo;
+    const field = `manifest.cuts[${i}].tiktokApiVideo`;
+    if (sourceSha256.toLowerCase() !== video.sha256.toLowerCase()) {
+      throw problem("invalid_manifest", `交付清单的 ${field}.sourceSha256 与同一支成片的原片摘要不一致。`);
+    }
+    if (![cover, ...Object.values(covers ?? {})].some((file) => file?.sha256.toLowerCase() === coverSha256.toLowerCase())) {
+      throw problem("invalid_manifest", `交付清单的 ${field}.coverSha256 必须匹配同一支成片的一张封面。`);
+    }
+  }
   if (manifest.cuts.length < deliverySchema.properties.cuts.if.minItems ||
       (legacyTitles && !usesCutTargets(manifest))) return;
   const titles = new Set();
@@ -181,8 +199,8 @@ export function assertCutPlatforms(title, platforms, group, available) {
   }
 }
 
-export const deliveryFiles = (manifest) => manifest.cuts.flatMap(({ video, cover, covers }) =>
-  [video, ...(cover ? [cover] : []), ...Object.values(covers ?? {})]);
+export const deliveryFiles = (manifest) => manifest.cuts.flatMap(({ video, cover, covers, tiktokApiVideo }) =>
+  [video, ...(cover ? [cover] : []), ...Object.values(covers ?? {}), ...(tiktokApiVideo ? [tiktokApiVideo.file] : [])]);
 export const deliveryFileKey = ({ sha256, name }) => sha256.toLowerCase() + ":" + name;
 export const deliveryTitle = (manifest) => (isVersionedDelivery(manifest) ? manifest.work?.title : manifest?.title) ?? null;
 

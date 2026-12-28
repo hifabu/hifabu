@@ -184,3 +184,21 @@ test("ACC-covers-07 平台稿详情列出每个 slot 用的那张", () => {
   assert.match(text(html), /4:3 · 跟成片/);
   assert.match(text(html), /16:9 · 平台默认 · B站的 16:9 封面暂时传不上去/);
 });
+
+test("ACC-firstframe-09 副本显示封面首帧，选帧后显示稿件自己的时间，旧稿仍提示平台限制", () => {
+  const { panel } = load();
+  const source = "/media/publish/variant/video";
+  const variant = pub("variant", "tiktok-api", { source: "platform_default", firstFrameCover: true, reason: "第一帧就是你的封面" },
+    { coverFrameVideoUrl: source, coverFrameEditable: true });
+  const cut = cutWith([{ id: "original", language: "中文" }], [variant]);
+  const render = () => panel.confirmPanel(work(cut), cut);
+  assert.match(render(), /data-frame-label>第一帧就是你的封面/);
+  assert.match(panel.detHtml(variant), /第一帧就是你的封面/);
+  assert.doesNotMatch(render(), /不能传封面图/);
+  variant.cover = { source: "video_frame", firstFrameCover: true, timestampMs: 600 };
+  assert.match(render(), /\/media\/publish\/variant\/video#t=0\.6/);
+  assert.match(render(), /data-frame-label>0:00\.6/);
+  assert.doesNotMatch(render(), /第一帧就是你的封面|不能传封面图/);
+  variant.cover = { source: "platform_default" };
+  assert.match(render(), /不能传封面图/);
+});

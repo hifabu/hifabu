@@ -413,9 +413,23 @@ function runPowerShell(command, env = process.env) {
 
 function runPowerShellAsync(command, env = process.env) {
   return new Promise((resolve, reject) => {
-    execFile(windowsTool("WindowsPowerShell", "v1.0", "powershell.exe"), powerShellArgs(command), { ...processQueryOptions, env }, (error, stdout) => {
-      if (error) reject(error);
-      else resolve(stdout.trim());
+    const child = spawn(windowsTool("WindowsPowerShell", "v1.0", "powershell.exe"), powerShellArgs(command), { ...processQueryOptions, env });
+    const chunks = [];
+    let bytes = 0;
+    child.stdout.on("data", (chunk) => {
+      bytes += chunk.length;
+      // 与 execFileSync 一样，限制 stdout 为 1 MiB。
+      if (bytes > 1024 * 1024) {
+        reject(new Error("PowerShell 进程查询输出超过 1 MiB"));
+        child.kill();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    child.once("error", reject);
+    child.once("close", (code, signal) => {
+      if (code === 0) resolve(Buffer.concat(chunks).toString(processQueryOptions.encoding).trim());
+      else reject(new Error(`PowerShell 进程查询失败（${signal ? `信号 ${signal}` : `退出码 ${code}`}）`));
     });
   });
 }

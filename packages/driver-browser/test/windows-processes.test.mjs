@@ -7,30 +7,29 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 
-const HOME = mkdtempSync(join(tmpdir(), "vk-windows-processes-"));
-process.env.HIFABU_HOME = HOME;
-after(() => rmSync(HOME, { recursive: true, force: true }));
+const testHome = mkdtempSync(join(tmpdir(), "vk-windows-processes-"));
+process.env.HIFABU_HOME = testHome;
+after(() => rmSync(testHome, { recursive: true, force: true }));
 
 const { reapWindowsDescendants, windowsDescendants, windowsProcesses } = await import("../src/index.mjs");
 
-test("windowsProcesses 用异步 execFile 查进程，等待期间定时器照常触发，命令/超时/windowsHide 不变", async (t) => {
+function substitutePowerShell(t, script) {
   const calls = [];
-  const nativeExecFile = childProcess.execFile;
-  const mock = t.mock.method(childProcess, "execFile", (file, args, options, callback) => {
+  const nativeSpawn = childProcess.spawn;
+  const mock = t.mock.method(childProcess, "spawn", (file, args, options) => {
     calls.push({ file, args, options });
-    return nativeExecFile(
-      process.execPath,
-      ["-e", "setTimeout(() => process.stdout.write('100 1 1000\\r\\n200 100 2000\\r\\n'), 200)"],
-      { encoding: options.encoding, timeout: options.timeout, windowsHide: options.windowsHide, stdio: options.stdio },
-      callback,
-    );
+    return nativeSpawn(process.execPath, ["-e", script], options);
   });
   syncBuiltinESMExports();
   t.after(() => {
     mock.mock.restore();
     syncBuiltinESMExports();
   });
+  return calls;
+}
 
+test("windowsProcesses 异步查进程，等待期间定时器照常触发，命令/超时/windowsHide 不变", async (t) => {
+  const calls = substitutePowerShell(t, "setTimeout(() => process.stdout.write('100 1 1000\\r\\n200 100 2000\\r\\n'), 200)");
   let timerFired = false;
   let queryFinished = false;
   const pending = windowsProcesses().finally(() => { queryFinished = true; });
@@ -61,31 +60,27 @@ test("windowsProcesses 用异步 execFile 查进程，等待期间定时器照�
   assert.equal(options.env, process.env);
 });
 
-test("windowsProcesses 查询失败和超时都会拒绝，不吞错", async (t) => {
-  const timeout = Object.assign(new Error("Command failed: powershell.exe (timeout)"), { killed: true, signal: "SIGTERM", code: null });
-  let nextError = timeout;
-  const mock = t.mock.method(childProcess, "execFile", (file, args, options, callback) => {
-    queueMicrotask(() => callback(nextError, "", ""));
-    return {};
-  });
-  syncBuiltinESMExports();
-  t.after(() => {
-    mock.mock.restore();
-    syncBuiltinESMExports();
-  });
+test("windowsProcesses 查询子进程退出失败时拒绝", async (t) => {
+  substitutePowerShell(t, "process.stdout.write('100 1 1000\\n'); process.exitCode = 1");
+  await assert.rejects(windowsProcesses(), /退出码 1/);
+});
 
-  await assert.rejects(() => windowsProcesses(), (error) => error === timeout);
-  const failed = Object.assign(new Error("Access denied"), { code: 1 });
-  nextError = failed;
-  await assert.rejects(() => windowsProcesses(), (error) => error === failed);
-  await assert.rejects(() => windowsDescendants(100, async () => { throw timeout; }), (error) => error === timeout);
+test("windowsProcesses 超过 5 秒时终止查询并拒绝", async (t) => {
+  substitutePowerShell(t, "setTimeout(() => process.stdout.write('100 1 1000\\n'), 10_000)");
+  await assert.rejects(windowsProcesses(), /信号 SIGTERM/);
+});
+
+test("查询错误原样传递，复查失败时不结束任何进程", async () => {
+  const failed = new Error("Access denied");
+  const query = async () => { throw failed; };
+  await assert.rejects(() => windowsDescendants(100, query), (error) => error === failed);
   await assert.rejects(
     () => reapWindowsDescendants([[200, "2000"]], {
       wait: async () => false,
-      query: async () => { throw timeout; },
+      query,
       kill: () => assert.fail("查询失败时不应结束任何进程"),
     }),
-    (error) => error === timeout,
+    (error) => error === failed,
   );
 });
 

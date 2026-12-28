@@ -6,6 +6,7 @@
 
 import { AdapterError } from "../../core/src/errors.mjs";
 
+export const MIN_SHORT_TITLE = 6;
 export const MAX_SHORT_TITLE = 16;
 export const MAX_DESCRIPTION = 950;
 /** 短标题里除字母、数字、空格以外只允许这几个标点。 */
@@ -26,13 +27,20 @@ const asObject = (json) => {
 };
 const text = (v) => (typeof v === "string" ? v.trim() : "");
 
-/** 短标题：最多 16 字（空格也算），标点只能是白名单里的。不合规就说清楚，不悄悄裁掉。 */
-export function checkShortTitle(raw) {
+/** 短标题：6–16 字（空格也算），标点只能是白名单里的。不合规就说清楚，不悄悄裁掉。
+ * fromTitle 为 true 表示没单独填短标题、用的是作品标题；提示会告诉人可以另写一个短标题。 */
+export function checkShortTitle(raw, { fromTitle = false } = {}) {
   const t = text(raw).replace(/\s+/g, " ");
-  if (!t) throw new AdapterError("asset_invalid", "视频号短标题为空：先在这条平台稿里写一个 16 字以内的短标题");
+  if (!t) throw new AdapterError("asset_invalid", "视频号短标题为空：先在这条平台稿里写一个 6–16 字的短标题");
   const bad = [...new Set([...t].filter((c) => !/[\p{L}\p{N}\s]/u.test(c) && !ALLOWED_PUNCT.includes(c)))];
   if (bad.length) {
     throw new AdapterError("asset_invalid", `视频号短标题「${t}」里有平台不允许的符号：${bad.join(" ")}。标点只能用 ${[...ALLOWED_PUNCT].join(" ")}`);
+  }
+  if (chars(t) < MIN_SHORT_TITLE) {
+    const fix = fromTitle
+      ? `可以在这条平台稿里另写一个最少 ${MIN_SHORT_TITLE} 个字的短标题，或把作品标题补长后再确认`
+      : `补长到最少 ${MIN_SHORT_TITLE} 个字后再确认`;
+    throw new AdapterError("asset_invalid", `视频号短标题「${t}」${fromTitle ? "取自作品标题，" : ""}少于 ${MIN_SHORT_TITLE} 个字（空格也算，现在是 ${chars(t)} 字）：${fix}`);
   }
   if (chars(t) > MAX_SHORT_TITLE) {
     throw new AdapterError("asset_invalid", `视频号短标题「${t}」超过 ${MAX_SHORT_TITLE} 字（空格也算，现在是 ${chars(t)} 字）：改短后再确认`);
@@ -79,7 +87,7 @@ export function shipinhaoParams(copy) {
 export function planDraft(copy) {
   const params = shipinhaoParams(copy);
   const title = text(copy?.title);
-  const shortTitle = checkShortTitle(params.shortTitle ?? title);
+  const shortTitle = checkShortTitle(params.shortTitle ?? title, { fromTitle: !params.shortTitle });
   const description = checkDescription({ body: copy?.body, title, tags: copy?.tags });
   return { shortTitle, description, location: params.location, aiMark: params.aiMark, cover34: params.cover34, cover43: params.cover43, cover: params.cover };
 }

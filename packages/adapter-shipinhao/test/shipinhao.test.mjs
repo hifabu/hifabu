@@ -92,7 +92,7 @@ test("ACC-shipinhao-01 dry-run：true 只做本地校验（不开浏览器）；
   assert.equal(page.videos.length, 0, "平台上什么都没有留下");
 });
 
-test("ACC-shipinhao-pub-01 9:16 从上传到发表，视频列表用时间区分同名旧作品", async () => {
+test("ACC-shipinhao-pub-01 9:16 命中封面图仍设成封面并发表，视频列表用时间区分同名旧作品", async () => {
   const page = new ChannelsMock({ ratio: "9:16", processingPolls: 3, unrelatedEdit: true, videos: [
     { id: "old", shortTitle: plan().shortTitle, publishedAt: Date.now() - 60e3 },
   ] });
@@ -107,6 +107,8 @@ test("ACC-shipinhao-pub-01 9:16 从上传到发表，视频列表用时间区分
   assert.equal(result.id, "video-new");
   assert.equal(result.url, `https://channels.weixin.qq.com${LIST_PATH}`);
   assert.deepEqual(page.log.filter((l) => l.startsWith("cover:")), ["cover:0:cover34.png"]);
+  assert.deepEqual(page.log.filter((l) => l.startsWith("click:编辑#")), ["click:编辑#0"]);
+  assert.equal(result.notes, undefined);
   assert.ok(!page.log.includes("click:无关编辑"));
   assert.equal(page.videos.length, 2);
   assert.equal(page.videos[1].shortTitle, plan().shortTitle);
@@ -119,19 +121,22 @@ test("ACC-shipinhao-pub-01 9:16 从上传到发表，视频列表用时间区分
   assert.equal(steps.at(-1), "到「内容管理 → 视频」核对");
 });
 
-test("ACC-shipinhao-02 封面：16:9 两张卡片，各传一张；第二张先弹「直接编辑」也走通", async () => {
+test("ACC-shipinhao-02 封面：16:9 两张卡片均命中封面图并设成封面，第二张先弹「直接编辑」", async () => {
   const page = new ChannelsMock({ ratio: "16:9", unrelatedEdit: true });
-  await run(page, plan({ covers: { profile: COVER34, share: COVER43 } }));
+  const result = await run(page, plan({ covers: { profile: COVER34, share: COVER43 } }));
   assert.deepEqual(page.log.filter((l) => l.startsWith("cover:")), ["cover:0:cover34.png", "cover:1:cover43.png"]);
+  assert.deepEqual(page.log.filter((l) => l.startsWith("click:编辑#")), ["click:编辑#0", "click:编辑#1"]);
+  assert.deepEqual(result.notes, []);
   assert.ok(!page.log.includes("click:无关编辑"));
   assert.ok(page.log.includes("click:直接编辑"), "另一张已有图时先弹直接编辑");
 });
 
-test("ACC-shipinhao-02 shadow root 内的遮挡移开后才点封面卡片", async () => {
+test("ACC-shipinhao-02 shadow root 内卡片外的遮挡移开后才点封面卡片", async () => {
   const page = new ChannelsMock({ coverOverlayRoot: "shadow", coverOverlayChecks: 1 });
   const result = await run(page, plan({ covers: { profile: COVER34 } }));
   assert.equal(page.blockedCoverHits, 1);
   assert.ok(!page.log.includes("click:遮挡"));
+  assert.equal(page.editClicks, 1);
   assert.deepEqual(page.log.filter((l) => l.startsWith("cover:")), ["cover:0:cover34.png"]);
   assert.deepEqual(result.notes, []);
 });

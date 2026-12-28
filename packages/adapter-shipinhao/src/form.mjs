@@ -113,9 +113,9 @@ async function uploadCover(tab, nth, img, captureCoverFailure) {
     }
     const clicked = await tab.click(point, { beforePress: () => tab.eval(`(() => {
       const R = ${R};
-      const edit = (${visibleEdit})(R);
-      return !!edit && document.elementFromPoint(...${q(point)}) === R.host
-        && edit.contains(R.elementFromPoint(...${q(point)}));
+      const card = (${visibleEdit})(R)?.parentElement;
+      return !!card && document.elementFromPoint(...${q(point)}) === R.host
+        && card.contains(R.elementFromPoint(...${q(point)}));
     })()`) });
     await sleep(800);
     if (clicked === false) {

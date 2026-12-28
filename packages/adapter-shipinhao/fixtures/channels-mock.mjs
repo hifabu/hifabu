@@ -220,10 +220,10 @@ export class ChannelsMock {
     const shown = this.o.ratio === "16:9" ? 2 : 1;
     for (let i = 0; i < 2; i++) {
       const card = el("div", { class: "cover-card" }, []);
+      card.onclick = () => this.onEdit(i);
+      card.add(el("img", { src: this.covers[i] ?? `default-cover-${i}.png` }));
       const edit = el("div", { class: "edit-btn" }, [leaf("lbl", "编辑", "span")]);
-      edit.onclick = () => this.onEdit(i);
       card.add(edit);
-      if (this.covers[i]) card.add(el("img", { src: this.covers[i] }));
       card.hidden = i >= shown; // 9:16 的成片只有一张卡片；另一张留在 DOM 里，看不见
       body.add(card);
     }
@@ -347,7 +347,11 @@ export class ChannelsMock {
   hitAt(x, y) {
     const hit = [this.body, this.top].filter(Boolean).flatMap((r) => [r, ...r.all()]).find((e) =>
       e.shown && Math.abs(e.getBoundingClientRect().y + 10 - y) < 1 && Math.abs(e.getBoundingClientRect().x + 30 - x) < 1);
-    if (hit?.className === "edit-btn" && this.o.coverOverlayRoot && !this.coverOverlayCleared) return this.coverOverlay;
+    if (hit?.className === "edit-btn") {
+      if (this.o.coverOverlayRoot && !this.coverOverlayCleared) return this.coverOverlay;
+      // 真实页的「编辑」中心命中同卡片内并列的封面图。
+      return hit.parentElement.querySelector("img");
+    }
     return hit ?? null;
   }
   clickAt([x, y]) {

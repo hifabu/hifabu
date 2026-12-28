@@ -1424,7 +1424,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           const { workId, version } = question;
           throw Object.assign(new Error(deletedDeliveryQuestion), { code: WORK_DELETED_DELIVERY, action: { workId, version } });
         }
-        return store.inTransaction(() => {
+        const result = store.inTransaction(() => {
           const known = getDeliveryRecord(cfg, d.id);
           if (known?.state === "ingested") return known;
           if (relayDecline(cfg, d.id) || ["resolved", "superseded", "declined"].includes(store.getDeletedDelivery(accountId, d.id)?.state)) {
@@ -1432,6 +1432,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           }
           return saveRelayIngest(d, filePaths, cfg);
         }, { immediate: true });
+        return recheckDeliveryCoverFrames(result.workId)?.then(() => result) ?? result;
       },
       localFiles: ({ manifest }) => {
         if (sourceKey) return [];
@@ -1476,6 +1477,14 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     if (cfg.sourceKey) result.fromMaker = safeLabel(name) ? name : "制作机";
     recordRelay(delivery.id, { ...result, state: "ingested", at: Date.now(), title: delivery.manifest?.work?.title ?? delivery.manifest?.title }, cfg, delivery);
     return result;
+  }
+
+  function recheckDeliveryCoverFrames(workId) {
+    if (!workId) return;
+    return store.recheckTikTokCoverFrames(workId)?.catch((err) => {
+      // 接收已经提交。封面会在下次读作品或发布时再核对。
+      log(`[relay] 核对 TikTok 封面失败（${err.code ?? "cover_frame_recheck_failed"}）：${err.message}`);
+    });
   }
 
   async function retryRelayDelivery({ id }) {
@@ -1541,6 +1550,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         emit({ type: "relay.waiting_resolved", payload: { id, state: "accepted", workId, deletedWorkId: args.workId, message: "重新收下了这一期" } });
         return resultOf(cfg);
       }, { immediate: true });
+      await recheckDeliveryCoverFrames(result.workId);
       reportRelayDecision(cfg, id);
       return result;
     } catch (err) {
@@ -1797,7 +1807,8 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const noCover = [...new Set(plan.cuts.flatMap((c) => [c.cover, ...c.versions.map((v) => v.cover)]).filter(Boolean))].filter((a) => !existsSync(a) || !statSync(a).isFile());
       if (noCover.length) fail(`找不到封面图片：${noCover.join("、")}（路径要在本机）`);
       const { cutIds, refreshed, ...result } = store.upsertWork(plan);
-      return readWorkWithCovers((options) => ({ ...result, work: store.showWork(result.id, options) }));
+      const read = () => readWorkWithCovers((options) => ({ ...result, work: store.showWork(result.id, options) }));
+      return store.recheckTikTokCoverFrames(result.id)?.then(read) ?? read();
     },
 
     // work / today / stats 默认只看当前账号组，--group 指定别的组（ACC-v2-group-01）。
@@ -1808,11 +1819,12 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
     "work.show": ({ workId, group = null }) => {
       const scope = overview.resolveScope(group);
-      return readWorkWithCovers((options) => {
+      const read = () => readWorkWithCovers((options) => {
         const work = decorateWork(overview.showWorkInScope(workId, scope?.id ?? null, options), scope?.id ?? null);
         const latest = store.latestWorkDelivery(work.id);
         return { group: scope, work: latest?.fromMaker ? { ...work, latestDirectDelivery: latest } : work };
       });
+      return store.recheckTikTokCoverFrames(workId)?.then(read) ?? read();
     },
 
     "work.settle": store.settleWork,
@@ -2491,6 +2503,8 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     "publish.skip": store.skipPublish,
 
     "publish.unskip": store.unskipPublish,
+
+    "publish.coverFrame": store.setPublishCoverFrame,
 
     "publish.edit": (args) => {
       const { publishId, at, visibility } = args;

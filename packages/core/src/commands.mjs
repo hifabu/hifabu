@@ -1040,6 +1040,18 @@ export const COMMANDS = [
     audit: "always",
   },
   {
+    name: "publish.coverFrame",
+    summary: "为待确认的 TikTok 官方接口平台稿选一帧当封面",
+    permission: "local",
+    localOnly: true,
+    remote: false,
+    args: { publishId: "string", timestampMs: "number", assetSha256: "string?" },
+    http: { method: "POST", path: "/api/publishes/:publishId/cover-frame" },
+    cli: { usage: "hifabu publish cover-frame <publishId> --ms <毫秒>" },
+    card: null,
+    audit: "always",
+  },
+  {
     name: "collect.now",
     summary: "立刻抓一次指标",
     remote: true,

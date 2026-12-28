@@ -10,13 +10,13 @@ import { atomicWrite, atomicWriteSync, readStateFileSync } from "./atomic-file.m
 // that looks like business logic belongs in handlers.mjs, not here.
 
 import { readEnv } from "./env.mjs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createServer } from "node:http";
 import { createConnection } from "node:net";
 import { DatabaseSync } from "node:sqlite";
-import { createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import { closeSync, createReadStream, createWriteStream, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { paths, newId, open } from "./index.mjs";
@@ -24,13 +24,13 @@ import { matchRoute, ROUTES } from "./routes.mjs";
 import { findCommand, parseArgs } from "./commands.mjs";
 import { createRunner } from "./runner.mjs";
 import { createStatsPusher } from "./stats-push.mjs";
-import { applyTerminalFailure, getPublishRow, sweepStuckPublishesWithBrowser } from "./publish-flow.mjs";
+import { applyTerminalFailure, getPublishRow, sweepStuckPublishesWithBrowser, videoFileIdentity, videoFingerprint } from "./publish-flow.mjs";
 import { publishTimeoutMs, readConfig } from "./config.mjs";
 import { startCheckSweeper, startLoginChecker } from "./scheduler.mjs";
 import { egressStatusRevision, resetEgressPasses, startEgressWatcher } from "./egress.mjs";
 import { setLoginRecording } from "./adapters.mjs";
 import { deliverPending, handleCardEvent } from "./notify.mjs";
-import { getAccount, getBinding, migrateInternationalSubmissions, statusSnapshot, listPublishes, listRuns, listAccounts, countPublished, recordHeartbeat, publishCoverFile, publishAttemptEvidenceFile } from "./store.mjs";
+import { getAccount, getBinding, migrateInternationalSubmissions, statusSnapshot, listPublishes, listRuns, listAccounts, countPublished, recordHeartbeat, publishCoverFile, publishAttemptEvidenceFile, tiktokCoverVideoFile } from "./store.mjs";
 import { setupStatus } from "./setup.mjs";
 import { platformLabel } from "./cards.mjs";
 import { startAutoUpdate, buildInfo, displayVersion, hasLocalUpdateSource } from "./update.mjs";
@@ -228,27 +228,87 @@ function serveMedia(req, res, { versionId, cover = false, publishId = null, slot
     });
   }
 
-  const size = stat.size;
+  return serveMediaBytes(req, res, { asset, size: stat.size, type });
+}
+
+function serveMediaBytes(req, res, { asset, size, type, fd, headers }) {
   const base = {
     "content-type": type,
     "accept-ranges": "bytes",
     "cache-control": "no-store",
     "x-content-type-options": "nosniff",
+    ...headers,
   };
   const rangeHeader = req.headers?.range;
   if (rangeHeader) {
     const range = parseRange(rangeHeader, size);
     if (!range) {
+      if (fd != null) closeSync(fd);
       res.writeHead(416, { ...base, "content-range": `bytes */${size}` });
       return res.end();
     }
     res.writeHead(206, { ...base, "content-range": `bytes ${range.start}-${range.end}/${size}`, "content-length": range.end - range.start + 1 });
     if (req.method === "HEAD") return res.end();
-    return createReadStream(asset, { start: range.start, end: range.end }).pipe(res);
+    return pipeMedia(res, asset, { fd, start: range.start, end: range.end });
   }
   res.writeHead(200, { ...base, "content-length": size });
   if (req.method === "HEAD") return res.end();
-  return createReadStream(asset).pipe(res);
+  return pipeMedia(res, asset, { fd });
+}
+
+function pipeMedia(res, asset, options) {
+  const stream = createReadStream(asset, options);
+  stream.on("error", () => res.destroy());
+  res.on("close", () => stream.destroy());
+  return stream.pipe(res);
+}
+
+function serveTikTokCoverVideo(req, res, { publishId, preview, previews }) {
+  const reject = (status, code, message) => send(res, status, { ok: false, error: { code, message } });
+  const source = tiktokCoverVideoFile(publishId);
+  if (!source) return reject(404, "not_found", "找不到这条平台稿的视频");
+  const { asset, frozen } = source;
+  let stat;
+  try { stat = statSync(asset, { bigint: true }); } catch { /* reported below */ }
+  if (!stat?.isFile()) return reject(404, "media_missing", frozen ? "确认时使用的视频已找不到，无法预览" : "找不到视频文件，无法预览");
+  const type = MEDIA_TYPES.get(extname(asset).toLowerCase());
+  if (!type?.startsWith("video/")) return reject(415, "media_unsupported", "这个素材不是可预览的视频");
+  const identity = videoFileIdentity(stat);
+  const key = `${identity}:${asset}`;
+  let entry = previews.get(key);
+  if (preview != null && (preview !== entry?.id || entry.digest === "changed")) {
+    return reject(409, "cover_frame_changed", "视频换过了，请重新打开选帧面板");
+  }
+  if (!entry || entry.digest === "changed") {
+    entry = { id: randomUUID(), digest: "pending" };
+    previews.set(key, entry);
+    const pending = entry;
+    void videoFingerprint(asset).then(({ assetSha256, identity: readIdentity }) => {
+      pending.digest = readIdentity === identity ? assetSha256 : "changed";
+    }, () => { pending.digest = "unavailable"; });
+  }
+  previews.delete(key);
+  previews.set(key, entry);
+  if (previews.size > 64) {
+    const old = [...previews].find(([, cached]) => cached.digest !== "pending" && cached !== entry);
+    if (old) previews.delete(old[0]);
+  }
+
+  let fd;
+  if (req.method === "GET") {
+    // Pin the open file before sending its preview token or any bytes.
+    try {
+      fd = openSync(asset, "r");
+      if (videoFileIdentity(fstatSync(fd, { bigint: true })) !== identity) throw new Error();
+    } catch {
+      if (fd != null) closeSync(fd);
+      return reject(409, "cover_frame_changed", "视频换过了，请重新打开选帧面板");
+    }
+  }
+  return serveMediaBytes(req, res, {
+    asset, size: Number(stat.size), type, fd,
+    headers: { "x-vk-asset-sha256": entry.digest, "x-vk-preview-url": `/media/publish/${publishId}/video?preview=${entry.id}` },
+  });
 }
 
 function servePublishEvidence(req, res, eventId, kind) {
@@ -577,6 +637,7 @@ function pathExists(pathname) {
 }
 
 export function createDispatcher({ handlers, log = () => {}, doctor = null, webRoot = WEB_ROOT, assetsDir = join(paths().state, "assets"), offline = false }) {
+  const previews = new Map();
   return async function dispatch(req, res) {
     const started = Date.now();
     const url = new URL(req.url, "http://127.0.0.1");
@@ -599,6 +660,8 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
       if (publishEvidence) return servePublishEvidence(req, res, publishEvidence[1], publishEvidence[2]);
       const publishCover = /^\/media\/publish\/([a-zA-Z0-9_-]+)\/cover$/.exec(pathname);
       if (publishCover) return serveMedia(req, res, { publishId: publishCover[1], slot: url.searchParams.get("slot") });
+      const publishVideo = /^\/media\/publish\/([a-zA-Z0-9_-]+)\/video$/.exec(pathname);
+      if (publishVideo) return serveTikTokCoverVideo(req, res, { publishId: publishVideo[1], preview: url.searchParams.get("preview"), previews });
       let versionId = "";
       try {
         versionId = decodeURIComponent(pathname.slice("/media/".length)).replace(/\/+$/, "");
@@ -662,8 +725,9 @@ export function createDispatcher({ handlers, log = () => {}, doctor = null, webR
     }
 
     try {
-      // 改发布时间按来源区分要求（网页必须带时区），只有它需要知道是谁调的。
-      const result = (await (command.name === "publish.reschedule" ? handler(args, { origin }) : handler(args))) ?? {};
+      // 改发布时间和选封面需要核对网页上看到的时间或视频。
+      const needsOrigin = command.name === "publish.reschedule" || command.name === "publish.coverFrame";
+      const result = (await (needsOrigin ? handler(args, { origin }) : handler(args))) ?? {};
       audit({ command, args, origin, actor, result: "ok" });
       log(`[daemon] ${command.name} ok ${Date.now() - started}ms`);
       return send(res, 200, { ...(origin === "web" ? withoutCommandHints(result) : result), ok: result.ok ?? true });

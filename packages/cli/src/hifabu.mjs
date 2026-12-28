@@ -64,6 +64,7 @@ VALUE_FLAGS.add("--request-id");
 VALUE_FLAGS.add("--time-zone");
 VALUE_FLAGS.add("--seen"); // 确认发布的核对标记，只有完整版用，不进制作机插件
 VALUE_FLAGS.add("--confirm"); // publish delete / work delete 的清单版本
+VALUE_FLAGS.add("--ms"); // TikTok 封面时间
 const { flags, pos } = parseArgv(process.argv.slice(2));
 const has = (flag) => Boolean(flags[flag]);
 const val = (flag) => (typeof flags[flag] === "string" ? flags[flag] : undefined);
@@ -2413,6 +2414,16 @@ async function cmdPublish() {
     return data;
   }
 
+  if (sub === "cover-frame") {
+    const publishId = pos[2];
+    const ms = val("--ms");
+    if (!publishId || !/^\d+$/.test(ms ?? "")) throw new Error(`用法：${findCommand("publish.coverFrame").cli.usage}`);
+    const data = await send("publish.coverFrame", { publishId, timestampMs: Number(ms) }, { log });
+    if (human) console.log(data.timestampMs ? `已选择 ${data.timestampMs / 1000} 秒处的封面` : "封面已改回第一帧");
+    else out(data);
+    return data;
+  }
+
   if (sub === "edit") {
     const publishId = pos[2];
     const at = val("--at") != null ? parseSchedule(val("--at")) : null;
@@ -3005,6 +3016,7 @@ function usage() {
       "  hifabu egress <pass|revoke> --line <cn|intl> [--group <组>] [--code <确认码>]  预览、临时放行或撤销",
       "  hifabu publish <素材> --to tiktok,bilibili [--group <组>] [--title] [--schedule 2h] [--visibility] [--dry-run]",
       "  hifabu publish release|confirm <publishId>",
+      "  hifabu publish cover-frame <publishId> --ms <毫秒>",
       ...["retry", "approve", "skip", "unskip", "drop", "restore", "delete", "ack", "confirm"].map((name) => `  ${findCommand(`publish.${name}`).cli.usage}`),
       "      单条确认可用 --when next_available，按当前能发的最近时间排上；没人定过时间的先给出具体时间，看过再确认",
       ...["publish.markEdited", "publish.discardEdit"].map((name) => `  ${findCommand(name).cli.usage}`),

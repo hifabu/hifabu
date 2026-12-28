@@ -9,7 +9,7 @@ import { basename, dirname, isAbsolute, join, normalize, resolve, sep, win32 } f
 import { types } from "node:util";
 import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit, MISSED_WHILE_LOGGED_OUT, SHIPINHAO_PUBLIC_RECONFIRM, RESTORED_BY_OPERATOR, TIKTOK_APP_RECONFIRM, PUBLISH_TRANSITIONS } from "./index.mjs";
 import { queueCollect, queuePublish } from "./runner.mjs";
-import { INTERNATIONAL_SUBMISSION_PLATFORMS, publishClickLedger, publishSubmissionLedger } from "./publish-flow.mjs";
+import { INTERNATIONAL_SUBMISSION_PLATFORMS, coverFrameProblem, currentVideoIdentity, publishClickLedger, publishSubmissionLedger, resolvePublishAsset, videoFingerprint } from "./publish-flow.mjs";
 import {
   RANGE_DAYS, RANGE_MATURE_DAYS, RANK_WINDOW_DAYS, dailyCumulative, play24hWindow, postRatios, postValues, rankPosts, usualRange, withBaselines,
 } from "./baseline.mjs";
@@ -22,7 +22,8 @@ import { isVersionedDelivery } from "../../relay/src/delivery-v1.mjs";
 import { WORK_DELETED_DELIVERY } from "../../relay/src/status.mjs";
 import { deliveryWorkPlan } from "./maker-handlers.mjs";
 import { readCoverDimensions } from "./cover-dimensions.mjs";
-import { selectCovers } from "./cover-selection.mjs";
+import { selectCovers, validCoverTimestamp } from "./cover-selection.mjs";
+import { mp4DurationSeconds } from "../../adapter-tiktok-api/src/mp4.mjs";
 import { readConfig } from "./config.mjs";
 import { XHS_VERIFICATION_TIMEOUT } from "./events.mjs";
 
@@ -950,6 +951,7 @@ export function upsertWork({ title, source = null, cuts, meta = null, ai_generat
         const latest = { versionMeta: v.meta, cutTitle: c.title, workTitle: t };
         const metaJson = versionMeta ? JSON.stringify(versionMeta) : null;
         if (have) {
+          freezeExistingTikTokAssets(conn, have.id);
           const wasTargeted = deliveryV1 && Array.isArray(asObject(have.meta_json).deliveryPlatforms);
           targeted ||= wasTargeted;
           if (relay) {
@@ -1519,6 +1521,10 @@ function availableCoverFile(path) {
 }
 
 function publishCoverView(row, workMeta, coverSupport) {
+  if (row.platform === TIKTOK_API) {
+    const [{ slot, ...choice }] = coverSelectionOf(row, workMeta, coverSupport).choices;
+    return choice;
+  }
   const platform = [platformName(row.platform), BACKEND_LABEL[row.platform]].filter(Boolean).join(" ");
   if (coverSupport !== true && !coverSupport?.slots?.length) {
     const reason = coverSupport === false || coverSupport?.slots ? `${platform}不能传封面` : `无法确认${platform}是否支持自定义封面`;
@@ -1562,6 +1568,141 @@ function publishCoversView(row, workMeta, capability) {
     ...choice,
     ...(path ? { url: `/media/publish/${row.id}/cover?slot=${encodeURIComponent(choice.slot)}` } : {}),
   }));
+}
+
+function coverFrameAsset(publishId) {
+  try { return resolvePublishAsset(publishId).asset; } catch { return null; }
+}
+
+function freezeExistingTikTokAssets(conn, versionId) {
+  const rows = conn.prepare(`SELECT p.id, p.overrides_json FROM publish p JOIN account a ON a.id = p.account_id
+    WHERE p.version_id = ? AND a.platform = 'tiktok-api' AND p.state NOT IN ('pending_confirm', 'skipped', 'canceled')
+      AND ${NOT_DELETED}`).all(versionId);
+  for (const row of rows) {
+    const overrides = asObject(row.overrides_json);
+    if (overrides.tiktokConfirmedAsset || overrides.relayPublishedV1?.asset) continue;
+    const asset = coverFrameAsset(row.id);
+    if (asset) conn.prepare("UPDATE publish SET overrides_json = ? WHERE id = ?")
+      .run(JSON.stringify({ ...overrides, tiktokConfirmedAsset: asset }), row.id);
+  }
+}
+
+export function tiktokCoverVideoFile(publishId) {
+  const row = getPublish(publishId);
+  if (row?.platform !== TIKTOK_API || isWorkDeleted(row.work_id) || isPublishDeleted(row.id)) return null;
+  const asset = coverFrameAsset(publishId);
+  if (!asset) return null;
+  const overrides = asObject(row.overrides_json);
+  const frozen = !CONFIRMABLE_STATES.includes(row.state) && Boolean(overrides.tiktokConfirmedAsset ?? overrides.relayPublishedV1?.asset);
+  return { asset, frozen };
+}
+
+function writeCoverFrame(publishId, overridesJson, { frame, problem } = {}) {
+  const overrides = asObject(overridesJson);
+  const tiktok = asObject(overrides.tiktok);
+  delete tiktok.coverFrame;
+  delete tiktok.coverFrameReason;
+  if (frame) tiktok.coverFrame = frame;
+  if (problem) tiktok.coverFrameReason = problem;
+  if (Object.keys(tiktok).length) overrides.tiktok = tiktok;
+  else delete overrides.tiktok;
+  open().prepare("UPDATE publish SET overrides_json = ?, updated_at = ? WHERE id = ?")
+    .run(Object.keys(overrides).length ? JSON.stringify(overrides) : null, Date.now(), publishId);
+}
+
+function coverFrameEvent(publishId, type, problem) {
+  emit({ type, severity: "warn", publishId, payload: { error_code: problem.code, message: problem.message } });
+}
+
+async function inspectCoverVideo(asset, signal) {
+  const fingerprint = asset ? await videoFingerprint(asset, { signal }).catch(() => null) : null;
+  signal?.throwIfAborted();
+  return { fingerprint, durationSec: fingerprint ? mp4DurationSeconds(asset) : null };
+}
+
+export async function setPublishCoverFrame({ publishId, timestampMs, assetSha256 }, { origin } = {}) {
+  function editable() {
+    const row = requireConfirmRow(publishId);
+    if (row.platform !== TIKTOK_API) throw coded("cover_frame_platform", "只有 TikTok 官方接口平台稿可以选帧");
+    if (!CONFIRMABLE_STATES.includes(row.state) || row.removed_at != null) {
+      throw coded("cover_frame_locked", "这条稿已不在待确认状态，请先撤回再换封面");
+    }
+    return row;
+  }
+  try {
+    editable();
+    if (!validCoverTimestamp(timestampMs)) throw coded("cover_frame_time_invalid", "封面时间必须是 0 到 2147483647 内、100 毫秒的整数倍");
+    if (origin === "web" && assetSha256 == null) throw coded("cover_frame_fingerprint_required", "请等视频校验结束，再保存这一帧");
+    if (assetSha256 != null && !/^[a-f0-9]{64}$/.test(assetSha256)) throw coded("cover_frame_fingerprint_invalid", "视频指纹无效，请重新打开选帧面板");
+    const asset = coverFrameAsset(publishId);
+    const checkVideo = timestampMs > 0 || assetSha256 != null;
+    const { fingerprint, durationSec } = checkVideo ? await inspectCoverVideo(asset) : {};
+    return inTransaction(() => {
+      const row = editable();
+      if (checkVideo) {
+        const current = coverFrameAsset(publishId);
+        const verified = asset === current && currentVideoIdentity(current) === fingerprint?.identity;
+        if (fingerprint && !verified) throw coded("cover_frame_changed", "视频换过了，请重新选。");
+        const problem = coverFrameProblem(timestampMs, durationSec, fingerprint, assetSha256);
+        if (problem) {
+          const message = problem.code === "cover_frame_changed" ? "视频换过了，请重新选。" :
+            problem.code === "cover_frame_out_of_range" ? "选的时间到了视频结尾或超出时长，请重新选。" : problem.message;
+          throw coded(problem.code, message);
+        }
+      }
+      const frame = timestampMs ? { timestampMs, assetSha256: fingerprint.assetSha256 } : null;
+      writeCoverFrame(publishId, row.overrides_json, { frame });
+      emit({ type: "publish.edited", publishId, payload: { via: "publish.coverFrame", timestampMs } });
+      return { publishId, timestampMs };
+    }, { immediate: true });
+  } catch (err) {
+    if (getPublish(publishId)) coverFrameEvent(publishId, "publish.cover_frame_rejected", { code: err.code ?? "cover_frame_save_failed", message: err.message });
+    throw err;
+  }
+}
+
+/** 清掉已经失效的选择，保留原因。异步读文件时允许别的命令写入，回写前重读平台稿。 */
+export function recheckTikTokCoverFrames(workId) {
+  if (isWorkDeleted(workId)) return null;
+  const rows = open().prepare(`SELECT p.id, p.overrides_json FROM publish p JOIN account a ON a.id = p.account_id
+    WHERE p.work_id = ? AND a.platform = 'tiktok-api' AND p.state IN ('pending_confirm', 'skipped')
+      AND ${NOT_DELETED}`).all(workId).filter((row) => asObject(row.overrides_json).tiktok?.coverFrame);
+  if (!rows.length) return null;
+  const reads = new Map();
+  return Promise.all(rows.map(async (row) => {
+    const frame = asObject(row.overrides_json).tiktok?.coverFrame;
+    const asset = coverFrameAsset(row.id);
+    if (!reads.has(asset)) reads.set(asset, inspectCoverVideo(asset));
+    const { fingerprint, durationSec } = await reads.get(asset);
+    const problem = coverFrameProblem(frame.timestampMs, durationSec, fingerprint, frame.assetSha256 ?? "");
+    if (!problem) return;
+    inTransaction(() => {
+      const live = getPublish(row.id);
+      if (!live || !CONFIRMABLE_STATES.includes(live.state) || isWorkDeleted(live.work_id) || isPublishDeleted(live.id) ||
+          JSON.stringify(asObject(live.overrides_json).tiktok?.coverFrame) !== JSON.stringify(frame) ||
+          coverFrameAsset(row.id) !== asset || (fingerprint && currentVideoIdentity(asset) !== fingerprint.identity)) return;
+      writeCoverFrame(row.id, live.overrides_json, { problem });
+      coverFrameEvent(row.id, "publish.cover_not_set", problem);
+    }, { immediate: true });
+  }));
+}
+
+export async function tiktokCoverTimestampForPost({ publishId, asset, durationSec, signal }) {
+  const row = getPublish(publishId);
+  const frame = asObject(row?.overrides_json).tiktok?.coverFrame;
+  if (!frame) return null;
+  const fingerprint = await videoFingerprint(asset, { signal }).catch(() => null);
+  signal?.throwIfAborted();
+  const problem = coverFrameProblem(frame.timestampMs, durationSec, fingerprint, frame.assetSha256 ?? "");
+  if (!problem) return frame.timestampMs;
+  inTransaction(() => {
+    const live = getPublish(publishId);
+    if (JSON.stringify(asObject(live?.overrides_json).tiktok?.coverFrame) === JSON.stringify(frame)) {
+      writeCoverFrame(publishId, live.overrides_json, { problem });
+    }
+    coverFrameEvent(publishId, "publish.cover_not_set", problem);
+  }, { immediate: true });
+  return null;
 }
 
 /** Local media requests identify a publish row and an optional ratio. */
@@ -1639,6 +1780,10 @@ function workView(work, coverAdapters, preflightDraft) {
         titleEdited: Boolean(nonEmpty(overrides.title)),
         ownFields: ownCopyFields(p.overrides_json),
         ...(coverAdapters ? { cover: publishCoverView(p, work.meta_json, capability), covers: publishCoversView(p, work.meta_json, capability) } : {}),
+        ...(coverAdapters && p.platform === TIKTOK_API ? {
+          coverFrameVideoUrl: `/media/publish/${p.id}/video`,
+          coverFrameEditable: CONFIRMABLE_STATES.includes(p.state) && p.removed_at == null,
+        } : {}),
         versionId: p.version_id,
         language: overrides.relayPublishedV1?.language ?? p.language ?? null,
         ...(pendingEdit ? { pendingEdit } : {}),
@@ -1784,7 +1929,7 @@ export function showWork(workId, { coverAdapters = new Map(), preflightDraft } =
           ...(evidence?.screenshot ? { screenshot: `${url}/screenshot` } : {}),
           ...(evidence?.description ? { description: `${url}/description` } : {}),
         });
-      } else if (row.type === "publish.cover_not_set" && message) {
+      } else if (row.type === "publish.cover_not_set" && message && !errorCode?.startsWith("cover_frame_")) {
         coverHistory.push({ at, message });
       } else if (row.type === "publish.cover_set" && filename) {
         coverHistory.push({ at, filename });
@@ -3430,7 +3575,7 @@ function admit(row, { now, immediate, schedule }) {
   const reason = immediate ? "approved_now_by_operator" : "approved_by_operator";
   const patch = immediate || shifted || chosen ? { scheduled_at: at } : {};
   if (chosen) Object.assign(patch, { time_source: "user", requested_at: null });
-  const overridesJson = overridesForState(row.overrides_json, row.state);
+  const overridesJson = confirmationOverrides(row);
   if (overridesJson !== row.overrides_json) patch.overrides_json = overridesJson;
   if (row.skipped_individually) patch.skipped_individually = 0;
   if ([MISSED_WHILE_LOGGED_OUT, SHIPINHAO_PUBLIC_RECONFIRM, TIKTOK_APP_RECONFIRM].includes(row.error_code)) {
@@ -3461,6 +3606,14 @@ function admit(row, { now, immediate, schedule }) {
     runAfter,
     runId,
   };
+}
+
+function confirmationOverrides(row) {
+  const json = overridesForState(row.overrides_json, row.state);
+  if (row.platform !== TIKTOK_API || !CONFIRMABLE_STATES.includes(row.state)) return json;
+  const asset = coverFrameAsset(row.id);
+  if (!asset) return json;
+  return JSON.stringify({ ...asObject(json), tiktokConfirmedAsset: asset });
 }
 
 const activeTransactions = new WeakSet();
@@ -4806,7 +4959,7 @@ export function publishManual({ publishId }) {
   const row = requireConfirmable(publishId);
   transitionPublish(row.id, "notify_pending", {
     reason: "self_publish_by_operator",
-    patch: { fallback_reason: "self_publish", skipped_individually: 0, overrides_json: overridesForState(row.overrides_json, row.state) },
+    patch: { fallback_reason: "self_publish", skipped_individually: 0, overrides_json: confirmationOverrides(row) },
   });
   return { publishId: row.id, platform: row.platform, handle: row.handle, state: "notify_pending", next: `在 App 里发完后：vk publish confirm ${row.id}` };
 }

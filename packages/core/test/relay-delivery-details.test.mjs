@@ -201,9 +201,9 @@ test("ACC-covers-04: doctor reports all unverified specs and adapters expose the
   const { loadAdapters } = await import("../src/adapters.mjs");
   const { doctorReport } = await import("../src/doctor.mjs");
   const { adapters: loaded } = await loadAdapters();
-  assert.deepEqual(Object.fromEntries(loaded.map(({ platform, cover }) => [platform, cover.slots])), {
+  assert.deepEqual(Object.fromEntries(loaded.map(({ platform, cover }) => [platform, cover === false ? false : cover.slots])), {
     bilibili: ["4:3"], douyin: ["9:16"], shipinhao: ["3:4", "4:3"], tiktok: ["9:16"],
-    "tiktok-api": [], xiaohongshu: ["3:4"], youtube: ["16:9"],
+    "tiktok-api": false, xiaohongshu: ["3:4"], youtube: ["16:9"],
   });
   assert.deepEqual(COVER_SPECS.bilibili.slots, ["4:3", "16:9"]);
   assert.deepEqual(COVER_SPECS.youtube.details["16:9"], { width: 1280, height: 720, maxBytes: 2 * 1024 ** 2, minWidth: 640, formats: ["jpeg", "png", "gif"] });

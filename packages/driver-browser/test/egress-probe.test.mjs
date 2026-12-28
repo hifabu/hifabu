@@ -49,6 +49,7 @@ test("ACC-egress-probe-01/02 一轮只启动一个浏览器，忽略残留窗口
   const calls = [];
   const hung = Symbol("回显不结束");
   const disconnected = Promise.withResolvers();
+  let requestArrived = false;
   let replies;
   const respond = (route, path, req, res) => {
     calls.push([route, path]);
@@ -57,6 +58,7 @@ test("ACC-egress-probe-01/02 一轮只启动一个浏览器，忽略残留窗口
     assert.ok(replies.has(path), path);
     const body = replies.get(path);
     if (body === hung) {
+      requestArrived = true;
       res.once("close", disconnected.resolve);
       return;
     }
@@ -64,9 +66,15 @@ test("ACC-egress-probe-01/02 一轮只启动一个浏览器，忽略残留窗口
     res.end(body);
   };
   const server = createServer((req, res) => respond("direct", req.url, req, res)).listen(0, "127.0.0.1");
-  t.after(() => new Promise((resolve) => server.close(resolve)));
+  t.after(() => new Promise((resolve) => {
+    server.close(resolve);
+    server.closeAllConnections();
+  }));
   const proxy = createServer((req, res) => respond("proxy", pathOf(req.url), req, res)).listen(0, "127.0.0.1");
-  t.after(() => new Promise((resolve) => proxy.close(resolve)));
+  t.after(() => new Promise((resolve) => {
+    proxy.close(resolve);
+    proxy.closeAllConnections();
+  }));
   await once(server, "listening");
   if (!proxy.listening) await once(proxy, "listening");
   process.env.FAKE_CHROME_ECHO_ORIGIN = `http://127.0.0.1:${server.address().port}`;
@@ -122,17 +130,17 @@ test("ACC-egress-probe-01/02 一轮只启动一个浏览器，忽略残留窗口
     assert.equal(readFileSync(lock, "utf8"), "legacy");
     assert.equal(account.closed, false);
   }
-  await t.test("回显超时会断开请求，下一地址仍用本轮浏览器", { timeout: 5000 }, async () => {
+  await t.test("回显超时会断开请求，下一地址仍用本轮浏览器", { timeout: 5000 }, async (t) => {
     replies = new Map([[cn[0], hung], [cn[1], ipip("11.0.113.24")]]);
     const browser = await openProbeBrowser();
-    try {
-      await assert.rejects(browser.getText(domestic.echo, 1000));
-      await disconnected.promise;
-      assert.equal(await browser.getText(domestic.backups[0]), ipip("11.0.113.24"));
-      assert.equal(launches().length, cases.length + 1);
-    } finally {
-      await browser.close();
-    }
+    t.after(() => browser.close());
+    assert.equal(await browser.getText(domestic.backups[0]), ipip("11.0.113.24"));
+    await assert.rejects(browser.getText(domestic.echo, 1000));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(requestArrived, "回显超时前请求没有到达本地服务端，无法验证超时断开（浏览器 1 秒内没把请求发出去）");
+    await disconnected.promise;
+    assert.equal(await browser.getText(domestic.backups[0]), ipip("11.0.113.24"));
+    assert.equal(launches().length, cases.length + 1);
   });
 });
 

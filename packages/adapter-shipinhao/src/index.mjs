@@ -13,7 +13,7 @@
 //   3. 登录只能撑一阵，掉到二维码页就是「请重新扫码」，不能报成找不到元素。
 
 import { existsSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { getPublishRow, publishClickLedger, resolvePublishAsset, resolvePublishCopy } from "../../core/src/publish-flow.mjs";
@@ -107,7 +107,13 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       if (await probeLogin(tab) === "expired") throw new AdapterError("auth", EXPIRED_DETAIL);
       await tab.goto(CREATE);
     }
-    const result = await fillDraft(tab, { ...plan, file, covers: covers?.profile || covers?.share ? covers : null }, { ...fillOptions, step, signal, onUploadProgress });
+    const result = await fillDraft(tab, { ...plan, file, covers: covers?.profile || covers?.share ? covers : null }, {
+      ...fillOptions, step, signal, onUploadProgress,
+      async captureCoverFailure() {
+        const shot = await capture(tab, accountId, "cover-failed");
+        return shot ? basename(shot) : null;
+      },
+    });
     if (dryRun === "form") {
       const screenshot = await capture(tab, accountId, "dry-run");
       return { dryRun: true, target, form: result.form, screenshot, ...(result.notes.length ? { notes: result.notes } : {}) };

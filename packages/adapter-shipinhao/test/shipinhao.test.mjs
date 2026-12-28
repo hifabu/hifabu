@@ -93,7 +93,7 @@ test("ACC-shipinhao-01 dry-run：true 只做本地校验（不开浏览器）；
 });
 
 test("ACC-shipinhao-pub-01 9:16 从上传到发表，视频列表用时间区分同名旧作品", async () => {
-  const page = new ChannelsMock({ ratio: "9:16", processingPolls: 3, videos: [
+  const page = new ChannelsMock({ ratio: "9:16", processingPolls: 3, unrelatedEdit: true, videos: [
     { id: "old", shortTitle: plan().shortTitle, publishedAt: Date.now() - 60e3 },
   ] });
   const steps = [];
@@ -107,6 +107,7 @@ test("ACC-shipinhao-pub-01 9:16 从上传到发表，视频列表用时间区分
   assert.equal(result.id, "video-new");
   assert.equal(result.url, `https://channels.weixin.qq.com${LIST_PATH}`);
   assert.deepEqual(page.log.filter((l) => l.startsWith("cover:")), ["cover:0:cover34.png"]);
+  assert.ok(!page.log.includes("click:无关编辑"));
   assert.equal(page.videos.length, 2);
   assert.equal(page.videos[1].shortTitle, plan().shortTitle);
   assert.equal(page.path, LIST_PATH);
@@ -119,11 +120,82 @@ test("ACC-shipinhao-pub-01 9:16 从上传到发表，视频列表用时间区分
 });
 
 test("ACC-shipinhao-02 封面：16:9 两张卡片，各传一张；第二张先弹「直接编辑」也走通", async () => {
-  const page = new ChannelsMock({ ratio: "16:9" });
+  const page = new ChannelsMock({ ratio: "16:9", unrelatedEdit: true });
   await run(page, plan({ covers: { profile: COVER34, share: COVER43 } }));
   assert.deepEqual(page.log.filter((l) => l.startsWith("cover:")), ["cover:0:cover34.png", "cover:1:cover43.png"]);
+  assert.ok(!page.log.includes("click:无关编辑"));
   assert.ok(page.log.includes("click:直接编辑"), "另一张已有图时先弹直接编辑");
 });
+
+test("ACC-shipinhao-02 shadow root 内的遮挡移开后才点封面卡片", async () => {
+  const page = new ChannelsMock({ coverOverlayRoot: "shadow", coverOverlayChecks: 1 });
+  const result = await run(page, plan({ covers: { profile: COVER34 } }));
+  assert.equal(page.blockedCoverHits, 1);
+  assert.ok(!page.log.includes("click:遮挡"));
+  assert.deepEqual(page.log.filter((l) => l.startsWith("cover:")), ["cover:0:cover34.png"]);
+  assert.deepEqual(result.notes, []);
+});
+
+test("ACC-shipinhao-02 外层页面持续挡住封面卡片时不点击并记录原因", async () => {
+  const page = new ChannelsMock({ coverOverlayRoot: "document" });
+  const result = await run(page, plan({ covers: { profile: COVER34 } }));
+  assert.equal(page.blockedCoverHits, 3);
+  assert.ok(!page.log.includes("click:遮挡"));
+  assert.equal(page.editClicks, 0);
+  assert.match(result.notes[0], /封面没设上.*3 次落点被挡住/);
+  assert.match(result.notes[0], /可见弹窗：无；弹窗内图片上传框：无/);
+});
+
+for (const failure of ["无", "截图", "摘要"]) {
+  test(`ACC-shipinhao-pub-01 封面编辑框三次打不开仍发表，取证故障：${failure}`, async () => {
+    const title = "私人作品标题";
+    const description = "私人作品描述";
+    const accountName = "私人账号昵称";
+    const accountId = `sph_cover_evidence_${["无", "截图", "摘要"].indexOf(failure)}`;
+    const page = new ChannelsMock({
+      ignoreEditClicks: 9,
+      diagnosticButtons: [title, description, accountName, "https://example.test/?secret=private"],
+    });
+    const tab = fakeTab(page);
+    const originalScreenshot = tab.screenshot;
+    const shots = [];
+    tab.screenshot = async (options) => {
+      shots.push({ path: page.path, clicks: page.editClicks, active: page.active });
+      if (failure === "截图" && page.path !== LIST_PATH) throw new Error("截图失败");
+      return originalScreenshot(options);
+    };
+    if (failure === "摘要") {
+      const originalEval = tab.eval;
+      tab.eval = (fn, ...args) => String(fn).includes("const labels =")
+        ? Promise.reject(new Error(accountName)) : originalEval(fn, ...args);
+    }
+    const result = await adapter.publish({
+      publishId: accountId, asset: VIDEO, copy: { title, body: description },
+      covers: { "3:4": COVER34 }, tab, fillOptions: { accountId, listTimeoutMs: 100 },
+    });
+    assert.equal(result.state, "published");
+    assert.equal(page.videos.length, 1);
+    assert.equal(page.videos[0].shortTitle, title);
+    assert.equal(page.editClicks, 3);
+    assert.equal(page.log.filter((l) => l === "click:发表").length, 1);
+    assert.deepEqual(shots[0], { path: new URL(CREATE).pathname, clicks: 3, active: null });
+    const note = result.notes[0];
+    assert.match(note, /封面没设上.*点了三次/);
+    if (failure === "摘要") assert.match(note, /页面结构摘要不可用/);
+    else {
+      assert.match(note, /可见 \.edit-btn：1；可见弹窗：有；弹窗内图片上传框：无/);
+      assert.match(note, /可见按钮：.*〈其他〉.*发表/);
+    }
+    for (const secret of [title, description, accountName, "secret=private"]) assert.ok(!note.includes(secret));
+    const dir = join(tmp, ".local", "state", "versekit", "evidence", accountId);
+    const files = readdirSync(dir).filter((name) => name.startsWith("shipinhao-cover-failed-"));
+    assert.equal(files.length, failure === "截图" ? 0 : 1);
+    if (files.length) {
+      assert.equal(readFileSync(join(dir, files[0]), "utf8"), "png");
+      assert.ok(note.includes(files[0]));
+    }
+  });
+}
 
 test("ACC-egress-pass-02 视频号真正点击前复核，撤销时不点击、不留投稿记录", async () => {
   const page = new ChannelsMock({ ratio: "9:16" });

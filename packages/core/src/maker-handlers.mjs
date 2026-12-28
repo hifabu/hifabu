@@ -2,7 +2,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, resolve as resolvePath } from "node:path";
 import { hashFile, uniqueBlobs, newDeliveryId, ping, pushDelivery, listDeliveryStatus, getDeliveryStatus, relayConnectionKey, assertPublisherAccepts, getBlobStatus, getGroupSnapshot, deliveryTargetGroup, checkCutTargets, checkDeliveryFeatures } from "../../relay/src/client.mjs";
 import { BASELINE_TRANSFER, deliveryProgress, deliveryStatusView, formatBytes, formatDuration, transferSeconds, MIN_FREE_BYTES, RETENTION_MS } from "../../relay/src/status.mjs";
-import { COPY_OVERLIMIT, COVER_RATIOS, DELIVERY_V1, PUBLISH_TIMES, assertCutPlatforms, deliveryCopy, deliveryFiles, deliverySchema, isVersionedDelivery, usesCutCovers, usesCutTargets, usesPublishTimes, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
+import { COPY_OVERLIMIT, COVER_RATIOS, DELIVERY_V1, PUBLISH_TIMES, TIKTOK_API_VIDEO, assertCutPlatforms, deliveryCopy, deliveryFiles, deliverySchema, isVersionedDelivery, usesCutCovers, usesCutTargets, usesPublishTimes, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
 import { BUILTIN_COVER_SLOTS, COVER_SPECS, changedPublishedFields, checkWorkPlan, confirmBlockMessage, COPY_LIMITS, copyFallbackWarning, copyFieldLabel, copyFor, copyLabel, copyPlatformOf, copyViolations, effectiveCopy } from "./plan-rules.mjs";
 import { copyBlockers } from "./blockers.mjs";
 import { selectCovers } from "./cover-selection.mjs";
@@ -62,6 +62,18 @@ export function deliveryWorkPlan(manifest, pathOf, defaultLanguage = "default") 
 export async function getDeliveryTargetGroup(cfg, group) {
   const snapshot = await getGroupSnapshot(cfg).catch((err) => { if (!err.retryable) throw err; return null; });
   return deliveryTargetGroup(snapshot, group);
+}
+
+export function supportsFirstFrame(info) {
+  return Array.isArray(info?.accepts) && info.accepts.includes(DELIVERY_V1) &&
+    [info.features, info.relay?.features].every((features) => Array.isArray(features) && features.includes(TIKTOK_API_VIDEO));
+}
+
+export function firstFrameCuts(manifest, info, group) {
+  if (!isVersionedDelivery(manifest) || !supportsFirstFrame(info) ||
+      !group?.accounts.some(({ platform, backend }) => platform === "tiktok" && backend === "tiktok-api")) return [];
+  return manifest.cuts.flatMap((cut, index) => ((!cut.platforms || cut.platforms.includes("tiktok")) &&
+    (cut.cover || Object.keys(cut.covers ?? {}).length) ? [index] : []));
 }
 
 async function previewDeliveryTarget(snapshot, groupName, manifest, explicit) {
@@ -402,6 +414,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, di
       const { errorCode, reason, nextStep } = row;
       return { ...view, label: "没交成", errorCode, reason, nextStep, message: `没交成：${reason}` };
     }
+    if (row.preparingFirstFrame) return { ...view, label: "准备视频", message: "正在把封面做到视频第一帧" };
     return { ...view, label: "正在传", ...(row.notice ? { notice: row.notice } : {}),
       message: `正在传 ${title}：${formatBytes(progress.bytes)} / ${formatBytes(totalBytes)}，还要约 ${formatDuration(progress.etaSeconds)}。` };
   };
@@ -550,6 +563,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, di
       const targetPlatforms = target ? [...new Set(target.accounts.map(({ platform }) => platform))] : undefined;
       const copyPlatforms = copyTarget ? [...new Set(copyTarget.accounts.map(({ platform }) => platform))] : undefined;
       const problems = [];
+      const firstFramePreview = new Set(dryRun && uploadQueue?.background ? firstFrameCuts(raw, details, target) : []);
       const copyWarnings = [];
       const previewCuts = checked.plan.map((cut, i) => {
         const version = cut.versions.find((v) => v.language === "zh") ?? cut.versions[0];
@@ -566,6 +580,8 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, di
         const coverPlatforms = new Set((copyTarget?.accounts ?? [])
           .filter(({ platform }) => !deliveryPlatforms || deliveryPlatforms.includes(copyPlatformOf(platform)))
           .map(({ platform, backend }) => backend ?? platform));
+        if (firstFramePreview.has(i)) copyWarnings.push({ code: "first_frame_planned", cut: cut.title,
+          message: "交付时会把封面做到 TikTok 那份视频的第一帧" });
         for (const platform of coverPlatforms) {
           for (const { message, ...issue } of selectCovers({ platform, meta: version.meta }).problems) {
             problems.push({ ...context, platform, ...issue, reason: message });

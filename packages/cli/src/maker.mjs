@@ -1,7 +1,7 @@
 import { atomicWrite, atomicWriteSync, isWindowsFileBusy, readStateFile, readStateFileSync, retryFileSync } from "../../core/src/atomic-file.mjs";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, constants, copyFileSync, fstatSync, futimesSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { appendFileSync, closeSync, constants, copyFileSync, createReadStream, fstatSync, futimesSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -9,8 +9,8 @@ import { setTimeout as wait } from "node:timers/promises";
 import { MAKER_COMMANDS, parseArgs } from "../../core/src/commands.mjs";
 import { readEnv } from "../../core/src/env.mjs";
 import { cloudCommands, cloudRoute, isLoopback } from "../../cloud/src/transport.mjs";
-import { createDeliveryHandlers, directDelivered, directDeliveryStatus, directPublisherInfo, getDeliveryTargetGroup, formatDelivery, formatWorkPush, DIRECT_QUEUE_MESSAGE, DIRECT_TRANSFER_SETUP, OFFLINE_QUEUE_MESSAGE, relayQueueBlockMessage, relayInterrupted } from "../../core/src/maker-handlers.mjs";
-import { getDeliveryStatus, getGroupSnapshot, hashFile, listDeliveryStatus, ping, pushDelivery, relayConnectionKey, RelayError } from "../../relay/src/client.mjs";
+import { createDeliveryHandlers, directDelivered, directDeliveryStatus, directPublisherInfo, firstFrameCuts, getDeliveryTargetGroup, formatDelivery, formatWorkPush, DIRECT_QUEUE_MESSAGE, DIRECT_TRANSFER_SETUP, OFFLINE_QUEUE_MESSAGE, relayQueueBlockMessage, relayInterrupted, supportsFirstFrame } from "../../core/src/maker-handlers.mjs";
+import { checkCutTargets, getDeliveryStatus, getGroupSnapshot, hashFile, listDeliveryStatus, ping, pushDelivery, relayConnectionKey, RelayError, uniqueBlobs } from "../../relay/src/client.mjs";
 import { COPY_OVERLIMIT, COVER_RATIOS, DELIVERY_V1, isVersionedDelivery, looksLikeLocalPath, usesCutTargets, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
 import { projectGroupSnapshot } from "../../relay/src/group-snapshot.mjs";
 import { RETENTION_MS } from "../../relay/src/status.mjs";
@@ -538,15 +538,18 @@ function makerDirectDelivery({ inbox, state, offline, onDeliveryRead }) {
   };
 }
 
+const uploadIdentity = ({ manifest, files }) =>
+  createHash("sha256").update(JSON.stringify([manifest, files])).digest("hex");
+
 function makerUploadQueue(state, lockPath) {
   const matching = (cfg, scan) => state.jobs(scan).filter((row) => makerOwnsDelivery(row, cfg));
   return {
     background: true,
     matching,
     register(job) {
+      const identity = uploadIdentity(job);
       const existing = matching({ url: job.url, accountId: job.connectionKey, origin: job.origin }).find((row) =>
-        row.group === job.group && JSON.stringify(row.manifest) === JSON.stringify(job.manifest) &&
-        JSON.stringify(row.files) === JSON.stringify(job.files));
+        row.group === job.group && (row.originalUploadIdentity ?? uploadIdentity(row)) === identity);
       if (existing) return existing;
       const stored = { ...job, routingVersion: 1, attempts: 0, retryAt: 0 };
       state.putJob(stored);
@@ -599,19 +602,60 @@ function deliveryRouteAvailable(cfg, offline) {
   return Boolean(cfg.url && cfg.relayEnabled !== false && (!offline || isLoopback(new URL(cfg.url))));
 }
 
-async function uploadJob(job, cfg, { state, persist, signal, checkOwnership, progress, refresh, dataDir, inbox, offline }) {
+const firstFrameDirectory = (dataDir, id) => join(dataDir, "first-frame", id);
+async function mediaHash(path, { signal }) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path, { signal })) hash.update(chunk);
+  return hash.digest("hex");
+}
+
+async function prepareFirstFrames(job, indexes, { directory, signal, onFailure }) {
+  const files = [...job.files];
+  const cuts = [...job.manifest.cuts];
+  const failed = [];
+  let make;
+  try {
+    make = (await import("./first-frame.mjs")).createFirstFrame({ hashFile: mediaHash });
+  } catch {
+    failed.push("缺少首帧封面组件或组件无法加载。");
+    onFailure("first_frame_module", failed[0]);
+  }
+  const fileOf = (file) => job.files.find(({ sha256 }) => sha256 === file.sha256.toLowerCase());
+  for (const index of make ? indexes : []) {
+    try {
+      const cut = cuts[index];
+      const tiktokApiVideo = await make({ cut, fileOf, directory, index, signal });
+      if (!tiktokApiVideo) continue;
+      files.push({ ...tiktokApiVideo.file, path: join(directory, tiktokApiVideo.file.name) });
+      cuts[index] = { ...cut, tiktokApiVideo };
+    } catch (err) {
+      signal.throwIfAborted();
+      const code = typeof err.code === "string" && err.code.startsWith("first_frame_") ? err.code : "first_frame_failed";
+      const reason = code === "first_frame_failed" ? "制作机无法生成视频副本。" : err.message;
+      failed.push(reason);
+      onFailure(code, reason);
+    }
+  }
+  const manifest = { ...job.manifest, cuts };
+  const unique = uniqueBlobs(files);
+  const note = failed.length && "首帧封面没做上，已交原片。" + [...new Set(failed)].join("");
+  return { manifest, files: unique, totalBytes: unique.reduce((sum, file) => sum + file.size, 0),
+    ...(note && { notice: [job.notice, note].filter(Boolean).join(" ") }) };
+}
+
+async function uploadJob(job, cfg, { state, persist, signal, checkOwnership, progress, refresh, dataDir, inbox, offline, reportLocalFailure }) {
   let deliveryRoute = job.deliveryRoute;
   let publisherId = job.publisherId;
   let publisherName = job.publisherName;
   let selection;
   let pinned = Boolean(job.deliveryRoute);
-  const pin = () => {
+  const pin = (prepared) => {
     checkOwnership();
     const route = { deliveryRoute, publisherId, publisherName, ...(deliveryRoute === "relay" && { url: cfg.url }) };
-    if (!persist(job.id, () => state.putJob({ ...progress, ...route, updatedAt: Date.now() }),
+    if (!persist(job.id, () => state.putJob({ ...progress, ...route, ...prepared, updatedAt: Date.now() }),
       null)) return false;
-    Object.assign(job, route);
-    Object.assign(progress, route);
+    Object.assign(job, route, prepared);
+    Object.assign(progress, route, prepared);
     pinned = true;
     return true;
   };
@@ -625,6 +669,7 @@ async function uploadJob(job, cfg, { state, persist, signal, checkOwnership, pro
       }
     }
     let publisherInfo;
+    let target;
     const versioned = isVersionedDelivery(job.manifest);
     if (versioned || job.routingVersion && !direct && job.deliveryRoute == null) {
       publisherInfo = await ping({ ...connection, signal, details: true });
@@ -633,7 +678,8 @@ async function uploadJob(job, cfg, { state, persist, signal, checkOwnership, pro
         throw new RelayError("发布机连上后会自动收下。", { code: "publisher_unavailable", retryable: true });
       }
       // pushDelivery 校验成片去向，即使发布机尚不支持成片级交付。
-      if (versioned && !usesCutTargets(job.manifest)) await getDeliveryTargetGroup({ ...connection, signal }, job.group);
+      if (versioned && !usesCutTargets(job.manifest)) target = await getDeliveryTargetGroup({ ...connection, signal }, job.group);
+      else if (versioned && !pinned && supportsFirstFrame(publisherInfo)) target = await checkCutTargets({ ...connection, signal }, job.manifest);
     }
     if (job.copyOverlimit) {
       const info = publisherInfo ?? await ping({ ...connection, signal });
@@ -641,7 +687,21 @@ async function uploadJob(job, cfg, { state, persist, signal, checkOwnership, pro
         throw new RelayError("发布机上的 Hifabu 还无法接收超长文案，请在制作机改短后再交。", { code: "copy_too_long" });
       }
     }
-    if (!pinned && !pin()) return null;
+    if (!pinned) {
+      const indexes = firstFrameCuts(job.manifest, publisherInfo, target);
+      let prepared;
+      if (indexes.length) {
+        progress.preparingFirstFrame = true;
+        if (!persist(job.id, () => state.putJob(progress), null)) return null;
+        prepared = await prepareFirstFrames(job, indexes, {
+          directory: firstFrameDirectory(dataDir, job.id), signal,
+          onFailure: (code, reason) => reportLocalFailure("delivery.first_frame_failed", reason, job.id, { code }),
+        });
+        delete progress.preparingFirstFrame;
+        prepared.originalUploadIdentity = uploadIdentity(job);
+      }
+      if (!pin(prepared)) return null;
+    }
     return pushDelivery({
       ...connection, id: job.id, group: job.group, manifest: job.manifest, files: job.files, retries: 0, signal, publisherInfo,
       onProgress: ({ deliverySent }) => { progress.sent = deliverySent; },
@@ -705,6 +765,10 @@ async function uploadJob(job, cfg, { state, persist, signal, checkOwnership, pro
         return () => state.putJob({ ...row, directQueue: true, attempts, retryAt: updatedAt + directRetryDelay(attempts), reason });
       }
     }
+    if (err.code === "group_not_found" && job.originalUploadIdentity) {
+      return () => state.putJob({ ...row, retryAt: updatedAt + 30_000,
+        reason: `请在发布机恢复「${job.group}」账号组，后台会接着传。` });
+    }
     if (err.code === "group_not_found") {
       const groupOptions = err.data?.groups ?? [];
       if (groupOptions.length === 1) {
@@ -737,8 +801,11 @@ async function uploadJob(job, cfg, { state, persist, signal, checkOwnership, pro
       : errorCode === "publisher_outdated" || errorCode === "schema_unsupported" ? "先在发布机更新 Hifabu。"
       : "在 Hifabu 查看这个投递的详情。";
     const reason = deliveryRoute === "direct" && err.status ? "发布机这次没能收下，请查看投递详情。": err.message;
-    return () => state.finishJob(id, { id, url, origin, connectionKey, title, group, totalBytes, createdAt, updatedAt, uploadBytesPerSecond,
-      sent: progress.sent, errorCode, reason, nextStep, publisherName, deliveryRoute }, updatedAt - RETENTION_MS);
+    return () => {
+      state.finishJob(id, { id, url, origin, connectionKey, title, group, totalBytes, createdAt, updatedAt, uploadBytesPerSecond,
+        sent: progress.sent, errorCode, reason, nextStep, publisherName, deliveryRoute }, updatedAt - RETENTION_MS);
+      rmSync(firstFrameDirectory(dataDir, id), { recursive: true, force: true });
+    };
   }
   if (!delivery) return;
   checkOwnership();
@@ -746,7 +813,10 @@ async function uploadJob(job, cfg, { state, persist, signal, checkOwnership, pro
   const { id, url, origin, connectionKey, notice } = job;
   const receipt = deliveryRoute === "direct" ? { id, url, origin, connectionKey, notice, updatedAt, publisherId, publisherName,
     view: directDeliveryStatus(delivery, publisherName) } : notice && { id, url, connectionKey, notice, updatedAt };
-  return () => state.finishJob(id, null, updatedAt - RETENTION_MS, receipt);
+  return () => {
+    state.finishJob(id, null, updatedAt - RETENTION_MS, receipt);
+    rmSync(firstFrameDirectory(dataDir, id), { recursive: true, force: true });
+  };
 }
 
 async function runUploader({ state, queue, lockPath, connection, refresh, dataDir, inbox, offline, log }) {
@@ -785,6 +855,13 @@ async function runUploader({ state, queue, lockPath, connection, refresh, dataDi
   const lock = await acquireLock(lockPath);
   if (!lock) return;
   const controller = new AbortController();
+  let stopped = false;
+  const stopUploader = () => {
+    stopped = true;
+    controller.abort();
+  };
+  process.once("SIGTERM", stopUploader);
+  process.once("SIGINT", stopUploader);
   const checkOwnership = () => {
     const current = connection();
     if (!lock.owns() || !current || current.url !== cfg.url || current.accountId !== cfg.accountId) controller.abort();
@@ -860,6 +937,7 @@ async function runUploader({ state, queue, lockPath, connection, refresh, dataDi
         continue;
       }
       progress = { ...job, uploaderPid: process.pid, directQueue: false, errorCode: null, updatedAt: now };
+      delete progress.preparingFirstFrame;
       sample = { sent: job.sent, at: now };
       const initialProgress = progress;
       // If the first write fails, keep the old route and worker identity on disk.
@@ -873,7 +951,7 @@ async function runUploader({ state, queue, lockPath, connection, refresh, dataDi
         : null;
       try {
         const finish = await uploadJob(job, secured, { state, persist, signal: controller.signal, checkOwnership,
-          progress: initialProgress, refresh: renew, dataDir, inbox, offline });
+          progress: initialProgress, refresh: renew, dataDir, inbox, offline, reportLocalFailure });
         if (finish && persist(job.id, finish)) {
           try {
             state.prune(Date.now() - RETENTION_MS, scan);
@@ -893,9 +971,11 @@ async function runUploader({ state, queue, lockPath, connection, refresh, dataDi
     }
   } catch (err) {
     if (err.name !== "AbortError") throw err;
-    return true;
+    return !stopped;
   } finally {
     clearInterval(timer);
+    process.off("SIGTERM", stopUploader);
+    process.off("SIGINT", stopUploader);
     await lock.release();
   }
 }

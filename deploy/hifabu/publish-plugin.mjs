@@ -21,6 +21,7 @@ const packageFiles = [
   "README.md",
   "bin/hifabu",
   "bin/hifabu-runtime",
+  "lib/first-frame.mjs",
   "lib/hifabu.mjs",
   "lib/maker-stats.mjs",
   "lib/plugin-update.mjs",

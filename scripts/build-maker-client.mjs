@@ -8,6 +8,12 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const entry = "packages/cli/src/maker.mjs";
 const lazyModules = [
   {
+    entry: "packages/cli/src/first-frame.mjs",
+    file: "lib/first-frame.mjs",
+    factory: "createFirstFrame",
+    shared: [],
+  },
+  {
     entry: "packages/cli/src/maker-feedback.mjs",
     file: "lib/user-feedback.mjs",
     factory: "createUserFeedback",

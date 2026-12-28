@@ -49,14 +49,19 @@ claude plugin install hifabu --marketplace https://hifabu.com/plugin/marketplace
 - 脚本可用环境变量 `HIFABU_DEVICE_TOKEN` 提供设备刷新凭据，跳过本地凭据读写。此时 `cloud logout` 返回错误并提示从环境移除变量，设备须在「我的 Hifabu」移除才能彻底作废。
 - 卸载前也可以运行 `hifabu --data <插件数据目录> cloud logout`。若已经卸载但未登出，可在钥匙串或 Secret Service 中删除 Hifabu 的此设备条目，并在「我的 Hifabu」移除设备。
 
+### TikTok 首帧封面
+
+制作机已装 `ffmpeg` 和 `ffprobe`、发布机和收件服务都支持这项功能时，Hifabu 会在后台给走 TikTok 官方接口的账号做一份视频副本，把封面做到第一帧。其他平台和通过浏览器发布的 TikTok 继续使用原片。处理失败也会交原片，投递详情会说明原因。
+
 ### 源码与校验
 
-交付与登录由 `lib/hifabu.mjs` 处理；查看作品数据时加载 `lib/maker-stats.mjs`，提交或查询产品问题时加载 `lib/user-feedback.mjs`。三个文件随插件一起安装。
+交付与登录由 `lib/hifabu.mjs` 处理；查看作品数据时加载 `lib/maker-stats.mjs`，提交或查询产品问题时加载 `lib/user-feedback.mjs`；为 TikTok 官方接口处理首帧封面时加载 `lib/first-frame.mjs`。这些文件随插件一起安装。
 
-此版本对应源码标签 [hifabu--v0.3.49](https://github.com/hifabu/hifabu/tree/hifabu--v0.3.49)，发布时建立。检出该标签，在仓库根目录运行：
+此版本对应源码标签 [hifabu--v0.3.50](https://github.com/hifabu/hifabu/tree/hifabu--v0.3.50)，发布时建立。检出该标签，在仓库根目录运行：
 
 ```sh
 node scripts/build-maker-client.mjs --out-dir ./rebuild
+shasum -a 256 ./rebuild/lib/first-frame.mjs ./plugins/hifabu/lib/first-frame.mjs
 shasum -a 256 ./rebuild/lib/hifabu.mjs ./plugins/hifabu/lib/hifabu.mjs
 shasum -a 256 ./rebuild/lib/maker-stats.mjs ./plugins/hifabu/lib/maker-stats.mjs
 shasum -a 256 ./rebuild/lib/user-feedback.mjs ./plugins/hifabu/lib/user-feedback.mjs

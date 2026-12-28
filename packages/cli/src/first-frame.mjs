@@ -9,7 +9,7 @@ const coverFormats = "png_pipe,jpeg_pipe,webp_pipe,bmp_pipe,tiff_pipe";
 const localInput = (formats) => ["-protocol_whitelist", "file", "-format_whitelist", formats];
 const input = (formats, path) => [...localInput(formats), "-i", "file:" + path];
 const ffmpeg = ["-nostdin", "-v", "error", "-xerror", "-filter_threads", "1", "-filter_complex_threads", "1"];
-const timeoutFor = (seconds) => Math.min(30 * 60_000, Math.max(60_000, seconds * 3_000));
+export const firstFrameTimeoutMs = (seconds) => Math.min(30 * 60_000, Math.max(60_000, seconds * 3_000));
 const problem = (code, message) => Object.assign(new Error(message), { code });
 const verificationFailed = () => problem("first_frame_verify", "副本的首帧、时间轴或媒体内容核对不通过。");
 
@@ -121,9 +121,36 @@ function timestamps(records, fields, timeBase) {
 }
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-const cacheVersion = 1;
+const cacheVersion = 2;
 
-export function createFirstFrame({ hashFile, disk = statfs, timeout = timeoutFor }) {
+function videoTimelineMatches(original, rendered, sourceFrames, outputFrames) {
+  if (!sourceFrames.length || sourceFrames.length !== outputFrames.length) return false;
+  const [sourceNum, sourceDen] = original.time_base.split("/").map(BigInt);
+  const [outputNum, outputDen] = rendered.time_base.split("/").map(BigInt);
+  if (sourceNum <= 0n || sourceDen <= 0n || outputNum <= 0n || outputDen <= 0n) return false;
+  const withinMillisecond = (source, output) => {
+    if (!Number.isSafeInteger(source) || !Number.isSafeInteger(output)) return false;
+    const difference = BigInt(source) * sourceNum * outputDen - BigInt(output) * outputNum * sourceDen;
+    const bound = sourceDen * outputDen;
+    return difference * 1000n >= -bound && difference * 1000n <= bound;
+  };
+  // Compare absolute presentation timestamps, including the first frame. A
+  // container can report a different stream start after muxing an edit list.
+  const duration = (stream, frames) => {
+    if (Number.isSafeInteger(stream.duration_ts)) return stream.duration_ts;
+    const last = frames.at(-1);
+    return last.best_effort_timestamp - frames[0].best_effort_timestamp + (last.duration ?? last.pkt_duration);
+  };
+  return withinMillisecond(duration(original, sourceFrames), duration(rendered, outputFrames)) &&
+    sourceFrames.every((frame, i) => withinMillisecond(frame.best_effort_timestamp, outputFrames[i].best_effort_timestamp));
+}
+
+function containerDurationMatches(original, rendered) {
+  const micros = ({ format }) => Math.round(Number(format?.duration) * 1_000_000);
+  return Math.abs(micros(original) - micros(rendered)) <= 1000;
+}
+
+export function createFirstFrame({ hashFile, disk = statfs, timeout = firstFrameTimeoutMs }) {
   return async function makeFirstFrame({ cut, fileOf, directory, index, signal: parent }) {
     const started = Date.now();
     const destination = join(directory, `tiktok-first-frame-${index + 1}.mp4`);
@@ -217,17 +244,17 @@ export function createFirstFrame({ hashFile, disk = statfs, timeout = timeoutFor
       const rendered = await metadata(partial);
       const [outVideo, ...outStreams] = rendered.streams.filter(({ codec_type }) => codec_type !== "data");
       const chapterTimes = (meta) => (meta.chapters ?? []).map(({ start_time, end_time, tags }) => [start_time, end_time, tags]);
-      if (outVideo?.width !== width || outVideo?.height !== height || rendered.format.duration !== original.format.duration ||
+      if (outVideo?.width !== width || outVideo?.height !== height || !containerDurationMatches(original, rendered) ||
         !same(chapterTimes(original), chapterTimes(rendered)) || outStreams.length !== preserved.length) throw verificationFailed();
 
       const frames = async (path, stream) => {
-        const { frames } = await probe(path, ["-select_streams", String(stream.index), "-show_frames",
-          "-show_entries", "frame=pts,best_effort_timestamp"]);
-        return timestamps(frames, ["pts", "best_effort_timestamp"], stream.time_base);
+        const result = await probe(path, ["-select_streams", String(stream.index), "-show_frames",
+          "-show_entries", "frame=best_effort_timestamp,duration,pkt_duration"]);
+        return result.frames ?? [];
       };
-      const sourceFrames = await frames(source, video);
-      if (!sourceFrames.length || video.duration !== outVideo.duration ||
-          !same(sourceFrames, await frames(partial, outVideo))) throw verificationFailed();
+      if (!videoTimelineMatches(video, outVideo, await frames(source, video), await frames(partial, outVideo))) {
+        throw verificationFailed();
+      }
       const packets = async (path, stream) => {
         const { packets = [] } = await probe(path, ["-select_streams", String(stream.index), "-show_packets",
           "-show_data_hash", "sha256", "-show_entries", "packet=pts,dts,duration,data_hash:packet_side_data=side_data_type,skip_samples,discard_padding"]);

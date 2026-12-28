@@ -609,10 +609,12 @@ test("doctor 用发布机后台判定，只有私有 Unix socket 返回代理地
   const cli = fileURLToPath(new URL("../../cli/src/hifabu.mjs", import.meta.url));
   const cliEnv = { ...process.env, HTTPS_PROXY: "http://terminal-only.test:9331", NO_PROXY: "*" };
   const runDoctor = (...args) => exec(process.execPath, [cli, "doctor", ...args], { env: cliEnv, timeout: 15_000 });
-  // 返回内容带随机 UUID，端口号只在不属于更长的十六进制串时才算泄露。
-  const secrets = /private-doctor\.test|not-for-output|pac-secret|terminal-only\.test|(?<![\da-f-])(?:7349|9331)(?![\da-f-])/;
-  assert.doesNotMatch("d67bed96-2717-4f13-b753-cc7793314e30", secrets);
-  for (const leaked of [":9331", '"9331"', ":7349", "127.0.0.1:7349/"]) assert.match(leaked, secrets);
+  // 返回内容带随机 UUID，端口号只在不属于更长的十六进制串或 UUID 分段时才算泄露。
+  const secrets = /private-doctor\.test|not-for-output|pac-secret|terminal-only\.test|(?<![\da-f])(?:7349|9331)(?![\da-f]|-[\da-f]{4}-|-[\da-f]{12})/;
+  for (const uuid of ["d67bed96-2717-4f13-b753-cc7793314e30", "d67bed96-9331-4f13-b753-cc7700004e30", "d67bed96-2717-4f13-9331-cc7700004e30"]) {
+    assert.doesNotMatch(uuid, secrets);
+  }
+  for (const leaked of [":9331", '"9331"', ":7349", "127.0.0.1:7349/", "端口 9331-请检查代理", "端口 7349-请检查代理", "proxy-9331"]) assert.match(leaked, secrets);
   const privateSocket = process.platform !== "win32";
   const logs = [];
   let privateReads = 0;

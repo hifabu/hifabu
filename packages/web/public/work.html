@@ -49,8 +49,8 @@
 .viewer{display:flex;gap:20px;padding:16px;margin-bottom:14px;flex-wrap:wrap;align-items:flex-start}
 .viewer .vv{flex:none;width:min(480px,100%)}
 .viewer.vert .vv{width:min(240px,100%)}
-.viewer video,.viewer .media-fallback{width:100%;height:270px;border-radius:var(--r);background:#111214;display:block;object-fit:contain}
-.viewer.vert video,.viewer.vert .media-fallback{height:380px}
+.viewer .vv video,.viewer .media-fallback{width:100%;height:270px;border-radius:var(--r);background:#111214;display:block;object-fit:contain}
+.viewer.vert .vv video,.viewer.vert .media-fallback{height:380px}
 .viewer .ver-bar{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
 .viewer .vi{flex:1;min-width:220px}
 .viewer .vi-hd{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
@@ -142,8 +142,8 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   .cuts{flex-wrap:nowrap;overflow-x:auto;padding-bottom:4px;max-width:100%}
   .cut{flex:none}
   .viewer .vv,.viewer.vert .vv{width:100%}
-  .viewer video,.viewer .media-fallback{height:220px}
-  .viewer.vert video,.viewer.vert .media-fallback{height:300px}
+  .viewer .vv video,.viewer .media-fallback{height:220px}
+  .viewer.vert .vv video,.viewer.vert .media-fallback{height:300px}
   .cov-thumb img{height:108px}
   .cbar .cbar-acts{margin-left:0;width:100%}
   .plat-row .acts{justify-content:flex-start}
@@ -214,7 +214,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     ORDER, orderOf, PER_ITEM, pending, batchOf, blockedBatchOf, soloOf, cutHasPending,
     draftsOf, draftText, directPublicPlatform, legacyDirectDraft, legacyDraftNote,
     resultUnconfirmed, reviewTitle, reviewReason, reviewActions, reviewText,
-    fallback, confirmButtons, editHtml, tkHtml, mediaBox, chosenVersion,
+    fallback, confirmButtons, editHtml, tkHtml, mediaBox, chosenVersion, coverRow,
     blocked, blockerHtml, isCopyBlocker, loginAdvisory, loginAccountId, pendingLoginHtml, reconfirmReason,
     nowBlocked, nowBlockHtml, sendingNow, isEditable, editableOf, skippedRow, canceledRow, duplicateNotes, duplicateHint, pausedOf,
     canDrop, forcedPrivate, needsAttention, dropMessage, openPublished, publishedLinkLabel, studioLabel, studioHome, studioVideo, markPublic,
@@ -448,14 +448,15 @@ details.hist[open] summary::before{transform:rotate(90deg)}
           `<button class="btn" type="button" data-ver="${esc(cut.id)}:${esc(v.id)}" aria-pressed="${chosen?.id === v.id}">${esc(v.language)}</button>`
         ).join("")}</div>` : "";
     const orient = cutOrientation(cut) === "v" ? " vert" : "";
+    const frames = cut.publishes.some((p) => p.coverFrameVideoUrl && p.state !== "canceled") ? coverRow(cut) : "";
 
     return `<div class="panel viewer${orient}" data-cut-viewer="${esc(cut.id)}">` +
       `<div class="vv">${mediaBox(cut, label)}${verBar}</div>` +
       `<div class="vi">` +
       `<div class="vi-hd"><b>${esc(label)}</b><span class="faint" data-dur></span>` +
       `<button class="btn sm" type="button" data-see-close>收起</button></div>` +
-      `<div class="faint" style="margin-top:10px">封面</div>` +
-      `${covHtml}${noteHtml}${warnings}${noPubsNote}</div></div>`;
+      (frames || `<div class="faint" style="margin-top:10px">封面</div>${covHtml}${noteHtml}${warnings}${noPubsNote}`) +
+      `</div></div>`;
   }
 
   /** 成片和封面区：列出全部成片，点一支展开播放与封面（ACC-layout-03）。 */

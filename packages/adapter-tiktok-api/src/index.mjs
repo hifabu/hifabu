@@ -16,10 +16,10 @@ import { readEnv } from "../../core/src/env.mjs";
 import { existsSync, statSync, openSync, readSync, closeSync } from "node:fs";
 import { extname } from "node:path";
 import { open } from "../../core/src/index.mjs";
-import { aiGeneratedOfWork, BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
+import { aiGeneratedOfWork } from "../../core/src/plan-rules.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { publishSubmissionLedger, resolvePublishCopy } from "../../core/src/publish-flow.mjs";
-import { tiktokDisclosureProblem } from "../../core/src/store.mjs";
+import { tiktokCoverTimestampForPost, tiktokDisclosureProblem } from "../../core/src/store.mjs";
 import { callApi, fetchWithBackoff, classifyError, PauseError, PAUSE_CODES } from "./api.mjs";
 import { connect, ensureAccessToken, fetchProfile, REFRESH_EXPIRING_MS } from "./auth.mjs";
 import { mp4DurationSeconds } from "./mp4.mjs";
@@ -288,12 +288,13 @@ async function publish({ publishId, asset, copy: givenCopy = null, dryRun = fals
   onStep?.("检查 TikTok 授权");
   const { token } = await ensureAccessToken(row.credential_ref, { signal });
 
-  let creator = null;
+  const durationSec = mp4DurationSeconds(asset);
   if (!settings.draft) {
     onStep?.("查询创作者信息");
-    creator = normaliseCreatorInfo(await callApi("/v2/post/publish/creator_info/query/", { token, signal }));
-    validateAgainstCreator(settings, creator, { durationSec: mp4DurationSeconds(asset) });
+    const creator = normaliseCreatorInfo(await callApi("/v2/post/publish/creator_info/query/", { token, signal }));
+    validateAgainstCreator(settings, creator, { durationSec });
   }
+  const coverTimestampMs = await tiktokCoverTimestampForPost({ publishId, asset, durationSec, signal });
 
   const plan = planChunks(size);
   const sourceInfo = { source: "FILE_UPLOAD", video_size: size, chunk_size: plan.chunkSize, total_chunk_count: plan.total };
@@ -321,6 +322,7 @@ async function publish({ publishId, asset, copy: givenCopy = null, dryRun = fals
               disable_stitch: !settings.allowStitch,
               brand_organic_toggle: settings.brand_organic_toggle,
               brand_content_toggle: settings.brand_content_toggle,
+              ...(coverTimestampMs > 0 ? { video_cover_timestamp_ms: coverTimestampMs } : {}),
               // 水印：不加。AI 生成的作品按平台要求打 is_aigc。
               ...(settings.aigc ? { is_aigc: true } : {}),
             },
@@ -407,7 +409,7 @@ async function check({ accountId } = {}) {
 export default {
   platform: PLATFORM,
   capabilities: {
-    cover: { slots: BUILTIN_COVER_SLOTS["tiktok-api"] },
+    cover: false,
     publish: "api",
     collect: "none", // 数据采集（Display API）等审核通过后另提修订
     draft: true, // inbox/video/init：送到 TikTok 草稿箱

@@ -7,14 +7,18 @@ import { atomicWriteSync, readStateFileSync } from "./atomic-file.mjs";
 // "never silently fail" guarantee becomes five different guarantees.
 
 import { open, transitionPublish, emit, enqueue, newId, paths } from "./index.mjs";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
+import { open as openFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { AdapterError, ERROR_CODES, toAdapterError } from "./errors.mjs";
 import { assertPublishResult, assertPublishInput } from "./contract.mjs";
 import { nextCollectAt } from "./collect-plan.mjs";
 import { DEFAULT_PUBLISH_TIMEOUT_MS } from "./config.mjs";
-import { inTransaction, hasTikTokSubmission, recordTikTokSubmission, postStorageReady, publishCoverSelection, recordCollectedSnapshot, recordPublishedPost, resolvePublishCopy, copyRowFields, expireAccountLogin, bilibiliLoginEvidence } from "./store.mjs";
+import { CONFIRMABLE_STATES, inTransaction, hasTikTokSubmission, recordTikTokSubmission, postStorageReady, publishCoverSelection, recordCollectedSnapshot, recordPublishedPost, resolvePublishCopy, copyRowFields, expireAccountLogin, bilibiliLoginEvidence } from "./store.mjs";
+import { asObject } from "./plan-rules.mjs";
+import { validCoverTimestamp } from "./cover-selection.mjs";
 import { platformLabel } from "./cards.mjs";
 import { isRoute } from "./network-route.mjs";
 import { currentPageNetworkError } from "../../driver-browser/src/index.mjs";
@@ -214,8 +218,9 @@ export function getPublishRow(publishId) {
 export function resolvePublishAsset(publishId) {
   const row = open()
     .prepare(
-      `SELECT p.id, p.cut_id, p.version_id, p.overrides_json, v.asset_path AS asset, v.language, v.cut_id AS version_cut
+      `SELECT p.id, p.cut_id, p.version_id, p.state, p.overrides_json, a.platform, v.asset_path AS asset, v.language, v.cut_id AS version_cut
          FROM publish p
+         JOIN account a ON a.id = p.account_id
          LEFT JOIN cut_version v ON v.id = p.version_id
         WHERE p.id = ?`,
     )
@@ -230,13 +235,58 @@ export function resolvePublishAsset(publishId) {
   if (row.cut_id && row.version_cut !== row.cut_id) {
     throw new AdapterError("asset_invalid", `平台稿 ${publishId} 的语言版本 ${row.version_id} 不属于它的成片 ${row.cut_id}，没有调用平台`);
   }
-  let published;
-  try { published = JSON.parse(row.overrides_json)?.relayPublishedV1; } catch { /* old overrides may not be JSON */ }
-  const asset = published?.asset ?? row.asset;
+  const overrides = asObject(row.overrides_json);
+  const pendingTikTok = row.platform === "tiktok-api" && CONFIRMABLE_STATES.includes(row.state);
+  const published = pendingTikTok ? null : overrides.relayPublishedV1;
+  const confirmedAsset = row.platform === "tiktok-api" && !pendingTikTok ? overrides.tiktokConfirmedAsset : null;
+  const asset = confirmedAsset ?? published?.asset ?? row.asset;
   if (typeof asset !== "string" || !asset.trim()) {
     throw new AdapterError("asset_invalid", `平台稿 ${publishId} 的语言版本 ${row.version_id}（${row.language}）没有素材路径；没有调用平台`);
   }
   return { asset, versionId: row.version_id, language: published?.language ?? row.language, cutId: row.version_cut };
+}
+
+export function videoFileIdentity(stat) {
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
+export function currentVideoIdentity(asset) {
+  try {
+    const stat = statSync(asset, { bigint: true });
+    return stat.isFile() ? videoFileIdentity(stat) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function videoFingerprint(asset, { signal } = {}) {
+  const file = await openFile(asset, "r");
+  try {
+    const stat = await file.stat({ bigint: true });
+    if (!stat.isFile()) throw new Error("视频文件无法读取");
+    const identity = videoFileIdentity(stat);
+    const hash = createHash("sha256");
+    for await (const chunk of file.createReadStream({ autoClose: false, signal })) hash.update(chunk);
+    if (currentVideoIdentity(asset) !== identity) throw new Error("视频在读取时发生变化");
+    return { assetSha256: hash.digest("hex"), identity };
+  } finally {
+    await file.close();
+  }
+}
+
+export function coverFrameProblem(timestampMs, durationSec, fingerprint, expectedSha256) {
+  if (!fingerprint) return { code: "cover_frame_unreadable", message: "视频读不出来，发布时用第一帧。" };
+  if (expectedSha256 != null && fingerprint.assetSha256 !== expectedSha256) {
+    return { code: "cover_frame_changed", message: "视频换过了，已回到第一帧，请重新选。" };
+  }
+  if (timestampMs === 0) return null;
+  if (!Number.isFinite(durationSec) || durationSec <= 0) {
+    return { code: "cover_frame_duration_unknown", message: "读不到视频时长，发布时用第一帧。" };
+  }
+  if (!validCoverTimestamp(timestampMs) || timestampMs >= durationSec * 1000) {
+    return { code: "cover_frame_out_of_range", message: "选的时间到了视频结尾或超出时长，已回到第一帧，请重新选。" };
+  }
+  return null;
 }
 
 /**

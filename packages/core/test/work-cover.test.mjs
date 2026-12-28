@@ -259,7 +259,9 @@ test("ACC-cover-05 work.show uses adapter capabilities offline and serves each s
     url: `/media/publish/${byPlatform.shipinhao.id}/cover`,
     reason: "视频号另有 4:3 封面",
   });
-  assert.deepEqual(byPlatform["tiktok-api"].cover, { source: "platform_default", reason: "TikTok 官方接口不能传封面" });
+  const firstFrame = { source: "platform_default", reason: "TikTok 官方接口不能传封面图，只能选视频里的一帧。没选，发布时用第一帧" };
+  assert.deepEqual(byPlatform["tiktok-api"].cover, firstFrame);
+  assert.deepEqual(byPlatform["tiktok-api"].covers, [{ slot: null, ...firstFrame }]);
 
   const noCover = (await offline["work.show"]({ workId: noCoverId, group: group.id })).work.cuts[0].publishes;
   assert.deepEqual(noCover.find((p) => p.platform === "douyin").cover, { source: "platform_default", reason: "没有交封面" });

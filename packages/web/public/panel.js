@@ -306,7 +306,20 @@ window.VKPanel = function createPanel(state) {
   // 正文与话题：展开看；为空就明说「没有正文」「没有话题」，不阻止确认（ACC-v2-copy-04）。
   // 状态词与 docs/design/app.js 的 detHtml / editFields 逐句一致。
   const COVER_SRC = { platform: "单独的一张", version: "跟成片", platform_default: "平台默认" };
+  const frameTime = (ms) => {
+    const tenths = Math.round(ms / 100);
+    return `${Math.floor(tenths / 600)}:${(tenths % 600 / 10).toFixed(1).padStart(4, "0")}`;
+  };
+  const frameChoice = (p) => p.covers?.find((c) => c.slot === null) ?? p.cover;
+  const frameTimestamp = (p) => frameChoice(p)?.timestampMs ?? 0;
+  const frameLabel = (ms) => ms ? frameTime(ms) : "第一帧";
+  const frameThumb = (p, height) => `<video src="${esc(p.coverFrameVideoUrl)}#t=${frameTimestamp(p) / 1000}" muted playsinline preload="auto" tabindex="-1" aria-hidden="true" height="${height}" data-frame-thumb></video>`;
   const detCover = (p) => {
+    if (p.platform === "tiktok-api" && p.coverFrameVideoUrl) {
+      const timestampMs = frameTimestamp(p);
+      const source = timestampMs ? `视频里的一帧 · ${frameTime(timestampMs)}` : "平台默认 · 第一帧";
+      return `<div class="dl"><span class="k">封面</span><div class="bd cvdet">${frameThumb(p, 64)}<span class="cvsrc">${source}</span></div></div>`;
+    }
     // 一支成片有多张封面时，每个 slot 一项（ACC-covers-07）；老服务只给 cover 就按一张写。
     if (Array.isArray(p.covers) && p.covers.length) {
       const items = p.covers.map((c) => `<div class="cvdet" data-cover-slot="${esc(c.slot)}">${c.url ? `<img src="${esc(c.url)}" alt="${esc(pfName(p.platform))}的 ${esc(c.slot)} 封面" height="64">` : ""}` +
@@ -479,13 +492,13 @@ window.VKPanel = function createPanel(state) {
   const names = (list) => [...new Set(list.map(coverName))].join("、");
 
   // 多张封面：按（比例，文件）去重并排放，每张下面写比例和用它的平台；设不上的 slot 写在说明里（ACC-covers-07）。
-  function coversRow(cut, live) {
+  function coversRow(cut, live, tiktok = []) {
     const groups = new Map();
     const notes = [];
     for (const p of live) {
-      for (const c of p.covers) {
+      for (const c of p.covers ?? []) {
         if (c.url) {
-          const key = c.source === "platform" ? c.url : c.slot;
+          const key = c.source === "platform" ? c.url : tiktok.length ? `${p.versionId ?? ""}:${c.slot}` : c.slot;
           const g = groups.get(key) ?? { slot: c.slot, url: c.url, plats: [] };
           g.plats.push(p); groups.set(key, g);
         }
@@ -496,18 +509,25 @@ window.VKPanel = function createPanel(state) {
       `<figure class="cvfig" data-cover-slot="${esc(g.slot)}"><button class="cvthumb" type="button" data-cover-big="${esc(g.url)}" aria-label="看 ${esc(g.slot)} 封面大图"><img src="${esc(g.url)}" alt="${esc(g.slot)} 封面" height="96"></button>` +
       `<figcaption>${esc(g.slot)} · ${esc(names(g.plats))}</figcaption></figure>`).join("");
     const v = chosenVersion(cut);
-    const first = thumbs ? "" : v ? `<span class="cvthumb frame"><video src="${esc(VK.media(v.id))}#t=0.1" muted playsinline preload="metadata" tabindex="-1" aria-hidden="true" height="96"></video><span class="cvtag">首帧</span></span>` : "";
-    const head = thumbs ? `封面 · 发布时用这${groups.size > 1 ? ` ${groups.size} 张` : "张"}` : "封面 · 没有交封面";
+    const first = thumbs || !v || (tiktok.length && !live.length) ? "" : `<span class="cvthumb frame"><video src="${esc(VK.media(v.id))}#t=0.1" muted playsinline preload="metadata" tabindex="-1" aria-hidden="true" height="96"></video><span class="cvtag">首帧</span></span>`;
+    const head = thumbs ? `封面 · 发布时用这${groups.size > 1 ? ` ${groups.size} 张` : "张"}` :
+      tiktok.length && !live.length ? "封面 · 用视频里的一帧" : "封面 · 没有交封面";
     const lines = notes.filter((n) => n !== "没有交封面").map((n) => `<div class="cvln">${esc(n)}</div>`).join("");
     const failed = (cut.publishes ?? []).filter((p) => p.coverWarning?.message)
       .map((p) => `<div class="cvbad" role="alert">${esc(coverName(p))} ${esc(p.coverWarning.message)}</div>`).join("");
-    return `<div class="cvrow cvmulti" data-cover-row><div class="cvfigs">${thumbs}${first}</div><div class="cvtx"><b>${head}</b>${lines || (thumbs ? "" : '<div class="cvln">各平台用自己的默认封面（通常是视频里的一帧）</div>')}${failed}</div></div>`;
+    const fallback = !thumbs && (!tiktok.length || live.length) ? '<div class="cvln">各平台用自己的默认封面（通常是视频里的一帧）</div>' : "";
+    const frameNotes = tiktok.length ? `<div class="cvln">TikTok 官方接口不能传封面图，只能选视频里的一帧。${tiktok.some((p) => !frameTimestamp(p)) ? "没选，发布时用第一帧。" : ""}</div>` +
+      '<div class="sub">只有点 Post 直接发布时才会使用这一帧。</div>' : "";
+    const row = `<div class="cvrow cvmulti" data-cover-row><div class="cvfigs">${thumbs}${first}${tiktok.map(frameCard).join("")}</div><div class="cvtx"><b>${head}</b>${lines || fallback}${frameNotes}${failed}</div></div>`;
+    return tiktok.length ? `<div data-tiktok-cover-area>${row}</div>` : row;
   }
 
   function coverRow(cut) {
     const v = chosenVersion(cut);
     if (!v) return "";
-    const multi = (cut.publishes ?? []).filter((p) => !["skipped", "canceled"].includes(p.state) && Array.isArray(p.covers) && p.covers.length);
+    const tiktok = (cut.publishes ?? []).filter((p) => p.coverFrameVideoUrl && p.state !== "canceled");
+    const multi = (cut.publishes ?? []).filter((p) => !["skipped", "canceled"].includes(p.state) && Array.isArray(p.covers) && p.covers.length && !p.coverFrameVideoUrl);
+    if (tiktok.length) return coversRow(cut, multi, tiktok);
     if (multi.length) return coversRow(cut, multi);
     const live = (cut.publishes ?? []).filter((p) => !["skipped", "canceled"].includes(p.state) && p.cover);
     const by = (src) => live.filter((p) => p.cover.source === src);
@@ -522,8 +542,10 @@ window.VKPanel = function createPanel(state) {
       sentence.push(own.filter((p) => !seen.has(p.platform) && seen.add(p.platform))
         .map((p) => `<span class="cvown" title="${esc(p.cover.url ?? "")}">${esc(coverName(p))}用单独的一张</span>`).join("、"));
     }
-    const cant = by("platform_default").filter((p) => v.cover || p.cover.reason !== "没有交封面");
+    const oldTikTok = by("platform_default").some((p) => p.platform === "tiktok-api");
+    const cant = by("platform_default").filter((p) => p.platform !== "tiktok-api" && (v.cover || p.cover.reason !== "没有交封面"));
     if (cant.length) sentence.push(`${esc(names(cant))}${cant.every((p) => /不能传封面/.test(p.cover.reason ?? "")) ? "不能传封面，" : ""}用平台从视频里选的一帧`);
+    if (oldTikTok) sentence.push("TikTok 官方接口不能传封面图，只能选视频里的一帧。没选，发布时用第一帧");
     // 已发出但封面没设上：平台和原因写成红字（ACC-cover-04）。
     const failed = (cut.publishes ?? []).filter((p) => p.coverWarning?.message)
       .map((p) => `<div class="cvbad" role="alert">${esc(coverName(p))} ${esc(p.coverWarning.message)}</div>`).join("");
@@ -538,6 +560,257 @@ window.VKPanel = function createPanel(state) {
       `<div class="cvln">${lead}</div>${ratio}` +
       `${v.cover ? `<button class="link" type="button" data-cover-big="${esc(v.cover)}">看大图</button>` : ""}${failed}</div></div>`;
   }
+
+  function frameCard(p) {
+    const who = p.accountName || p.handle || "TikTok";
+    const choice = frameChoice(p);
+    const reason = frameFallbackReason(choice);
+    return `<figure class="cvfig tk-frame-card" data-tk-frame="${esc(p.id)}" data-label="${esc(who)}" data-src="${esc(p.coverFrameVideoUrl)}" data-ms="${frameTimestamp(p)}">` +
+      `<span class="cvthumb frame">${frameThumb(p, 96)}</span><figcaption><b>TikTok · ${esc(who)}</b><span data-frame-label>${frameLabel(frameTimestamp(p))}</span></figcaption>` +
+      (p.coverFrameEditable && (!TK.pubs.get(p.id)?.live || reconfirmReason(p)) ? `<button class="btn" type="button" data-frame-open aria-expanded="false" aria-label="给 ${esc(who)} 换一帧">换一帧</button>` : "") +
+      `<span class="cvbad" data-frame-reason role="status"${reason ? "" : " hidden"}>${esc(reason)}</span></figure>`;
+  }
+
+  function frameFallbackReason(choice) {
+    return choice?.source === "platform_default" && !choice.reason?.startsWith("TikTok 官方接口不能传封面图") ? choice.reason : null;
+  }
+
+  function renderSavedFrame(card, ms, reason) {
+    if (Number(card.dataset.ms) !== ms) {
+      card.dataset.ms = String(ms);
+      card.querySelector("[data-frame-label]").textContent = frameLabel(ms);
+      card.querySelector("video").src = `${card.dataset.src}#t=${ms / 1000}`;
+    }
+    const note = card.querySelector("[data-frame-reason]");
+    note.textContent = reason ?? "";
+    note.hidden = !reason;
+  }
+
+  let picker;
+  function closePicker(focus = true) {
+    if (!picker) return;
+    const { box, button, abort } = picker;
+    picker = null;
+    abort.abort();
+    box.remove();
+    button.setAttribute("aria-expanded", "false");
+    if (focus) button.focus();
+  }
+
+  function waitForVideo(video, event, signal) {
+    return new Promise((resolve, reject) => {
+      const stop = (err) => {
+        clearTimeout(timer);
+        video.removeEventListener(event, ready);
+        video.removeEventListener("error", failed);
+        signal.removeEventListener("abort", failed);
+        if (err) reject(err); else resolve();
+      };
+      const ready = () => stop();
+      const failed = () => stop(new Error("视频读不出来"));
+      const timer = setTimeout(failed, 5000);
+      video.addEventListener(event, ready, { once: true });
+      video.addEventListener("error", failed, { once: true });
+      if (signal.aborted || video.error) failed();
+      else signal.addEventListener("abort", failed, { once: true });
+    });
+  }
+
+  async function makeFrameStrip(box, src, signal) {
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = "auto";
+    video.hidden = true;
+    box.appendChild(video);
+    const strip = box.querySelector("canvas");
+    try {
+      const ready = waitForVideo(video, "loadeddata", signal);
+      video.src = src;
+      await ready;
+      const count = 8;
+      const width = 64, height = 48;
+      const scale = Math.min(width / video.videoWidth, height / video.videoHeight);
+      if (!Number.isFinite(scale) || scale <= 0) return;
+      strip.width = width * count;
+      strip.height = height;
+      const draw = strip.getContext("2d");
+      const w = video.videoWidth * scale, h = video.videoHeight * scale;
+      for (let i = 0; i < count; i++) {
+        const frame = waitForVideo(video, "seeked", signal);
+        video.currentTime = video.duration * (i + 0.5) / count;
+        await frame;
+        draw.drawImage(video, i * width + (width - w) / 2, (height - h) / 2, w, h);
+      }
+      strip.hidden = false;
+    } catch {
+      // 浏览器不能解 filmstrip 时，时间滑块仍可以选帧。
+    } finally {
+      video.removeAttribute("src");
+      video.load();
+      video.remove();
+    }
+  }
+
+  function seekFrame(pick, ms) {
+    const { range, video, box } = pick;
+    range.value = String(ms);
+    const at = Number(range.value);
+    video.currentTime = at / 1000;
+    range.setAttribute("aria-valuetext", frameLabel(at));
+    box.querySelector("output").textContent = `${frameLabel(at)} / ${frameTime(video.duration * 1000)}`;
+    box.querySelector('[data-frame-step="-100"]').disabled = at === 0;
+    box.querySelector('[data-frame-step="100"]').disabled = at >= Number(range.max);
+  }
+
+  async function readyFrameFingerprint(pick, src, digest) {
+    const { box, abort } = pick;
+    const status = box.querySelector("[data-frame-loading]");
+    status.hidden = false;
+    status.textContent = "正在核对视频，核对后可以保存。";
+    try {
+      while (digest === "pending") {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        if (abort.signal.aborted || !box.isConnected) return;
+        const response = await fetch(src, { method: "HEAD", signal: abort.signal });
+        if (response.status === 409) throw new Error("视频换过了，请取消后重新打开选帧面板。");
+        digest = response.headers.get("x-vk-asset-sha256");
+      }
+      if (!/^[a-f0-9]{64}$/.test(digest ?? "")) throw new Error("核对不了视频，暂时不能保存封面，仍可发布。");
+      pick.assetSha256 = digest;
+      for (const el of box.querySelectorAll("[data-frame-save],[data-frame-reset]")) el.disabled = false;
+    } catch (err) {
+      if (abort.signal.aborted) return;
+      const error = box.querySelector("[data-frame-error]");
+      error.textContent = err.message;
+      error.hidden = false;
+    } finally {
+      status.hidden = true;
+    }
+  }
+
+  async function openFramePicker(button) {
+    if (picker?.saving || actionBlocked()) return;
+    if (picker?.button === button) return closePicker();
+    closePicker(false);
+    const card = button.closest("[data-tk-frame]");
+    const box = document.createElement("section");
+    box.className = "tk-frame-picker";
+    box.setAttribute("aria-label", `给 ${card.dataset.label} 选封面`);
+    box.innerHTML = `<video muted playsinline preload="auto" data-frame-preview aria-hidden="true"></video><div class="tk-frame-controls"><h4>TikTok · ${esc(card.dataset.label)}</h4>` +
+      '<p class="sub" data-frame-loading role="status">正在读取视频…</p><div class="tk-frame-strip" hidden><canvas aria-hidden="true" hidden></canvas><input type="range" min="0" max="0" step="100" aria-label="视频里的时间"></div>' +
+      '<div class="tk-frame-step" hidden><button class="btn" type="button" data-frame-step="-100">往前 0.1 秒</button><output></output><button class="btn" type="button" data-frame-step="100">往后 0.1 秒</button></div>' +
+      '<p class="cvbad" data-frame-error role="alert" hidden></p><div class="tk-frame-actions"><button class="btn pri" type="button" data-frame-save disabled>用这一帧</button><button class="btn" type="button" data-frame-cancel>取消</button>' +
+      (Number(card.dataset.ms) ? '<button class="btn" type="button" data-frame-reset disabled>改回第一帧</button>' : "") + '</div></div>';
+    const range = box.querySelector("input"), video = box.querySelector("video");
+    const abort = new AbortController();
+    const pick = { button, card, box, range, video, abort };
+    picker = pick;
+    button.setAttribute("aria-expanded", "true");
+    card.closest("[data-tiktok-cover-area]").appendChild(box);
+    box.scrollIntoView({ block: "nearest" });
+    const loading = box.querySelector("[data-frame-loading]");
+    try {
+      const response = await fetch(card.dataset.src, { method: "HEAD", signal: abort.signal });
+      const digest = response.headers.get("x-vk-asset-sha256");
+      const src = response.headers.get("x-vk-preview-url");
+      if (!response.ok || !src) throw new Error("视频读不出来");
+      const ready = waitForVideo(video, "loadeddata", abort.signal);
+      video.src = src;
+      await ready;
+      if (!box.isConnected) return;
+      if (!Number.isFinite(video.duration) || video.duration <= 0) throw new Error("读不到视频时长");
+      range.max = String(Math.min(2147483600, (Math.ceil(video.duration * 10) - 1) * 100));
+      seekFrame(pick, card.dataset.ms);
+      box.querySelector(".tk-frame-strip").hidden = false;
+      box.querySelector(".tk-frame-step").hidden = false;
+      if (document.activeElement === button || document.activeElement === document.body) range.focus({ preventScroll: true });
+      void makeFrameStrip(box, src, abort.signal);
+      void readyFrameFingerprint(pick, src, digest);
+    } catch {
+      if (abort.signal.aborted || !box.isConnected) return;
+      closePicker(false);
+      button.hidden = true;
+      const reason = card.querySelector("[data-frame-reason]");
+      reason.textContent = "视频读不出来，暂时不能选帧，仍可发布。";
+      reason.hidden = false;
+    }
+  }
+
+  async function saveFrame(pick, ms) {
+    if (pick.saving || actionBlocked()) return;
+    const { card, box, range } = pick;
+    const id = card.dataset.tkFrame;
+    const error = box.querySelector("[data-frame-error]");
+    const focused = document.activeElement;
+    pick.saving = true;
+    for (const el of box.querySelectorAll("button, input")) el.setAttribute("aria-disabled", "true");
+    range.disabled = true;
+    try {
+      const result = await VK.request(`/api/publishes/${encodeURIComponent(id)}/cover-frame`, {
+        method: "POST", body: { timestampMs: ms, assetSha256: pick.assetSha256 },
+      });
+      if (result.publishId !== id || result.timestampMs !== ms) throw new Error("没有收到选帧回执，请刷新后查看。");
+      renderSavedFrame(card, ms, null);
+      closePicker();
+      await ctx?.reload().catch((err) => window.VKShell?.toast(`封面已存好。${err.message}`));
+      document.querySelector(`[data-tk-frame="${CSS.escape(id)}"] [data-frame-open]`)?.focus();
+    } catch (err) {
+      error.textContent = err.code === "not_found" || err.code === "not_implemented" ? "这台发布机还不支持保存选帧。" : `没存上：${err.message}`;
+      error.hidden = false;
+      focused?.focus();
+    } finally {
+      pick.saving = false;
+      range.disabled = false;
+      for (const el of box.querySelectorAll("button, input")) el.removeAttribute("aria-disabled");
+    }
+  }
+
+  document.addEventListener("click", (e) => {
+    const button = e.target.closest?.("[data-frame-open]");
+    if (button) return void openFramePicker(button);
+    if (!picker || picker.saving || !picker.box.contains(e.target)) return;
+    const control = e.target.closest?.("button");
+    if (!control) return;
+    const { frameStep, frameCancel, frameSave, frameReset } = control.dataset;
+    if (frameCancel != null) closePicker();
+    else if (frameStep) seekFrame(picker, Number(picker.range.value) + Number(frameStep));
+    else if (frameSave != null || frameReset != null) void saveFrame(picker, frameReset != null ? 0 : Number(picker.range.value));
+  });
+  document.addEventListener("input", (e) => {
+    if (picker?.range === e.target) seekFrame(picker, e.target.value);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && picker && !picker.saving) closePicker();
+  });
+  document.addEventListener("focusin", (e) => {
+    if (picker) picker.focused = picker.box.contains(e.target) ? e.target : null;
+  });
+  document.addEventListener("error", (e) => {
+    if (!e.target.matches?.("[data-frame-thumb]")) return;
+    const card = e.target.closest("[data-tk-frame]");
+    e.target.hidden = true;
+    if (!card) return;
+    const button = card.querySelector("[data-frame-open]");
+    if (button) button.hidden = true;
+    const reason = card.querySelector("[data-frame-reason]");
+    reason.textContent = "视频读不出来，暂时不能选帧，仍可发布。";
+    reason.hidden = false;
+  }, true);
+  new MutationObserver(() => {
+    if (!picker || picker.box.isConnected) return;
+    const card = document.querySelector(`[data-tk-frame="${CSS.escape(picker.card.dataset.tkFrame)}"]`);
+    const button = card?.querySelector("[data-frame-open]");
+    if (!button) {
+      if (!picker.saving) closePicker(false);
+      return;
+    }
+    picker.card = card;
+    picker.button = button;
+    button.setAttribute("aria-expanded", "true");
+    card.closest("[data-tiktok-cover-area]").appendChild(picker.box);
+    if (document.activeElement === document.body) picker.focused?.focus({ preventScroll: true });
+  }).observe(document.documentElement, { childList: true, subtree: true });
 
   function fallback(label, why) {
     return `<div class="media-fallback"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg><div class="m1">${esc(label)}</div><div class="m2">${esc(why)}</div></div>`;
@@ -1623,6 +1896,8 @@ window.VKPanel = function createPanel(state) {
         const changed = waitingLong !== Boolean(t.waitingLong) || JSON.stringify(live) !== JSON.stringify(t.live);
         t.live = live;
         t.waitingLong = waitingLong;
+        const card = document.querySelector(`[data-tk-frame="${CSS.escape(id)}"]`);
+        if (row?.coverFrameVideoUrl && card) renderSavedFrame(card, frameTimestamp(row), frameFallbackReason(frameChoice(row)));
         if (changed) tkRedraw(id);
         if (finished) return;
         await new Promise((resolve) => setTimeout(resolve, elapsed >= 240_000 ? 10_000 : 1200));
@@ -1639,6 +1914,8 @@ window.VKPanel = function createPanel(state) {
     const pub = { id, handle: box.dataset.handle, state: "pending_confirm", title: t.caption, error: null };
     const status = tkStatus(pub, t);
     if (!status) return;
+    document.querySelector(`[data-tk-frame="${CSS.escape(id)}"] [data-frame-open]`)?.remove();
+    if (picker?.card.dataset.tkFrame === id && !picker.saving) closePicker(false);
     const [cls, line, more] = status;
     box.className = `solo tkset ${cls}`;
     box.querySelectorAll(":scope > :not(.sh)").forEach((n) => n.remove());

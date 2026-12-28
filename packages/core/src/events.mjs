@@ -31,6 +31,7 @@ export const EVENTS = {
   "publish.needs_followup": { severity: "warn", required: true, card: "publish" },
   "publish.cover_not_set": { severity: "warn", required: false, internal: true },
   "publish.cover_set": { severity: "info", required: false, internal: true },
+  "publish.cover_frame_rejected": { severity: "warn", required: false, internal: true },
   "publish.acked": { severity: "info", required: false, internal: true },
   "publish.state_changed": { severity: "info", required: false, internal: true },
 

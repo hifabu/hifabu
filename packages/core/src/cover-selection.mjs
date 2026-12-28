@@ -22,6 +22,10 @@ export function checkCoverRatios(cuts) {
 
 export const coverPlatformLabel = (platform) => platform === "tiktok-api" ? "TikTok 官方接口" : copyLabel(platform);
 
+export const validCoverTimestamp = (ms) => Number.isInteger(ms) && ms >= 0 && ms <= 0x7fffffff && ms % 100 === 0;
+
+export const TIKTOK_FRAME_DEFAULT = "TikTok 官方接口不能传封面图，只能选视频里的一帧。没选，发布时用第一帧";
+
 export function coverSlots(platform, capability) {
   if (capability === true) return BUILTIN_COVER_SLOTS[platform] ?? [];
   return capability?.slots ?? [];
@@ -40,6 +44,18 @@ function fileInfo(path) {
 export function selectCovers({ platform, capability = { slots: BUILTIN_COVER_SLOTS[platform] ?? [] }, meta: rawMeta, overrides: rawOverrides }) {
   const meta = asObject(rawMeta);
   const overrides = asObject(rawOverrides);
+  if (platform === "tiktok-api") {
+    const { coverFrame, coverFrameReason } = asObject(overrides.tiktok);
+    const ms = coverFrame?.timestampMs;
+    const choice = validCoverTimestamp(ms) && ms > 0
+      ? { source: "video_frame", timestampMs: ms }
+      : { source: "platform_default", reason: coverFrameReason?.message ?? TIKTOK_FRAME_DEFAULT };
+    const problems = Object.keys(asObject(meta.covers)).map((slot) => ({
+      slot, code: "cover_unsupported", blocksConfirm: false,
+      message: `TikTok 官方接口不能传封面图，交的 ${slot} 封面用不上，只能从视频里选一帧`,
+    }));
+    return { choices: [{ slot: null, ...choice }], problems, hasRatioCovers: false };
+  }
   const platformFields = { ...meta[platform], ...overrides[platform] };
   const slots = coverSlots(platform, capability);
   const spec = Object.hasOwn(COVER_SPECS, platform) ? COVER_SPECS[platform] : null;
@@ -49,7 +65,7 @@ export function selectCovers({ platform, capability = { slots: BUILTIN_COVER_SLO
   const choices = [];
   const problems = [];
   const add = (slot, code, message) => problems.push({ slot, code, message, blocksConfirm: false });
-  const defaultReason = platform === "tiktok-api" ? "平台会从视频里选一帧" : `会用${label}默认封面`;
+  const defaultReason = `会用${label}默认封面`;
   const unsupported = (slot, reason) => {
     choices.push({ slot, source: "platform_default", reason });
     if (provided.length) add(slot, "cover_unsupported", reason);

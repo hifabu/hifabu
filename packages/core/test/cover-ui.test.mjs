@@ -60,7 +60,7 @@ test("ACC-cover-03 封面一行在播放器下、平台稿上，三组文案、�
   ]);
   const html = panel.confirmPanel(work(cut), cut);
   assert.ok(html.indexOf("<video controls") < html.indexOf("data-cover-row") && html.indexOf("data-cover-row") < html.indexOf('class="rows"'));
-  assert.match(text(html), /小红书、抖音用它；TikTok 官方接口不能传封面，用平台从视频里选的一帧/);
+  assert.match(text(html), /小红书、抖音用它；TikTok 官方接口不能传封面图，只能选视频里的一帧。没选，发布时用第一帧/);
   assert.doesNotMatch(text(html), /用单独的一张/);
   assert.match(html, /<img src="\/media\/v1\?cover=1" alt="封面" height="96">/);
   // 点缩略图 → 页面里出现浮层；Esc 关掉
@@ -107,6 +107,29 @@ test("ACC-cover-06 平台稿详情有「封面」一项，标出来源", () => {
   assert.match(k({ id: "a", platform: "tiktok-api", cover: { source: "platform_default", reason: "TikTok 官方接口不能传封面" } }), /封面平台默认 · TikTok 官方接口不能传封面/);
   assert.match(panel.detHtml({ id: "a", platform: "bilibili", cover: { source: "version", url: "/media/v1?cover=1" } }), /<img src="\/media\/v1\?cover=1"[^>]*height="64"/);
   assert.doesNotMatch(k({ id: "a", platform: "bilibili" }), /封面/);
+});
+
+test("ACC-cover-09/13 两个 TikTok 账号各显示实际稿件的视频与时间，只有可编辑的稿有换一帧", () => {
+  const { panel, ver } = load();
+  const selected = pub("first", "tiktok-api", { source: "video_frame", timestampMs: 6400 }, {
+    coverFrameVideoUrl: "/media/publish/first/video", coverFrameEditable: true,
+  });
+  const sent = pub("second", "tiktok-api", { source: "video_frame", timestampMs: 200 }, {
+    coverFrameVideoUrl: "/media/publish/second/video", state: "published",
+  });
+  const cut = cutWith([{ id: "v_zh", language: "中文" }, { id: "v_en", language: "English" }], [selected, sent]);
+  ver.set(cut.id, "v_en");
+  const html = panel.confirmPanel(work(cut), cut);
+  assert.match(html, /\/media\/v_en#t=0\.1/);
+  assert.match(html, /\/media\/publish\/first\/video#t=6\.4/);
+  assert.match(html, /\/media\/publish\/second\/video#t=0\.2/);
+  assert.equal((html.match(/data-frame-open/g) ?? []).length, 1);
+  assert.match(text(html), /0:06\.4/);
+  assert.match(text(panel.detHtml(sent)), /视频里的一帧 · 0:00\.2/);
+  assert.match(text(html), /只有点 Post 直接发布时才会使用这一帧/);
+  const old = cutWith(cut.versions, [pub("old", "tiktok-api", { source: "platform_default" })]);
+  assert.doesNotMatch(panel.coverRow(old), /data-frame-open|已存好/);
+  assert.doesNotMatch(panel.coverRow(cutWith(cut.versions, [])), /data-frame-open|换一帧/);
 });
 
 test("ACC-covers-07 确认面板并排放多张封面，每张标比例和平台；设不上的 slot 写在说明里", () => {

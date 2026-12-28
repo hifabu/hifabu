@@ -89,6 +89,74 @@ for (const [name, spec] of Object.entries({
   });
 }
 
+test("ACC-firstframe-05: MOV keeps a screen recording's positive audio start", { skip }, async (t) => {
+  const { dir, directory, cover, options } = fixture();
+  const source = join(dir, "recording.mov");
+  media("-f", "lavfi", "-i", "testsrc2=size=384x216:rate=30:duration=1",
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.8",
+    "-af", "asetpts=PTS+2450", "-c:a", "aac", "-movie_timescale", "48000",
+    "-c:v", "libx264", "-qp", "12", "-threads:v", "2", "-video_track_timescale", "1000003", source);
+  const audio = (path) => {
+    const { streams: [{ start_time }], packets } = probe(path, "-select_streams", "a:0", "-show_streams", "-show_packets",
+      "-show_data_hash", "sha256",
+      "-show_entries", "stream=start_time:packet=pts,dts,duration,data_hash:packet_side_data=side_data_type,skip_samples,discard_padding");
+    return { start_time, packets };
+  };
+  for (const trim of [0, 2112]) await t.test(trim ? "AAC preroll starts before zero" : "first AAC packet is delayed", async () => {
+    if (trim) {
+      // Add a media-time trim after the existing empty audio edit, as in a
+      // recording that retains AAC preroll before the audible start.
+      const mov = readFileSync(source);
+      const edit = mov.lastIndexOf("elst");
+      assert.equal(mov.readUInt32BE(edit - 4), 40);
+      assert.equal(mov.readUInt32BE(edit + 12), 1426);
+      assert.equal(mov.readInt32BE(edit + 16), -1);
+      mov.writeUInt32BE(mov.readUInt32BE(edit + 24) - trim, edit + 24);
+      mov.writeUInt32BE(trim, edit + 28);
+      writeFileSync(source, mov);
+    }
+    const expected = audio(source);
+    assert.equal(expected.start_time, "0.029708");
+    assert.equal(expected.packets[0].pts, 1426 - trim);
+    if (trim) assert.equal(expected.packets[0].side_data_list[0].skip_samples, trim);
+    const video = material(source);
+    const result = await createFirstFrame({ hashFile })({ ...options, cut: { video, cover } });
+    assert.deepEqual(audio(join(directory, result.file.name)), expected);
+    assert.equal(hashFile(source), video.sha256);
+  });
+});
+
+test("ACC-firstframe-05: VFR keeps the final frame's display duration", { skip }, async () => {
+  const { dir, directory, cover, options } = fixture();
+  const source = join(dir, "vfr.mp4");
+  media("-f", "lavfi", "-i", "testsrc2=size=384x216:rate=30:duration=1",
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.1", "-c:a", "aac",
+    "-vf", "select='not(eq(mod(n,5),1))',settb=1/6000000", "-fps_mode", "passthrough",
+    "-enc_time_base", "1:6000000", "-c:v", "libx264", "-qp", "12", "-threads:v", "2", "-bf", "0",
+    "-bsf:v", "setts=duration=if(eq(N\\,23)\\,440000\\,DURATION)", "-video_track_timescale", "6000000", source);
+  const timeline = (path) => {
+    const { streams: [{ time_base, duration_ts }], frames } = probe(path, "-select_streams", "v:0", "-show_frames", "-show_streams",
+      "-show_entries", "stream=time_base,duration_ts:frame=best_effort_timestamp,duration,pkt_duration");
+    return { time_base, duration_ts, times: frames.map((frame) => frame.best_effort_timestamp),
+      lastDuration: frames.at(-1).duration ?? frames.at(-1).pkt_duration };
+  };
+  const expected = timeline(source);
+  assert.equal(expected.time_base, "1/6000000");
+  assert.equal(expected.times.length, 24);
+  assert.equal(expected.times[1] - expected.times[0], 400000);
+  assert.equal(expected.lastDuration, 440000);
+  const video = material(source);
+  const result = await createFirstFrame({ hashFile })({ ...options, cut: { video, cover } });
+  const actual = timeline(join(directory, result.file.name));
+  assert.equal(actual.time_base, expected.time_base);
+  assert.equal(actual.lastDuration, expected.lastDuration);
+  assert.equal(actual.times.length, expected.times.length);
+  // One microsecond is six ticks on this track.
+  assert.ok(actual.times.every((pts, i) => Math.abs(pts - expected.times[i]) <= 6));
+  assert.ok(Math.abs(actual.duration_ts - expected.duration_ts) <= 6);
+  assert.equal(hashFile(source), video.sha256);
+});
+
 test("ACC-firstframe-04: matching aspect wins, with general cover as fallback", { skip }, async () => {
   const { dir, cover, options } = fixture();
   const landscape = join(dir, "landscape.png");

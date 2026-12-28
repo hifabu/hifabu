@@ -690,10 +690,11 @@ window.VKPanel = function createPanel(state) {
   }
 
   async function openFramePicker(button) {
+    const card = button.closest?.("[data-tk-frame]");
+    if (!card) return;
     if (picker?.saving || actionBlocked()) return;
     if (picker?.button === button) return closePicker();
     closePicker(false);
-    const card = button.closest("[data-tk-frame]");
     const box = document.createElement("section");
     box.className = "tk-frame-picker";
     box.setAttribute("aria-label", `给 ${card.dataset.label} 选封面`);

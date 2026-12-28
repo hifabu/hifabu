@@ -14,7 +14,7 @@ const core = await import("../src/index.mjs");
 const { createRunner, MAX_ATTEMPTS, BACKOFF_MS } = await import("../src/runner.mjs");
 const { collectBudgetDay, getCollectBudget, nextCollectBudgetWindow, pauseAccount, migrateInternationalSubmissions, recordTikTokSubmission } = await import("../src/store.mjs");
 
-const { applyTerminalFailure, publishSubmissionLedger, INTERNATIONAL_SUBMISSION_PLATFORMS } = await import("../src/publish-flow.mjs");
+const { applyTerminalFailure, BilibiliUploadIncomplete, publishSubmissionLedger, INTERNATIONAL_SUBMISSION_PLATFORMS } = await import("../src/publish-flow.mjs");
 const { buildHandlers } = await import("../src/adapters.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { attachVersion } = await import("./fixtures/attach-version.mjs");
@@ -299,6 +299,78 @@ function queuedPublish(accountId = "a1") {
   const runId = core.enqueue({ kind: "publish", targetType: "publish", targetId: id, lane: accountId });
   return { id, runId };
 }
+
+test("ACC-bigupload-01/02 B 站上传逾 30 分钟仍续租，停止心跳后回收，迟到的失败保留账本", async (t) => {
+  const minute = 60e3;
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: Date.now() });
+  // The real handler checks for a configured CLI before calling the stub adapter.
+  const previousBin = process.env.HIFABU_BILIUP_BIN;
+  process.env.HIFABU_BILIUP_BIN = process.execPath;
+  t.after(() => {
+    if (previousBin === undefined) delete process.env.HIFABU_BILIUP_BIN;
+    else process.env.HIFABU_BILIUP_BIN = previousBin;
+  });
+  const { id, runId } = queuedPublish("a2");
+  attachVersion(db(), id);
+  const ready = Promise.withResolvers();
+  const completion = Promise.withResolvers();
+  const ledger = publishSubmissionLedger("bilibili");
+  let calls = 0;
+  const handlers = buildHandlers([{
+    platform: "bilibili", publish: "cli", collect: "none",
+    adapter: {
+      publish(input) {
+        calls++;
+        const reservation = ledger.reserve(id, input.beforeSubmit);
+        assert.ok(reservation);
+        input.onUploadStage(true);
+        ready.resolve({ input, reservation });
+        return completion.promise;
+      },
+    },
+  }]);
+  const owner = createRunner({ handlers });
+  const other = createRunner({ handlers });
+  const publishing = owner.tick();
+  const { input, reservation } = await Promise.race([
+    ready.promise,
+    publishing.then(() => assert.fail(`上传尚未开始，队列已返回：${runRow(runId).last_error}`)),
+  ]);
+  const initialLease = runRow(runId).lease_until;
+  for (let elapsed = 2; elapsed <= 32; elapsed += 2) {
+    t.mock.timers.tick(2 * minute);
+    input.onUploadProgress(elapsed);
+  }
+  assert.ok(Date.now() > initialLease);
+  assert.ok(runRow(runId).lease_until > Date.now());
+  assert.equal(await other.tick(), 0);
+  assert.equal(runRow(runId).state, "running");
+  assert.equal(publishRow(id).state, "auto_running");
+
+  // Simulate time passing with the original worker suspended, so its heartbeat cannot run.
+  t.mock.timers.setTime(runRow(runId).lease_until + 1);
+  assert.equal(await other.tick(), 0);
+  assert.equal(runRow(runId).state, "done");
+  assert.equal(publishRow(id).error_code, "result_unconfirmed");
+  assert.equal(ledger.read(id).token, reservation.token);
+  completion.reject(new BilibiliUploadIncomplete(reservation));
+  await publishing;
+  assert.equal(calls, 1);
+  assert.equal(publishRow(id).state, "notify_pending");
+  assert.equal(publishRow(id).error_code, "result_unconfirmed");
+  assert.equal(ledger.read(id).token, reservation.token);
+});
+
+test("ACC-bigupload-02 旧上传失败不能清理新的投稿 reservation", () => {
+  const id = seedPublish("a2");
+  const ledger = publishSubmissionLedger("bilibili");
+  const original = ledger.reserve(id);
+  assert.equal(ledger.reject(id, original), true);
+  const replacement = ledger.reserve(id);
+  assert.notEqual(replacement.token, original.token);
+  assert.equal(ledger.reject(id, original), false);
+  assert.equal(ledger.read(id).token, replacement.token);
+});
 
 test("ACC-intl-submit-01 两个进程共用 SQLite，每条海外路径都只能有一个提交者", async () => {
   const run = promisify(execFile);

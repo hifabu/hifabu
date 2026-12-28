@@ -46,6 +46,7 @@ interface PublishInput {
   signal?: AbortSignal;                   // 内核判超时后 abort；适配器据此停止轮询并关闭浏览器或子进程
   onStep?: (step: string) => void;         // 进入新步骤时上报，供空闲计时与超时提示使用
   onUploadProgress?: (percent: number | null) => void; // 上传百分比变化或无百分比时的上传中信号
+  onUploadStage?: (active: boolean) => void; // B 站、抖音进入上传时传 true，离开时传 false
 }
 
 interface PublishVerificationInput {
@@ -104,9 +105,11 @@ interface Followup {
 
 core 按 `COVER_SPECS` 和适配器实际支持的比例挑封面。`PublishInput.covers` 有值时，适配器使用对应比例的路径。某比例缺失时使用平台默认。`COVER_SPECS` 中有但适配器尚未支持的比例会提示用户，例如 B 站已支持 4:3，16:9 暂时传不上去。
 
-发布空闲时限默认 5 分钟，可用 `publish.timeout_ms` 或 `HIFABU_PUBLISH_TIMEOUT_MS` 配置。`onStep` 和 `onUploadProgress` 每次上报都重新计算空闲时限。绝对上限自发布尝试开始计时，默认 60 分钟，可用 `publish.max_ms` 或 `HIFABU_PUBLISH_MAX_MS` 配置。两个时限均以环境变量优先，超时提示使用最后一次 `onStep` 上报的步骤。
+发布空闲时限默认 5 分钟，可用 `publish.timeout_ms` 或 `HIFABU_PUBLISH_TIMEOUT_MS` 配置。`onStep`、`onUploadProgress` 以及实际的上传阶段切换都会重新计算空闲时限。B 站和抖音默认分别累计上传时间（最多 4 小时）和其他阶段时间（合计最多 60 分钟）。适配器用 `onUploadStage(true)` 和 `onUploadStage(false)` 标记上传的开始和结束，重复进入任一阶段会继续累计时间。其他平台默认从尝试开始计时，绝对上限为 60 分钟。有效的 `publish.max_ms` 或 `HIFABU_PUBLISH_MAX_MS` 配置对所有平台都是从发布尝试开始计时的绝对上限。两项配置均以环境变量优先，超时提示使用最后一次 `onStep` 上报的步骤。上传阶段中止且可以重试时，提示视频还没传完、重试会从头上传。
 
-读取视频上传状态时，百分比变化才上报数字（0–100）。页面持续显示正在上传或处理、但没有数字时，每分钟上报一次 `null`。页面状态不明或百分比停在同一个值时不报告进展。B 站使用 biliup 子进程，默认非交互输出没有百分比时，仅在执行上传命令期间上报 `null`。适配器同时收到 `signal` 和 `onUploadProgress` 时，视频上传等待由内核控制时限，收到中止信号后应停止后续动作。
+读取视频上传状态时，百分比变化才上报数字（0–100）。页面持续显示正在上传或处理、但没有数字时，每分钟上报一次 `null`。页面状态不明或百分比停在同一个值时停止上报。抖音需要可见的上传控件或上传状态文字等证据，出现过百分比后，本次上传只上报数字变化。B 站在 biliup 上传子进程运行时按分钟上报 `null`，收到百分比或 `Upload completed:` 后停止分钟上报，退出或中止时停止全部上报。适配器同时收到 `signal` 和 `onUploadProgress` 时，视频上传等待由内核控制时限，收到中止信号后应停止后续动作。
+
+B 站已核对的 biliup 版本自行以非零状态退出时，只有完整输出能明确定位到视频上传失败，才允许人工重试。内核确认发布执行仍持有租约且投稿账本对应同一次预约后，清账本并记为失败。超时先返回、进程被杀或证据不足时，保留账本和待确认结果。
 
 `verifyPublish` 为结果待确认的稿提供一次只读核对。仅在能力声明为 `true` 时由 core 调用。用 core 提供的账号、文案和本轮时间识别平台作品。明确命中时返回平台 ID 和链接，未找到唯一匹配时返回 `null`，核对失败时抛 `AdapterError`。该方法不提交、编辑或重发作品，也不迁移发布状态。
 

@@ -16,7 +16,7 @@ import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { listSinceReached } from "../../core/src/contract.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { componentBinary, componentUnavailable } from "../../core/src/components.mjs";
-import { getPublishRow, publishSubmissionLedger, resolvePublishAsset, resolvePublishCopy, uploadPercent, uploadProgressReporter } from "../../core/src/publish-flow.mjs";
+import { BilibiliUploadIncomplete, getPublishRow, publishSubmissionLedger, resolvePublishAsset, resolvePublishCopy, uploadPercent, uploadProgressReporter } from "../../core/src/publish-flow.mjs";
 import { createBrowserSample } from "../../driver-browser/src/web-sample.mjs";
 import { chromeUserAgent, openAccount } from "../../driver-browser/src/index.mjs";
 import { bilibiliTransport, createBilibiliQrLogin, login, loginStatus, clearCredentials, QR_LOGIN } from "./login.mjs";
@@ -44,40 +44,69 @@ function biliupEnv(route) {
   return { ...env, NO_PROXY: "*", no_proxy: "*" };
 }
 
-function biliup(args, { env, signal, onUploadProgress, onUploaded, timeout = signal && onUploadProgress ? 0 : 3600e3 } = {}) {
+const withoutColor = (text) => text.replace(/\x1b\[[0-9;]*m/g, "");
+const uploadStarted = (line) => /(?:^|\s)INFO +biliup(?:_cli)?::uploader: number of concurrent futures: \d+$/.test(withoutColor(line));
+
+function biliup(args, {
+  binary = componentBinary("biliup"), env, signal, onUploadProgress, onUploadStage, onUploaded,
+  timeout = signal && onUploadProgress ? 0 : 3600e3, maxBuffer = 64 << 20,
+} = {}) {
   return new Promise((resolve, reject) => {
     signal?.throwIfAborted();
-    const binary = componentBinary("biliup");
     if (!binary) return reject(new AdapterError("component_missing"));
     let heartbeat;
-    const child = execFile(binary, args, { ...(env && { env }), signal, timeout, maxBuffer: 64 << 20, encoding: "utf8", windowsHide: true }, (err, stdout, stderr) => {
+    let uploading = false;
+    let uploaded = false;
+    let exited = false;
+    const stop = () => {
       clearInterval(heartbeat);
+      if (!uploading) return;
+      uploading = false;
+      onUploadStage?.(false);
+    };
+    const child = execFile(binary, args, { ...(env && { env }), signal, timeout, maxBuffer, encoding: "utf8", windowsHide: true }, (err, stdout, stderr) => {
+      stop();
+      signal?.removeEventListener("abort", stop);
       if (err?.code === "ENOENT") return reject(new AdapterError("component_missing"));
       if (err) {
         err.stdout = stdout;
         err.stderr = stderr;
+        err.completeNonzeroExit = Number.isInteger(err.code) && err.code > 0 &&
+          child.exitCode === err.code && !err.killed && !err.signal &&
+          child.stdout.readableEnded && child.stderr.readableEnded;
         return reject(err);
       }
       resolve(stdout);
     });
-    if (!onUploadProgress) return;
-
+    if (!onUploadProgress && !onUploadStage && !onUploaded) return;
+    child.once("exit", () => {
+      exited = true;
+      stop();
+    });
+    signal?.addEventListener("abort", stop, { once: true });
     const report = uploadProgressReporter(onUploadProgress);
-    // biliup-rs 的进度条在非终端输出时通常不可见。只在 upload 子进程运行时按分钟报告。
-    report(null);
-    heartbeat = setInterval(() => {
-      if (!signal?.aborted) report(null);
-    }, 60e3);
-    let uploaded = false;
     for (const stream of [child.stdout, child.stderr]) {
-      createInterface({ input: stream }).on("line", (line) => {
+      createInterface({ input: stream, crlfDelay: Infinity }).on("line", (line) => {
         if (signal?.aborted || uploaded) return;
         if (line.includes("Upload completed:")) {
           uploaded = true;
-          clearInterval(heartbeat);
+          stop();
           onUploaded?.();
           return;
         }
+        if (exited) return;
+        if (!uploading && uploadStarted(line)) {
+          uploading = true;
+          onUploadStage?.(true);
+          if (signal?.aborted) return;
+          // biliup 的进度条在非终端输出时通常不可见。
+          if (onUploadProgress) {
+            report(null);
+            heartbeat = setInterval(() => report(null), 60e3);
+          }
+          return;
+        }
+        if (!uploading) return;
         const percent = uploadPercent(line);
         if (percent !== null) {
           clearInterval(heartbeat);
@@ -86,6 +115,21 @@ function biliup(args, { env, signal, onUploadProgress, onUploaded, timeout = sig
       });
     }
   });
+}
+
+function verifiedUploadFailure(err) {
+  if (!err.completeNonzeroExit || [err.stdout, err.stderr].some((text) => text.includes("Upload completed:"))) return false;
+  if (![err.stdout, err.stderr].some((text) => text.split(/\r?\n/).some(uploadStarted))) return false;
+  const terminal = withoutColor(err.stderr).split(/\r?\n/).findLast((line) => line.startsWith("Error: "));
+  // v0.2.4: line.rs::pre_upload and line/upos.rs::upload_stream. Match only upload-specific failures.
+  if (terminal?.startsWith("Error: Failed to pre_upload from ")) return true;
+  const url = URL.parse(terminal?.match(/^Error: error sending request for url \((https:\/\/[^\s)]+)\)$/)?.[1] ?? "");
+  if (!url || url.username || url.password) return false;
+  if (url.origin === "https://member.bilibili.com" && url.pathname === "/preupload") {
+    return url.searchParams.get("profile") === "ugcupos/bup";
+  }
+  return url.protocol === "https:" && /^upos-[\w-]+\.bilivideo\.com$/.test(url.hostname) &&
+    ["uploadId", "chunks", "total", "chunk", "size", "partNumber", "start", "end"].every((key) => url.searchParams.has(key));
 }
 
 function loginError({ platformCode, httpStatus, credentialIssue } = {}, message = "B 站登录失效，请重新扫码") {
@@ -187,7 +231,7 @@ async function renewLogin(credentialRef, { env, signal, queued = false } = {}) {
 
 function receiptBvid(output) {
   // biliup 0.2.4 logs the submission response as a Rust ResponseData debug record.
-  const clean = output.replace(/\x1b\[[0-9;]*m/g, "");
+  const clean = withoutColor(output);
   const ids = new Set();
   for (const line of clean.split(/\r?\n/)) {
     const data = line.match(/^.* INFO +biliup::uploader::bilibili: ResponseData \{ code: 0, data: Some\(Object \{(.*)\}\)/)?.[1];
@@ -204,7 +248,7 @@ function coverFailedBeforeSubmit(err) {
 
 // ------------------------------------------------------------------ 发布
 
-async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, queued = false, route, beforeSubmit }) {
+async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, onUploadStage, queued = false, route, beforeSubmit }) {
   const recorded = !dryRun && publishClickError(publishId);
   if (recorded) throw recorded;
   const unavailable = !dryRun && componentUnavailable("biliup");
@@ -241,12 +285,15 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
   onStep?.("续期 B 站登录");
   await renewLogin(row.credential_ref, { env, signal, queued });
 
+  const binary = componentBinary("biliup");
+  const version = await biliup(["--version"], { binary, env, signal, timeout: 5e3, maxBuffer: 1024 }).catch(() => "");
+  const verifiedVersion = /^(?:biliup|biliup-cli) 0\.2\.4$/.test(version.trim());
   let dispatched = false;
   const upload = (options) => {
     onStep?.("等待视频上传完成");
     beforeSubmit?.();
     const pending = biliup(["-u", row.credential_ref, ...args, ...options], {
-      env, signal, onUploadProgress, onUploaded: () => onStep?.("向 B 站提交稿件"),
+      binary, env, signal, onUploadProgress, onUploadStage, onUploaded: () => onStep?.("向 B 站提交稿件"),
     });
     dispatched = true;
     return pending;
@@ -261,7 +308,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
     try {
       out = await upload(coverArgs);
     } catch (err) {
-      if (!cover || signal?.aborted || !coverFailedBeforeSubmit(err)) throw err;
+      if (!cover || signal?.aborted || (verifiedVersion && verifiedUploadFailure(err)) || !coverFailedBeforeSubmit(err)) throw err;
       notes.push("封面没设上：B 站投稿组件上传封面失败");
       out = await upload([]);
     }
@@ -274,6 +321,9 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
     if (!signal?.aborted && (err?.code === "component_missing" || isLoginFailure(failure))) {
       ledger.reject(publishId, reservation);
       throw err?.code === "component_missing" ? err : loginError(failure);
+    }
+    if (!signal?.aborted && verifiedVersion && verifiedUploadFailure(err)) {
+      throw new BilibiliUploadIncomplete(reservation);
     }
     const risk = riskFailure(failure);
     throw Object.assign(unconfirmed(), risk && { platformCode: risk.platformCode, httpStatus: risk.httpStatus });

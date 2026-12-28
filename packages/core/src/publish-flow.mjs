@@ -112,6 +112,13 @@ export class SubmissionReservationError extends AdapterError {
   }
 }
 
+export class BilibiliUploadIncomplete extends AdapterError {
+  constructor(reservation) {
+    super("network_unreachable", "B 站视频没传完，还没投稿。请重试，视频会从头上传。");
+    this.reservation = reservation;
+  }
+}
+
 /** Local submission reservations with an atomic claim across workers sharing this database. */
 export function publishSubmissionLedger(platform) {
   const key = (id) => `publish.submission.${platform}.${id}`;
@@ -183,9 +190,12 @@ export function publishSubmissionLedger(platform) {
     },
     clearPublishClick: remove,
     reject(id, reservation) {
-      submissionTransaction(() => {
-        if (read(id)?.token === reservation.token) remove(id);
-      });
+      const rejectReservation = () => {
+        if (read(id)?.token !== reservation.token) return false;
+        remove(id);
+        return true;
+      };
+      return open().isTransaction ? rejectReservation() : submissionTransaction(rejectReservation);
     },
   };
 }
@@ -317,7 +327,7 @@ export function uploadPercent(text) {
 }
 
 /** undefined 表示无法确认正在上传，null 表示正在上传但没有百分比。 */
-export function uploadProgressReporter(onUploadProgress, now = Date.now) {
+export function uploadProgressReporter(onUploadProgress, now = Date.now, { heartbeatBeforePercentOnly = false } = {}) {
   let lastPercent;
   let withoutPercentSince;
   return (percent) => {
@@ -329,6 +339,7 @@ export function uploadProgressReporter(onUploadProgress, now = Date.now) {
       onUploadProgress(percent);
       return;
     }
+    if (heartbeatBeforePercentOnly && lastPercent !== undefined) return;
     const at = now();
     withoutPercentSince ??= at;
     if (at - withoutPercentSince >= 60e3) {
@@ -465,6 +476,11 @@ export function applyPublishError(publishId, err, { account = null } = {}) {
   open()
     .prepare("UPDATE publish SET error_code=?, error_message=?, updated_at=? WHERE id=?")
     .run(error.code, String(error.message).slice(0, 500), Date.now(), publishId);
+
+  if (err instanceof BilibiliUploadIncomplete) {
+    transitionPublish(publishId, "failed", { reason: error.code });
+    return { terminal: true, retryable: false, code: error.code };
+  }
 
   if (error.code === "auth" || (row.platform === "shipinhao" && error.loginExpired === true)) {
     expireAccountLogin(row.account_id, { source: "publish", publishId, expected: account, error });

@@ -166,20 +166,86 @@ test("视频照常：适配器按时返回时发布成功，不受超时逻辑�
 
 const minute = 60e3;
 
-async function startTimedUpload(t) {
-  const { publishId } = seed();
+async function startTimedUpload(t, platform = "xiaohongshu") {
+  const { publishId } = seed({ platform });
   const [stub] = adapterThatNeverReturns();
+  stub.platform = stub.adapter.platform = platform;
   const completion = Promise.withResolvers();
-  let input;
-  stub.adapter.publish = (args) => {
-    input = args;
+  const started = Promise.withResolvers();
+  stub.adapter.publish = (input) => {
     input.onStep("上传视频文件");
+    started.resolve(input);
     return completion.promise;
   };
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
   const result = buildHandlers([stub]).publish({ target_id: publishId });
-  await Promise.resolve();
+  const input = await Promise.race([started.promise, result]);
   return { result, input, completion, row: () => getPublishRow(publishId), tick: (minutes) => t.mock.timers.tick(minutes * minute) };
+}
+
+for (const platform of ["bilibili", "douyin"]) {
+  function progress(upload, minutes, start = 0) {
+    for (let spent = 0; spent < minutes; spent += 2) {
+      upload.tick(Math.min(2, minutes - spent));
+      assert.equal(upload.input.signal.aborted, false);
+      upload.input.onUploadProgress(start + spent);
+    }
+  }
+
+  test(`ACC-bigupload-01 ${platform} 上传持续推进 90 分钟后成功`, async (t) => {
+    const upload = await startTimedUpload(t, platform);
+    upload.input.onUploadStage(true);
+    progress(upload, 90);
+    upload.input.onUploadStage(false);
+    upload.completion.resolve({ id: "new", url: "https://example.test/new", visibility: "public", state: "published" });
+    assert.equal((await upload.result).state, "published");
+  });
+
+  for (const [name, stages, remaining, message] of [
+    ["单段上传累计 4 小时", [[true, 238]], 2, /240 分钟的绝对上限.*视频还没传完，重试会从头上传/],
+    ["两段上传累计 4 小时", [[true, 90], [false, 12], [true, 148]], 2, /240 分钟的绝对上限.*视频还没传完/],
+    ["其他阶段累计 60 分钟", [[false, 12], [true, 90], [false, 46]], 2, /60 分钟的绝对上限/],
+    ["上传没有进展到 5 分钟", [[true, 0]], 5, /5 分钟没有结果.*视频还没传完，重试会从头上传/],
+  ]) {
+    test(`ACC-bigupload-01 ${platform} ${name}会中止`, async (t) => {
+      const upload = await startTimedUpload(t, platform);
+      for (const [active, minutes] of stages) {
+        upload.input.onUploadStage(active);
+        progress(upload, minutes);
+      }
+      const failure = assert.rejects(upload.result, { code: "timeout", message });
+      upload.tick(remaining);
+      await failure;
+      assert.equal(upload.input.signal.aborted, true);
+      assert.equal(upload.row().state, "failed");
+    });
+  }
+}
+
+for (const source of ["config", "env"]) {
+  test(`ACC-bigupload-01 显式 ${source} 总时限 60 分钟仍包含上传`, async (t) => {
+    const config = readConfig();
+    const key = "HIFABU_PUBLISH_MAX_MS";
+    const previous = process.env[key];
+    t.after(() => {
+      writeConfig(config);
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+    delete process.env[key];
+    if (source === "config") writeConfig({ ...config, publish: { max_ms: 60 * minute } });
+    else process.env[key] = String(60 * minute);
+    const upload = await startTimedUpload(t, "douyin");
+    upload.input.onUploadStage(true);
+    for (let elapsed = 2; elapsed < 60; elapsed += 2) {
+      upload.tick(2);
+      assert.equal(upload.input.signal.aborted, false);
+      upload.input.onUploadProgress(elapsed);
+    }
+    const failure = assert.rejects(upload.result, { code: "timeout", message: /60 分钟的绝对上限.*视频还没传完/ });
+    upload.tick(2);
+    await failure;
+  });
 }
 
 test("ACC-pubtimeout-01 每两分钟报告进展，上传 12 分钟后正常发布", async (t) => {

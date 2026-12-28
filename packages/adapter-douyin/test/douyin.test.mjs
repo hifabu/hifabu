@@ -10,6 +10,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, "..", "..", "..");
@@ -49,11 +50,11 @@ writeFileSync(COVER, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAIAAAA2iEnWAA
 let seq = 0;
 
 /** 造一条抖音平台稿（队列里等着发），返回各种 id 和一个接了模拟站的适配器。 */
-function setup({ faults = {}, mode = "auto", title = "离线模拟页：AI 剪辑工作流", body = "第一行正文\n第二行正文", tags = ["AI工具", "效率"], cover = null, accountId = null, clockStart } = {}) {
+function setup({ faults = {}, mode = "auto", title = "离线模拟页：AI 剪辑工作流", body = "第一行正文\n第二行正文", tags = ["AI工具", "效率"], cover = null, accountId = null, clockStart, onSleep } = {}) {
   const n = ++seq;
   const acc = accountId ?? `acc_dy_${n}`;
   const t = Date.now();
-  const sim = createSim({ evidenceDir: EVIDENCE, faults, clockStart: clockStart ?? t });
+  const sim = createSim({ evidenceDir: EVIDENCE, faults, clockStart: clockStart ?? t, onSleep });
   const adapter = createAdapter({ driver: sim.driver, sleep: sim.sleep, now: sim.now });
   if (!db.prepare("SELECT 1 FROM account WHERE id = ?").get(acc)) {
     db.prepare("INSERT INTO account (id, platform, handle, state, created_at) VALUES (?, 'douyin', ?, 'ok', ?)").run(acc, `@我的抖音号${n}`, t);
@@ -519,7 +520,7 @@ test("[03] 视频上传失败 → flaky_ui + 截图", async () => {
   assert.ok(hasShot(err));
 });
 
-test("ACC-pubtimeout-01 抖音只在百分比变化时上报，只有上传中提示时每分钟报一次", async () => {
+test("ACC-bigupload-03 抖音百分比消失后不会恢复分钟心跳", async () => {
   const s = setup({ faults: {
     uploadMs: 150e3,
     uploadProgressText: (elapsed) => elapsed < 10e3 ? "上传中 0%" : elapsed < 20e3 ? "上传中 25%" : "上传中",
@@ -527,8 +528,54 @@ test("ACC-pubtimeout-01 抖音只在百分比变化时上报，只有上传中�
   const progress = [];
   const result = await s.adapter.publish(s.input({ onUploadProgress: (value) => progress.push(value) }));
   assert.equal(result.state, "published");
-  assert.deepEqual(progress, [0, 25, null, null]);
+  assert.deepEqual(progress, [0, 25]);
 });
+
+test("ACC-bigupload-03 页面空白进度控件和无上传证据的发布页可以区分", () => {
+  const element = (innerText, visible = true, attrs = {}) => ({
+    innerText,
+    getBoundingClientRect: () => ({ width: 100, height: 10 }),
+    checkVisibility: () => visible,
+    hasAttribute: (name) => Object.hasOwn(attrs, name),
+    getAttribute: (name) => attrs[name] ?? null,
+  });
+  const read = (controls, cards = []) => runInNewContext(`(${page.uploadProgressText})()`, {
+    document: { querySelectorAll: (selector) => selector.startsWith("[") ? cards : controls },
+  });
+  assert.equal(read([], [element("作品标题")]), null);
+  assert.equal(read([element("上传中 40%", false)]), null);
+  assert.equal(read([element("")]), "");
+  assert.equal(read([], [element("视频上传中")]), "视频上传中");
+  assert.equal(read([element("", true, { "aria-valuenow": "2", "aria-valuemax": "5" })]), "40.00%");
+});
+
+for (const [name, uploadProgressText, stopsAt] of [
+  ["进度控件可见但无数字，12 分钟后完成", () => "", null],
+  ["发布页没有上传证据，5 分钟后中止", () => null, 5],
+  ["读取上传证据一直报错，5 分钟后中止", () => { throw new Error("page read failed"); }, 5],
+  ["百分比停在 40%，5 分钟后中止", () => "上传中 40%", 5],
+  ["百分比消失但进度控件仍可见，5 分钟后中止", (elapsed) => elapsed < 10e3 ? "40%" : "", 5],
+]) {
+  test(`ACC-bigupload-03 ${name}`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    const { adapter, pub, sim } = setup({
+      faults: { uploadMs: 12 * 60e3, uploadProgressText },
+      onSleep: (ms) => t.mock.timers.tick(ms),
+    });
+    const result = buildHandlers([validateAdapter(adapter)]).publish({ target_id: pub });
+    if (stopsAt === null) {
+      assert.equal((await result).state, "published");
+      assert.ok(sim.now() - sim.site.uploadedAt >= 12 * 60e3);
+    } else {
+      await assert.rejects(result, { code: "timeout", message: /视频还没传完，重试会从头上传/ });
+      const elapsed = sim.now() - sim.site.uploadedAt;
+      assert.ok(elapsed >= stopsAt * 60e3 && elapsed < stopsAt * 60e3 + 3000, `上传到 ${elapsed}ms 后中止`);
+      assert.equal(rowOf(pub).state, "failed");
+      assert.equal(state.hasPublishClick(pub), false);
+      assert.equal(sim.site.published, false);
+    }
+  });
+}
 
 test("ACC-pubtimeout-01 队列管理的抖音上传可等超过原来的 20 分钟", async () => {
   const s = setup({ faults: { uploadMs: 21 * 60e3 } });

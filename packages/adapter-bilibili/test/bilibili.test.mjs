@@ -26,7 +26,7 @@ process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-bili-"));
 const core = await import("../../core/src/index.mjs");
 const { createCoreHandlers } = await import("../../core/src/handlers.mjs");
 const { AdapterError, describeError } = await import("../../core/src/errors.mjs");
-const { applyPublishError, publishSubmissionLedger } = await import("../../core/src/publish-flow.mjs");
+const { applyPublishError, getPublishRow, publishSubmissionLedger } = await import("../../core/src/publish-flow.mjs");
 const { changePublishPass, recordProbe, resetEgressPasses, view: egressView } = await import("../../core/src/egress.mjs");
 const { readSystemProxy } = await import("../../core/src/system-proxy.mjs");
 const { buildHandlers, checkAccount, setLoginRecording } = await import("../../core/src/adapters.mjs");
@@ -79,6 +79,11 @@ function fakeBiliup() {
 const { appendFileSync } = require("node:fs");
 const args = process.argv.slice(2);
 const mode = process.env.STYLE || "ok";
+if (args[0] === "--version") {
+  if (mode === "upload-version-error") process.exit(1);
+  console.log("biliup " + (mode === "upload-other-version" ? "0.2.5" : "0.2.4"));
+  process.exit(0);
+}
 const command = args[2];
 appendFileSync(${JSON.stringify(callLog)}, command + "\\n");
 if (process.env.TEST_BILIUP_ENV) {
@@ -104,9 +109,20 @@ if (command === "list") {
   process.exit(0);
 }
 if (mode === "cover" && args.includes("--cover")) reject("cover_up error");
+const markUpload = () => console.log("2026-12-25 12:34:56  INFO biliup::uploader: number of concurrent futures: 3");
+const failUpload = () => reject("error sending request for url (https://upos-sz-upcdnbda2.bilivideo.com/ugc/clip.mp4?uploadId=x&chunks=60&total=60000&chunk=1&size=1000&partNumber=2&start=1000&end=2000)\\n\\nCaused by:\\n    connection reset");
+if (mode === "stalled" || mode === "progress" || mode.startsWith("upload-") && mode !== "upload-no-start") markUpload();
+if (mode === "upload-completed") console.log("Upload completed: clip.mp4");
+if (mode === "upload-signal") process.kill(process.pid, "SIGTERM");
+if (mode === "upload-overflow") {
+  const payload = Buffer.alloc(1 << 20, 65);
+  for (let i = 0; i < 65; i++) require("node:fs").writeSync(1, payload);
+}
+if (mode === "upload-generic") reject("error sending request for url (https://example.test/network)");
+if (mode.startsWith("upload-")) failUpload();
 if (mode === "stalled") { setInterval(() => {}, 1000); }
 else {
-  if (mode === "progress") console.error("上传中 12%\\r上传中 12%\\r上传中 40%\\nUpload completed: clip.mp4");
+  if (mode === "progress") console.log("上传中 12%\\r上传中 12%\\r上传中 40%\\nUpload completed: clip.mp4");
   if (mode === "lease") console.error("Upload completed: clip.mp4");
   if (mode === "submit" || mode === "disconnect") {
     if (mode === "disconnect") appendFileSync(${JSON.stringify(acceptedLog)}, "accepted\\n");
@@ -769,7 +785,7 @@ test("ACC-pubtimeout-01 B 站只在上传子进程的百分比变化时上报", 
   assert.equal(steps.at(-1), "向 B 站提交稿件");
 });
 
-test("ACC-pubtimeout-01 B 站上传子进程无百分比时每分钟上报，中止后停止上报", { skip: posixOnly, timeout: 5000 }, async (t) => {
+test("ACC-bigupload-03 B 站上传子进程无百分比时每分钟上报，中止后停止上报", { skip: posixOnly, timeout: 5000 }, async (t) => {
   process.env.STYLE = "stalled";
   const { publishId } = seed();
   const controller = new AbortController();
@@ -779,7 +795,7 @@ test("ACC-pubtimeout-01 B 站上传子进程无百分比时每分钟上报，中
   const progress = [];
   const result = adapter.publish({
     publishId, signal: controller.signal,
-    onStep: (step) => { if (step === "等待视频上传完成") started.resolve(); },
+    onUploadStage: (active) => { if (active) started.resolve(); },
     onUploadProgress: (value) => progress.push(value),
   });
   const stopped = assert.rejects(result, { code: "result_unconfirmed" });
@@ -793,6 +809,26 @@ test("ACC-pubtimeout-01 B 站上传子进程无百分比时每分钟上报，中
   await stopped;
   t.mock.timers.tick(60e3);
   assert.deepEqual(progress, [null, null]);
+});
+
+test("ACC-bigupload-03 B 站上传子进程自己退出后不再上报心跳", { skip: posixOnly }, async (t) => {
+  process.env.STYLE = "upload-generic";
+  const { publishId } = seed();
+  const stages = [];
+  const progress = [];
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.now() });
+  await assert.rejects(adapter.publish({
+    publishId,
+    onUploadStage(active) {
+      stages.push(active);
+      if (active) queueMicrotask(() => t.mock.timers.tick(60e3));
+    },
+    onUploadProgress: (value) => progress.push(value),
+  }), { code: "result_unconfirmed" });
+  assert.deepEqual(stages, [true, false]);
+  assert.deepEqual(progress, [null]);
+  t.mock.timers.tick(5 * 60e3);
+  assert.deepEqual(progress, [null]);
 });
 
 test("登录失效抛 auth，交给 core 去 block 和过期账号", { skip: posixOnly }, async () => {
@@ -937,6 +973,7 @@ for (const [mode, name] of [
       assert.equal(await runner.tick(), 0);
     }
     assertUnconfirmed(publishId, accountId, runId);
+    assert.ok(publishSubmissionLedger("bilibili").read(publishId)?.token);
     if (mode === "disconnect") assert.equal(readFileSync(acceptedLog, "utf8"), "accepted\n");
   });
 }
@@ -960,6 +997,54 @@ test("ACC-bili-auth-03 人工核对确认未发后可明确重发", { skip: posi
   assert.deepEqual(calls(), ["renew", "upload", "renew", "upload"]);
   assert.equal(db().prepare("SELECT state FROM publish WHERE id=?").get(publishId).state, "published");
 });
+
+test("ACC-bigupload-02 已证实上传中断时保留失败现场，只有人工重试才再次上传", { skip: posixOnly }, async () => {
+  const { publishId, accountId } = seed();
+  const cover = join(process.env.HIFABU_HOME, "upload-failure-cover.png");
+  writeFileSync(cover, "cover");
+  db().prepare("UPDATE publish SET overrides_json=? WHERE id=?").run(JSON.stringify({ cover }), publishId);
+  process.env.STYLE = "upload-interrupted";
+  const handlers = { ...buildHandlers([validated]), ...createCoreHandlers({ adapters: [validated] }) };
+  let now = Date.now();
+  const runner = createRunner({ handlers, now: () => now });
+  queuePublish({ id: publishId, accountId });
+  assert.equal(await runner.tick(), 1);
+  const failure = getPublishRow(publishId);
+  assert.equal(failure.state, "failed");
+  assert.equal(failure.error_code, "network_unreachable");
+  assert.match(failure.error_message, /视频没传完，还没投稿/);
+  assert.equal(publishSubmissionLedger("bilibili").read(publishId), null);
+  assert.deepEqual(expiredEvents(), []);
+  assert.equal(db().prepare("SELECT count(*) n FROM event WHERE publish_id=? AND type='publish.attempt_failed'").get(publishId).n, 1);
+  for (const delay of BACKOFF_MS) {
+    now += delay + 1;
+    assert.equal(await runner.tick(), 0);
+  }
+  assert.deepEqual(calls(), ["renew", "upload"]);
+  process.env.STYLE = "ok";
+  assert.equal(handlers["publish.retry"]({ publishId }).state, "queued");
+  assert.equal(await runner.tick(), 1);
+  assert.deepEqual(calls(), ["renew", "upload", "renew", "upload"]);
+  assert.equal(getPublishRow(publishId).state, "published");
+});
+
+for (const mode of ["upload-completed", "upload-other-version", "upload-version-error",
+  "upload-no-start", "upload-signal", "upload-overflow", "upload-generic"]) {
+  test(`ACC-bigupload-02 ${mode} 证据不足时保留账本，退避后不再投稿`, { skip: posixOnly }, async () => {
+    const { publishId, accountId } = seed();
+    process.env.STYLE = mode;
+    const runId = queuePublish({ id: publishId, accountId });
+    let now = Date.now();
+    const runner = createRunner({ handlers: buildHandlers([validated]), now: () => now });
+    assert.equal(await runner.tick(), 1);
+    for (const delay of BACKOFF_MS) {
+      now += delay + 1;
+      assert.equal(await runner.tick(), 0);
+    }
+    assertUnconfirmed(publishId, accountId, runId);
+    assert.ok(publishSubmissionLedger("bilibili").read(publishId)?.token);
+  });
+}
 
 for (const attempts of [0, 1, MAX_ATTEMPTS - 1]) {
   test(`ACC-bili-auth-03 进程退出后租约重领仍待确认（此前已尝试 ${attempts} 次）`, { skip: posixOnly }, async () => {

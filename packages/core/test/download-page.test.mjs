@@ -256,7 +256,7 @@ test("ACC-release-05: 官网页头导航与首页链接指向下载页，插件�
   const plugin = readFileSync(join(REPO, "site/plugin/index.html"), "utf8");
   const downloadTemplate = readFileSync(join(REPO, "site/download/template.html"), "utf8");
 
-  for (const [path, href] of [["index.html", "download/"], ["zh/index.html", "../download/"]]) {
+  for (const [path, href] of [["index.html", "download/"], ["en/index.html", "../download/"]]) {
     const home = readFileSync(join(REPO, "site", path), "utf8");
     const part = (tag) => home.match(new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)</${tag}>`))?.[1] ?? "";
     for (const tag of ["header", "main", "footer"]) {
@@ -272,7 +272,7 @@ test("ACC-release-05: 官网页头导航与首页链接指向下载页，插件�
 });
 
 test("ACC-cloud-10: 首页中英文两版页头都有登录，手机宽度不收进菜单", () => {
-  for (const [path, label] of [["index.html", "Sign in"], ["zh/index.html", "登录"]]) {
+  for (const [path, label] of [["index.html", "登录"], ["en/index.html", "Sign in"]]) {
     const html = readFileSync(join(REPO, "site", path), "utf8");
     const header = html.match(/<header\b[^>]*>([\s\S]*?)<\/header>/)?.[1] ?? "";
     assert.ok(header.includes(`<a class="nav__link login" href="/login">${label}</a>`), path);
@@ -283,14 +283,18 @@ test("ACC-cloud-10: 首页中英文两版页头都有登录，手机宽度不收
 });
 
 test("首页中英文互相指向，引用的本地文件都在", () => {
-  for (const path of ["index.html", "zh/index.html"]) {
+  assert.match(readFileSync(join(REPO, "site/index.html"), "utf8"), /<html[^>]*lang="zh-CN"/, "根地址是中文版");
+  assert.match(readFileSync(join(REPO, "site/index.html"), "utf8"), /class="nav__link lang" href="en\/"/);
+  assert.match(readFileSync(join(REPO, "site/en/index.html"), "utf8"), /class="nav__link lang" href="\.\.\/"/);
+  for (const path of ["index.html", "en/index.html"]) {
     const html = readFileSync(join(REPO, "site", path), "utf8");
     assert.doesNotMatch(html, /noindex/, path);
-    assert.match(html, /hreflang="en" href="https:\/\/hifabu\.com\/"/, path);
-    assert.match(html, /hreflang="zh-CN" href="https:\/\/hifabu\.com\/zh\/"/, path);
+    assert.doesNotMatch(html, /navigator\.language|location\.replace/, `${path} 不按浏览器语言自动跳转`);
+    assert.match(html, /hreflang="en" href="https:\/\/hifabu\.com\/en\/"/, path);
+    assert.match(html, /hreflang="zh-CN" href="https:\/\/hifabu\.com\/"/, path);
     for (const [, ref] of html.matchAll(/(?:href|src)="([^"#]+)"/g)) {
       if (/^(?:https?:|mailto:|\/)/.test(ref)) continue;
-      assert.ok(existsSync(join(REPO, "site", dirname(path), ref)), `${path} → ${ref}`);
+      assert.ok(existsSync(join(REPO, "site", dirname(path), ref.split("?")[0])), `${path} → ${ref}`);
     }
     for (const [, name] of html.matchAll(/https:\/\/hifabu\.com\/(home\/[^"]+)"/g)) {
       assert.ok(existsSync(join(REPO, "site", name)), `${path} → ${name}`);

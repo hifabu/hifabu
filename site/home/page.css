@@ -102,12 +102,14 @@ main h2{font-size:clamp(40px,5vw,72px);line-height:1.04;letter-spacing:-.01em}
 .footer .footer__lede{margin-top:14px;text-wrap:balance}
 
 /* 语言切换；手机上放在下载按钮左边 */
-.nav .lang{white-space:nowrap}
+.nav .nav__actions>.lang{white-space:nowrap;gap:6px;align-items:center;height:36px;padding-inline:12px;border:1.5px solid currentColor;border-radius:99px;font-weight:600}
+.nav .lang::before{display:none}.nav .lang:hover{background:var(--p-ink);border-color:var(--p-ink);color:#fff}.lang__short{display:none}
+@media(max-width:359px){.nav .lang svg{display:none}}
 /* 英文版：同样的字号放不下，标题收一档 */
 .cv.wide{--ar:1.7778}.win-open .cv-yt{--ar:1.7778}
 :lang(en) .hero--product .hero__head h1{font-size:clamp(34px,7.7vw,116px)}
 :lang(en) main h2{font-size:clamp(38px,4.5vw,66px)}
-@media(max-width:639px){:lang(en) .hero--product .hero__head h1{font-size:10.8vw}.nav:not(.is-open) .nav__actions>.nav__link.lang{display:inline-flex;align-items:center;min-height:44px;padding-inline:8px}.nav:not(.is-open) .nav__actions{gap:4px}.nav:not(.is-open) .nav__actions>.login{align-items:center;min-height:44px;padding-inline:8px;white-space:nowrap}.nav:not(.is-open) .nav__actions>.btn--primary{display:none}}
+@media(max-width:639px){:lang(en) .hero--product .hero__head h1{font-size:10.8vw}.nav:not(.is-open) .nav__actions>.nav__link.lang{display:inline-flex;height:44px;padding-inline:10px}.lang__full{display:none}.lang__short{display:inline}.nav:not(.is-open) .nav__actions{gap:4px}.nav:not(.is-open) .nav__actions>.login{align-items:center;min-height:44px;padding-inline:8px;white-space:nowrap}.nav:not(.is-open) .nav__actions>.btn--primary{display:none}}
 /* 「示例」声明是有意保留的，system.js 会当成没删的占位文字描红框，这里去掉 */
 .footer__legal [data-placeholder]{outline:0}
 

@@ -609,12 +609,11 @@ test("doctor 用发布机后台判定，只有私有 Unix socket 返回代理地
   const cli = fileURLToPath(new URL("../../cli/src/hifabu.mjs", import.meta.url));
   const cliEnv = { ...process.env, HTTPS_PROXY: "http://terminal-only.test:9331", NO_PROXY: "*" };
   const runDoctor = (...args) => exec(process.execPath, [cli, "doctor", ...args], { env: cliEnv, timeout: 15_000 });
-  // 返回内容带随机 UUID，端口号只在不属于更长的十六进制串或 UUID 分段时才算泄露。
-  const secrets = /private-doctor\.test|not-for-output|pac-secret|terminal-only\.test|(?<![\da-f])(?:7349|9331)(?![\da-f]|-[\da-f]{4}-|-[\da-f]{12})/;
-  for (const uuid of ["d67bed96-2717-4f13-b753-cc7793314e30", "d67bed96-9331-4f13-b753-cc7700004e30", "d67bed96-2717-4f13-9331-cc7700004e30"]) {
-    assert.doesNotMatch(uuid, secrets);
-  }
-  for (const leaked of [":9331", '"9331"', ":7349", "127.0.0.1:7349/", "端口 9331-请检查代理", "端口 7349-请检查代理", "proxy-9331"]) assert.match(leaked, secrets);
+  const secrets = /private-doctor\.test|not-for-output|7349|pac-secret|terminal-only\.test|9331/;
+  // 返回内容带随机 UUID，里面可能碰巧有这几位数字：先去掉完整的 UUID，再查泄露。
+  const withoutUuids = (text) => text.replace(/\b[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\b/gi, "<uuid>");
+  assert.doesNotMatch(withoutUuids("0:d67bed96-9331-4f13-b753-cc7793314e30:1"), secrets);
+  assert.match(withoutUuids("d67bed96-2717-4f13-b753-cc7793314e30 端口 9331-dead-beef"), secrets);
   const privateSocket = process.platform !== "win32";
   const logs = [];
   let privateReads = 0;
@@ -651,7 +650,7 @@ test("doctor 用发布机后台判定，只有私有 Unix socket 返回代理地
         method, headers: { host: "localhost", "x-vk-origin": "cli", "x-local": "true" },
       });
       assert.equal(res.status, 404);
-      assert.doesNotMatch(await res.text(), secrets);
+      assert.doesNotMatch(withoutUuids(await res.text()), secrets);
     }
     assert.equal((await fetch(`${http}${DOCTOR_NETWORK_IPC}`)).status, 404);
 
@@ -668,7 +667,7 @@ test("doctor 用发布机后台判定，只有私有 Unix socket 返回代理地
     const stream = await firstStateFrame(d.port);
     assert.ok(setup.steps.length);
     assert.ok(stream.setup.steps.length);
-    assert.doesNotMatch(JSON.stringify({ httpDoctor, ipcDoctor, stdout, stderr, setup, stream }), secrets);
+    assert.doesNotMatch(withoutUuids(JSON.stringify({ httpDoctor, ipcDoctor, stdout, stderr, setup, stream })), secrets);
     assert.equal(privateReads, 0);
 
     const human = await runDoctor("--human");
@@ -714,7 +713,7 @@ test("doctor 用发布机后台判定，只有私有 Unix socket 返回代理地
       }
     } else {
       // Even the service user gets 404 on a pipe whose DACL Node cannot verify.
-      assert.doesNotMatch(human.stdout + human.stderr, secrets);
+      assert.doesNotMatch(withoutUuids(human.stdout + human.stderr), secrets);
       assert.equal((await socketFetch(DOCTOR_ADDRESSES_IPC)).status, 404);
       assert.equal(privateReads, 0);
     }
@@ -724,12 +723,12 @@ test("doctor 用发布机后台判定，只有私有 Unix socket 返回代理地
     assert.equal(error.status, 503);
     assert.deepEqual(error.body.error, { code: "route_unknown", message: "无法取得后台线路判定" });
     const db = core.open({ readonly: true });
-    assert.doesNotMatch(JSON.stringify({
+    assert.doesNotMatch(withoutUuids(JSON.stringify({
       error,
       logs,
       events: db.prepare("SELECT * FROM event").all(),
       audit: db.prepare("SELECT * FROM command_audit").all(),
-    }), secrets);
+    })), secrets);
   } finally {
     await d.close();
   }
@@ -742,7 +741,7 @@ test("doctor 用发布机后台判定，只有私有 Unix socket 返回代理地
   try {
     const fallback = await runDoctor();
     assert.equal(JSON.parse(fallback.stdout).network.youtube.available, null);
-    assert.doesNotMatch(fallback.stdout + fallback.stderr, secrets);
+    assert.doesNotMatch(withoutUuids(fallback.stdout + fallback.stderr), secrets);
   } finally {
     await old.close();
   }
@@ -750,5 +749,5 @@ test("doctor 用发布机后台判定，只有私有 Unix socket 返回代理地
   const stopped = await runDoctor();
   assert.equal(JSON.parse(stopped.stdout).network.youtube.available, null);
   assert.match(stopped.stdout, /无法从发布机后台获取线路判定/);
-  assert.doesNotMatch(stopped.stdout + stopped.stderr, secrets);
+  assert.doesNotMatch(withoutUuids(stopped.stdout + stopped.stderr), secrets);
 });

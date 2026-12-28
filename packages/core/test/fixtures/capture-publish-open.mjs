@@ -33,3 +33,35 @@ export async function capturePublishOpen(adapterUrl, input) {
   await assert.rejects(tested.publish(input), /离线测试：已捕获浏览器参数/);
   return (await import(stub)).options;
 }
+
+let browserFixtureId = 0;
+
+/** Load the real adapter with an offline browser. Keep every tab for the same account in one mock browser. */
+export async function loadAdapterWithPublishBrowser(adapterUrl, tabs) {
+  const adapter = new URL(adapterUrl);
+  adapter.searchParams.set("publish-browser-fixture", String(++browserFixtureId));
+  const stub = asModule(`
+    export * from ${JSON.stringify(driver)};
+    export const browser = { tabs: [], opened: [], accountCloses: 0 };
+    export async function openAccount({ accountId }) {
+      const tab = browser.tabs[browser.opened.length];
+      if (!tab) throw new Error("没有下一张模拟标签页");
+      browser.opened.push({ accountId, tab });
+      return tab;
+    }
+    export async function closeAccount(accountId) {
+      browser.accountCloses++;
+      for (const entry of browser.opened) {
+        if (entry.accountId === accountId) await entry.tab.close();
+      }
+    }
+    export function closeExclusiveTab(tab) {
+      if (tab && browser.opened.some(entry => entry.tab === tab)) return tab.close();
+    }
+    // ${adapter.href}
+  `);
+  register(loader, { parentURL: import.meta.url, data: { adapter: adapter.href, driver, stub } });
+  const [{ default: tested }, { browser }] = await Promise.all([import(adapter.href), import(stub)]);
+  browser.tabs = tabs;
+  return { adapter: tested, browser, openTab: (await import(stub)).openAccount };
+}

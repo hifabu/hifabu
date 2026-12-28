@@ -229,3 +229,24 @@ test("ACC-douyin-data-01 后台开页首次取调试地址超时后恢复，只�
     { target: "/devtools/browser/x", method: "Target.createTarget", params: { url: "about:blank", background: true } },
   ]);
 });
+
+test("ACC-pubowner-03 只关闭独占标签，复用标签与同账号新标签仍可用", async (t) => {
+  const accountId = "publisher_tab_ownership";
+  process.env.HIFABU_CHROME_BIN = fileURLToPath(new URL("./fixtures/fake-chrome.mjs", import.meta.url));
+  t.after(async () => {
+    await driver.closeAccount(accountId);
+    delete process.env.HIFABU_CHROME_BIN;
+  });
+  const open = (options) => driver.openAccount({ accountId, background: true, ...options });
+  const original = await open();
+  const reused = await open({ reuse: true });
+  assert.equal(original, reused);
+  const next = await open();
+  const exclusive = await open();
+  assert.equal(driver.closeExclusiveTab(original), undefined);
+  assert.equal(driver.closeExclusiveTab({ close: () => assert.fail("不能关闭归属不明的标签") }), undefined);
+  await driver.closeExclusiveTab(exclusive);
+  await assert.rejects(exclusive.url(), /tab 已关闭/);
+  assert.equal(await reused.url(), "loading");
+  assert.equal(await next.url(), "loading");
+});

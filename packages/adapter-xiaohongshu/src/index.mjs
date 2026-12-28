@@ -22,7 +22,7 @@ import { assetSetOf } from "../../core/src/asset-kind.mjs";
 import { planImageNote, publishImageNote, noteIdFromPublishResponse } from "./image-note.mjs";
 
 export { noteIdFromPublishResponse };
-import { openAccount, closeAccount, closeLoginWindow, hasLiveBrowser, browserReady, evidencePath, sleep } from "../../driver-browser/src/index.mjs";
+import { openAccount, closeAccount, closeExclusiveTab, closeLoginWindow, hasLiveBrowser, browserReady, evidencePath, sleep } from "../../driver-browser/src/index.mjs";
 import { createWebList, listTimestamp, listPageState, RISK_TEXT, CODE_PROMPT } from "../../driver-browser/src/web-list.mjs";
 import { XHS_VERIFICATION_TIMEOUT } from "../../core/src/events.mjs";
 import { setTimeout as pause } from "node:timers/promises";
@@ -597,6 +597,7 @@ async function watchPublish(tab, { signal, onVerificationWait, step, verify, onC
             onClicked();
             return false;
           }
+          signal?.throwIfAborted();
           beforeSubmit?.();
           firstClickAt ??= Date.now();
           responseUntil ??= now() + RESPONSE_BUDGET;
@@ -742,7 +743,7 @@ async function uploadVideo(tab, file, step, { signal, onUploadProgress, checkVer
   signal?.throwIfAborted();
 }
 
-async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, onNote, onVerificationWait, onPublishSubmitted, beforeSubmit, tab: injectedTab = null, openTab = openCreatorTab } = {}) {
+async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, onNote, onVerificationWait, onPublishSubmitted, beforeSubmit, withPublishOwnership, stillCurrent, tab: injectedTab = null, openTab = openCreatorTab } = {}) {
   requireId(publishId);
   let tab = null;
   let accountId = null;
@@ -769,11 +770,14 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       notes: notes.length ? (imagePlan ? notes.join("；") : notes) : null,
     };
   };
-  // 内核到总时限会 abort（ACC-publish-05）。适配器这边只做一件事：把为这个账号打开的
-  // 浏览器关掉——否则「超时」只是数据库里的一行，Chrome 还停在半截的上传页。
+  // 持有租约时，超时仍会停止该账号的浏览器。租约收回时只清理独占页面。
   const onAbort = () => {
     aborted = true;
-    if (accountId && !injectedTab) closeAccount(accountId).catch(() => {});
+    if (stillCurrent?.() === false) {
+      if (!injectedTab) closeExclusiveTab(tab)?.catch(() => {});
+    } else if (accountId && !injectedTab) {
+      closeAccount(accountId).catch(() => {});
+    }
   };
   signal?.addEventListener("abort", onAbort, { once: true });
   const step = (label) => {
@@ -839,7 +843,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
     }
 
     step("打开创作服务平台");
-    tab = injectedTab ?? await openTab({ accountId, onNote });
+    tab = injectedTab ?? await openTab({ accountId, onNote, signal });
     try {
       await tab.setPermission(CREATOR_ORIGIN, "geolocation", "denied");
     } catch (err) {
@@ -847,11 +851,12 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
     }
 
     const verify = async (sinceMs, strict = false) => {
-      const manager = await openTab({ accountId, background: true });
+      const manager = await openTab({ accountId, background: true, signal });
       try {
         return await verifyInNoteManager(manager, note.title, sinceMs, { strict, requireAbsenceProof: strict, signal });
       } finally {
-        await manager.close().catch(() => {});
+        const close = stillCurrent?.() === false ? closeExclusiveTab(manager) : manager.close();
+        await close?.catch(() => {});
       }
     };
     watch = await watchPublish(tab, {
@@ -862,6 +867,11 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       },
     });
     const editor = watch.guarded;
+    const saveCoverOutcome = (outcome, payload) => {
+      const save = () => recordCoverOutcome(publishId, outcome, payload);
+      if (withPublishOwnership) withPublishOwnership(save);
+      else save();
+    };
     await openPublishForm(editor);
 
     if (imagePlan) {
@@ -897,7 +907,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
         const message = `封面没设上：${err.message}`.slice(0, 500);
         const evidence = await captureCoverFailure(editor, accountId, dialogDom);
         // Keep the warning and evidence even if a later publish step fails.
-        recordCoverOutcome(publishId, "cover_not_set", { code: "cover_not_set", platform: "xiaohongshu", message, evidence });
+        saveCoverOutcome("cover_not_set", { code: "cover_not_set", platform: "xiaohongshu", message, evidence });
         notes.push(message);
         if (!(await editor.eval(COVER_CLOSED))) {
           const cancel = await at(editor, coverControl(COVER_CANCEL, coverDialog));
@@ -916,7 +926,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
         }
       }
       // 预览核对通过即记下，之后发布结果待确认时也要保留这次成功经过。
-      if (coverSet) recordCoverOutcome(publishId, "cover_set", { filename: basename(cover) });
+      if (coverSet) saveCoverOutcome("cover_set", { filename: basename(cover) });
     }
 
     step("填写标题");
@@ -943,9 +953,9 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
   } finally {
     watch?.close();
     signal?.removeEventListener("abort", onAbort);
-    // 超时中止时关掉整个浏览器（不只是 tab）：发布页不会有后台任务在跑；
-    // 正常结束时只关自己开的 tab，账号的浏览器留给下一次复用。
-    if (!injectedTab && aborted) await closeAccount(accountId).catch(() => {});
+    if (stillCurrent?.() === false) {
+      if (!injectedTab) await closeExclusiveTab(tab)?.catch(() => {});
+    } else if (!injectedTab && aborted) await closeAccount(accountId).catch(() => {});
     else if (!injectedTab) await tab?.close().catch(() => {});
   }
 }

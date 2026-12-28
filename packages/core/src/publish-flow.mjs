@@ -94,6 +94,13 @@ export function submissionRouteFingerprint(route) {
   return route.fingerprint;
 }
 
+/** Check the claim tuple after obtaining the write lock when guarding a mutation. */
+export function ownsPublishLease(lease, at) {
+  return Boolean(open().prepare(`SELECT 1 FROM run WHERE id=? AND state='running'
+    AND attempts=? AND heartbeat_at IS ? AND lease_until IS ? AND lease_until > ?`)
+    .get(lease.id, lease.attempts, lease.heartbeat_at, lease.lease_until, at));
+}
+
 export function submissionTransaction(fn) {
   const db = open();
   const { timeout } = db.prepare("PRAGMA busy_timeout").get();

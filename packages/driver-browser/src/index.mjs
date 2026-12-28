@@ -637,6 +637,8 @@ async function recoverWindowsChrome(accountId, profile, chrome) {
 
 // 账号 → 实例；端口 → 账号；正在启动的账号 → 启动任务（同账号并发只起一次）。
 const instances = new Map();
+// A target handed out for reuse is no longer exclusive to its original caller.
+const exclusiveTabs = new WeakSet();
 const claimedPorts = new Map();
 const starting = new Map();
 const closing = new Map();
@@ -1542,7 +1544,9 @@ async function newTab(instance, { background, platformLabel, onNote, signal, pro
       if (!Number.isFinite(x) || !Number.isFinite(y)) throw new TypeError("click 需要 [x, y] 两个数字坐标");
       await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
       await sleep(120);
-      if (beforePress && await beforePress() === false) return false;
+      const allowed = beforePress?.();
+      // A synchronous guard can commit a publish record in the same turn as mousePressed.
+      if ((allowed?.then ? await allowed : allowed) === false) return false;
       await send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
       await send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1 });
     },
@@ -1874,6 +1878,7 @@ async function newTab(instance, { background, platformLabel, onNote, signal, pro
     async close() {
       if (closingTarget) return closingTarget;
       closed = true;
+      exclusiveTabs.delete(tab);
       instance.tabs.delete(tab);
       scheduleIdleClose(instance);
       rejectPending(new Error("tab 已关闭"));
@@ -1893,6 +1898,7 @@ async function newTab(instance, { background, platformLabel, onNote, signal, pro
     value: () => {
       closed = true;
       closingTarget ??= Promise.resolve();
+      exclusiveTabs.delete(tab);
       instance.tabs.delete(tab);
       rejectPending(new Error("tab 已关闭"));
       try {
@@ -1920,6 +1926,7 @@ async function newTab(instance, { background, platformLabel, onNote, signal, pro
   }
 
   clearTimeout(instance.idleTimer);
+  exclusiveTabs.add(tab);
   instance.tabs.add(tab);
   return tab;
 }
@@ -2160,6 +2167,10 @@ export async function openProbeBrowser({ startBy = performance.now() + 8000, clo
   }
 }
 
+export function closeExclusiveTab(tab) {
+  if (exclusiveTabs.delete(tab)) return tab.close();
+}
+
 /**
  * 用该账号的 profile 打开（或复用）一个 tab。
  * 复用粒度是 Chrome 实例：同账号已有实例就只开新 tab，绝不另起一个实例（那会串登录态）。
@@ -2190,7 +2201,7 @@ export async function openAccount(options = {}) {
   if (!clearCookiesFor && typeof reuse === "string") {
     for (const t of instance.tabs) {
       const here = await t.url().catch(() => "");
-      if (here.includes(reuse)) {
+      if (here.includes(reuse) && instance.tabs.has(t)) {
         existing = t;
         break;
       }
@@ -2199,6 +2210,8 @@ export async function openAccount(options = {}) {
     existing = [...instance.tabs][0] ?? null;
   }
   if (existing) {
+    signal?.throwIfAborted();
+    exclusiveTabs.delete(existing);
     if (onNote !== undefined) existing.onNote = onNote;
     try {
       if (url) await existing.goto(url, gotoOpts);
@@ -2212,7 +2225,7 @@ export async function openAccount(options = {}) {
   let failed = false;
   let cleanup;
   const abort = () => {
-    if (tab) cleanup ??= tab.close();
+    if (tab) cleanup ??= closeExclusiveTab(tab);
   };
   signal?.addEventListener("abort", abort, { once: true });
   instance.openingTabs = (instance.openingTabs ?? 0) + 1;

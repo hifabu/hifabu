@@ -14,7 +14,7 @@ import { checkSelectedPassRoute, pausedAccountIds, publishPassIds, refreshPublis
 import { collectBudgetDay, isPublishDeleted, collectUsage, getCollectBudget, matchesInternationalExecution, recordInternationalExecution, nextCollectBudgetWindow, pauseForPlatformError, postStorageReady, expireAccountLogin, getAccount, hasAccountLoginEvidence, recordCollectSession, reserveCollectDetail, reserveCollectPage, reserveListSession, refundCollectSession, releaseListPage } from "./store.mjs";
 import { collectQuotaBlock, collectWindow, dailyCollectDetails, dailyCollectPages, dailyListSessions, isListKind, isListRejection, isScheduledList, LIST_HEAD_INTERVAL_MS, LIST_MANUAL } from "./collect-plan.mjs";
 import { listCheckedToday } from "./scheduler.mjs";
-import { applyPublishError, getPublishRow, INTERNATIONAL_SUBMISSION_PLATFORMS, publishSubmissionLedger, submissionTransaction, usesSubmissionLedger } from "./publish-flow.mjs";
+import { applyPublishError, getPublishRow, ownsPublishLease, INTERNATIONAL_SUBMISSION_PLATFORMS, publishSubmissionLedger, submissionTransaction, usesSubmissionLedger } from "./publish-flow.mjs";
 
 export const BACKOFF_MS = [60_000, 5 * 60_000, 30 * 60_000];
 export const MAX_ATTEMPTS = 3;
@@ -54,8 +54,12 @@ export function createRunner({
 
   /** Requeue or fail runs whose owner stopped answering. */
   async function sweep() {
+    for (const entry of active.values()) {
+      if (entry.owned && !entry.owned()) entry.revoke();
+    }
     const at = now();
-    const stale = db().prepare("SELECT * FROM run WHERE state='running' AND lease_until < ?").all(at);
+    const stale = db().prepare(`SELECT * FROM run WHERE state='running'
+      AND (lease_until < ? OR (kind='publish' AND lease_until = ?))`).all(at, at);
     for (const r of stale) {
       if (active.has(r.id)) continue;
       const publish = r.kind === "publish" ? getPublishRow(r.target_id) : null;
@@ -204,9 +208,10 @@ export function createRunner({
           }
           recordCollectSession(accountId, day);
         }
+        const claimedAt = kind === "publish" ? now() : at;
         run = conn.prepare(
           "UPDATE run SET state='running', lane=COALESCE(lane, ?), lease_until=?, heartbeat_at=? WHERE id=? RETURNING *",
-        ).get(accountId, at + leaseMs, at, id);
+        ).get(accountId, claimedAt + leaseMs, claimedAt, id);
         if (kind === "publish" && INTERNATIONAL_SUBMISSION_PLATFORMS.includes(platform)) {
           recordInternationalExecution(run, { claim: true });
         }
@@ -268,22 +273,25 @@ export function createRunner({
     };
   }
 
-  function beat(run, tracked, lease) {
+  function beat(run, tracked, lease, revoke) {
     const beatTimer = setInterval(() => {
       try {
         const renew = () => {
           const at = now();
           const refreshed = lease
             ? db().prepare(`UPDATE run SET heartbeat_at=?, lease_until=? WHERE id=? AND state='running'
-                AND attempts=? AND heartbeat_at IS ? AND lease_until IS ? RETURNING *`)
-              .get(at, at + leaseFor(run.kind), run.id, run.attempts, lease.heartbeat_at, lease.lease_until)
+                AND attempts=? AND heartbeat_at IS ? AND lease_until IS ? AND lease_until > ? RETURNING *`)
+              .get(at, at + leaseFor(run.kind), run.id, run.attempts, lease.heartbeat_at, lease.lease_until, at)
             : db().prepare("UPDATE run SET heartbeat_at=?, lease_until=? WHERE id=? AND state='running' AND attempts=? RETURNING *")
               .get(at, at + leaseFor(run.kind), run.id, run.attempts);
           if (tracked && refreshed) recordInternationalExecution(refreshed);
           return refreshed;
         };
-        const refreshed = tracked ? submissionTransaction(renew) : renew();
-        if (lease && refreshed) Object.assign(lease, refreshed);
+        const refreshed = lease ? submissionTransaction(renew) : renew();
+        if (lease) {
+          if (refreshed) Object.assign(lease, refreshed);
+          else revoke();
+        }
       } catch (err) {
         log(`[runner] 心跳失败 ${run.id}: ${err.message}`);
       }
@@ -367,17 +375,9 @@ export function createRunner({
       // A quota reset has a known deadline. Return the publish and its existing run to the queue
       // together so a restart can pick it up without an account check or a new publish request.
       if (run.kind === "publish" && Number.isSafeInteger(error.retryAt)) {
-        const conn = db();
-        conn.exec("BEGIN IMMEDIATE");
-        try {
-          transitionPublish(run.target_id, "queued", { reason: WAITING_FOR_QUOTA_RESET });
-          conn.prepare("UPDATE run SET state='queued', lease_until=NULL, last_error=?, run_after=? WHERE id=?")
-            .run(message.slice(0, 500), error.retryAt, run.id);
-          conn.exec("COMMIT");
-        } catch (err) {
-          conn.exec("ROLLBACK");
-          throw err;
-        }
+        transitionPublish(run.target_id, "queued", { reason: WAITING_FOR_QUOTA_RESET });
+        db().prepare("UPDATE run SET state='queued', lease_until=NULL, last_error=?, run_after=? WHERE id=?")
+          .run(message.slice(0, 500), error.retryAt, run.id);
         log(`[runner] ⏸ ${run.kind} ${run.target_id} 等配额重置：${message}`);
         return;
       }
@@ -409,17 +409,34 @@ export function createRunner({
     if (!handler) {
       // 缺处理器是配置错误，不是瞬时故障：重试三次也一样，直接失败并告警。
       const message = `没有注册 ${run.kind} 处理器`;
-      db().prepare("UPDATE run SET state='failed', attempts=?, lease_until=NULL, last_error=? WHERE id=?").run(MAX_ATTEMPTS, message, run.id);
-      emit({ type: "run.failed", severity: "critical", payload: { runId: run.id, kind: run.kind, target: run.target_id, error: message }, dedupeKey: `run:${run.id}:failed` });
-      log(`[runner] ✗ ${run.kind}: ${message}`);
+      const fail = () => {
+        if (run.kind === "publish" && !ownsPublishLease(run, now())) return;
+        db().prepare("UPDATE run SET state='failed', attempts=?, lease_until=NULL, last_error=? WHERE id=?").run(MAX_ATTEMPTS, message, run.id);
+        emit({ type: "run.failed", severity: "critical", payload: { runId: run.id, kind: run.kind, target: run.target_id, error: message }, dedupeKey: `run:${run.id}:failed` });
+        log(`[runner] ✗ ${run.kind}: ${message}`);
+      };
+      if (run.kind === "publish") submissionTransaction(fail);
+      else fail();
       return;
     }
     const platform = run.kind === "publish" ? getPublishRow(run.target_id)?.platform : null;
     const tracked = INTERNATIONAL_SUBMISSION_PLATFORMS.includes(platform);
     const hasLedger = usesSubmissionLedger(platform);
-    const lease = hasLedger || run.egressPassId ? { ...run } : null;
-    const owned = () => Boolean(db().prepare(`SELECT 1 FROM run WHERE id=? AND state='running'
-      AND attempts=? AND heartbeat_at IS ? AND lease_until IS ?`).get(run.id, run.attempts, lease.heartbeat_at, lease.lease_until));
+    const lease = run.kind === "publish" ? { ...run } : null;
+    const ownership = lease && new AbortController();
+    const lost = lease && Promise.withResolvers();
+    const owned = () => !ownership.signal.aborted && ownsPublishLease(lease, now());
+    const entry = {
+      collecting: isCollection(run.kind),
+      owned: lease ? owned : null,
+      revoke() {
+        if (active.get(run.id) !== entry) return;
+        clearInterval(entry.beat);
+        active.delete(run.id);
+        ownership.abort(new AdapterError("timeout", "发布任务已被收回"));
+        lost.resolve();
+      },
+    };
     const finishRecorded = () => {
       if (!owned()) return;
       finish(run, null);
@@ -427,14 +444,13 @@ export function createRunner({
     };
     const finishOwned = (error) => {
       if (!lease) return finish(run, error);
-      // Quota deferral already owns a transaction and does not change the execution's attempt count.
-      if (ERROR_CODES[error?.code]?.countsAttempt === false && Number.isSafeInteger(error.retryAt) &&
-          (!hasLedger || !publishSubmissionLedger(platform).hasPublishClick(run.target_id))) {
-        if (owned()) finish(run, error);
-        return;
-      }
       submissionTransaction(() => {
         if (!owned()) return;
+        if (ERROR_CODES[error?.code]?.countsAttempt === false && Number.isSafeInteger(error.retryAt) &&
+            (!hasLedger || !publishSubmissionLedger(platform).hasPublishClick(run.target_id))) {
+          finish(run, error);
+          return;
+        }
         const publish = error && getPublishRow(run.target_id);
         if (hasLedger && publish && publishSubmissionLedger(platform).hasPublishClick(publish.id)) {
           if (publish.error_code === "result_unconfirmed") return finishRecorded();
@@ -459,7 +475,8 @@ export function createRunner({
     const passEnded = run.egressPassId && Object.assign(
       new AdapterError("timeout", "临时发布放行已失效，这条稿留在队列等待。"), { egressPassEnded: true },
     );
-    active.set(run.id, { beat: beat(run, tracked, lease), collecting: isCollection(run.kind) });
+    entry.beat = beat(run, tracked, lease, entry.revoke);
+    active.set(run.id, entry);
     try {
       let freshRouteCheck;
       const beforeSubmit = run.egressPassId && ((route) => {
@@ -480,7 +497,11 @@ export function createRunner({
           throw passEnded;
         }
       });
-      await handler(run, collectionBudget(run), lease ? { stillCurrent: owned, finishRecorded, beforeSubmit } : undefined);
+      const handling = handler(run, collectionBudget(run), lease
+        ? { stillCurrent: owned, finishRecorded, beforeSubmit, signal: ownership.signal }
+        : undefined);
+      if (lease) await Promise.race([handling, lost.promise]);
+      else await handling;
       finishOwned(null);
     } catch (err) {
       if (passEnded && err === passEnded) {
@@ -513,8 +534,8 @@ export function createRunner({
       }
       finishOwned(err);
     } finally {
-      clearInterval(active.get(run.id)?.beat);
-      active.delete(run.id);
+      clearInterval(entry.beat);
+      if (active.get(run.id) === entry) active.delete(run.id);
       if (isCollection(run.kind)) onCollectionFinished?.();
       if (passEnded) publishPassIds();
     }

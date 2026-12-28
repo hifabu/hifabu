@@ -1403,3 +1403,43 @@ test("ACC-acct-iso-08：抖音页面切到创作者中心首页后 loginStatus �
   assert.equal(closed, 1);
   assert.equal(sim.site.opened, 0);
 });
+
+for (const recorded of [false, true]) {
+  test(`ACC-pubowner-02 抖音在最后点击前重领（已登记：${recorded}）`, async () => {
+    const { adapter, sim, pub, acc } = setup();
+    let at = Date.now();
+    const reclaimed = Promise.withResolvers();
+    const handlers = buildHandlers([validateAdapter(adapter)]);
+    const reclaimer = createRunner({ now: () => at, handlers });
+    const open = sim.driver.openAccount;
+    sim.driver.openAccount = async (...args) => {
+      const tab = await open(...args);
+      const click = tab.click;
+      tab.click = async (point, options) => {
+        if (point.id !== "publish") return click(point, options);
+        if (recorded) {
+          options.beforePress();
+          assert.equal(db.isTransaction, false, "发鼠标事件前已释放 SQLite 写锁");
+          assert.equal(state.hasPublishClick(pub), true);
+        }
+        at = db.prepare("SELECT lease_until FROM run WHERE id=?").get(runId).lease_until;
+        await reclaimer.sweep();
+        reclaimed.resolve(recorded ? await reclaimer.tick() : reclaimer.claim()?.id);
+        // 有登记的场景模拟登记提交之后、鼠标事件发出前连接中断。
+        if (recorded) throw new Error("鼠标事件发送前连接断开");
+        return click(point, options);
+      };
+      return tab;
+    };
+    const runId = core.enqueue({ kind: "publish", targetType: "publish", targetId: pub, lane: acc });
+    const runner = createRunner({ now: () => at, handlers });
+    await runner.tick();
+    assert.equal(await reclaimed.promise, recorded ? 1 : runId);
+    assert.equal(state.hasPublishClick(pub), recorded);
+    assert.equal(sim.site.log.filter((line) => line === "click PUBLISH").length, 0);
+    if (recorded) {
+      assert.equal(sim.site.opened, 1);
+      assert.equal(rowOf(pub).error_code, "result_unconfirmed");
+    }
+  });
+}

@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { createContext, runInContext } from "node:vm";
-import { capturePublishOpen } from "../../core/test/fixtures/capture-publish-open.mjs";
+import { capturePublishOpen, loadAdapterWithPublishBrowser } from "../../core/test/fixtures/capture-publish-open.mjs";
 
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-xhs-"));
 
@@ -1082,7 +1082,8 @@ for (const scenario of ["auto", "retry", "existing", "unreadable", "uncertain-re
     if (timedOut) {
       const { account_id } = db().prepare("SELECT account_id FROM publish WHERE id = ?").get(publishId);
       queuePublish({ id: publishId, account_id }, { runAfter: Date.now() - 1 });
-      await createRunner({ handlers }).tick();
+      // Fast-forward the verification clock alone. The worker remains awake and owns its lease.
+      await createRunner({ handlers, now: actualNow }).tick();
       const runs = db().prepare("SELECT state FROM run WHERE target_id = ?").all(publishId);
       assert.deepEqual(runs.map(({ state }) => state), [before ? "failed" : "done"]);
     } else {
@@ -1172,5 +1173,63 @@ for (const submitted of [false, true]) {
     if (submitted) assert.deepEqual(await run, { state: "notify_pending", error: "result_unconfirmed" });
     else await assert.rejects(run, { code: "timeout" });
     assert.equal(signal.aborted, true);
+  });
+}
+
+for (const [scenario, previousClicks] of [["video", 0], ["image", 0], ["retry", 1]]) {
+  test(`ACC-pubowner-02/03 小红书 ${scenario} 点击前重领，旧任务退出后同账号新页面仍可用`, async (t) => {
+    const filename = scenario === "image" ? "picture.jpg" : "clip.mp4";
+    const publishId = fixture(join(imageDir(`owner-${scenario}`, [filename]), filename));
+    const { account_id: accountId } = db().prepare("SELECT account_id FROM publish WHERE id=?").get(publishId);
+    const runId = queuePublish({ id: publishId, account_id: accountId });
+    const fake = verificationPage({ scenario: previousClicks ? "retry" : "normal" });
+    let oldClosed = false;
+    let nextClosed = false;
+    const newTab = { async close() { nextClosed = true; }, async eval() { assert.equal(nextClosed, false); return "new page"; } };
+    fake.tab.close = async () => { oldClosed = true; };
+    const { adapter: tested, browser, openTab } = await loadAdapterWithPublishBrowser(
+      new URL("../src/index.mjs", import.meta.url), [fake.tab, newTab],
+    );
+    const actualNow = Date.now;
+    let offset = 0;
+    t.mock.method(Date, "now", () => actualNow() + offset);
+    let at = actualNow();
+    let oldAdapter;
+    const handlers = buildHandlers([{
+      platform: "xiaohongshu", publish: "web", collect: "none",
+      adapter: { publish(input) {
+        oldAdapter = tested.publish({
+          ...input,
+          openTab: (options) => options.background ? fake.openTab(options) : openTab(options),
+          onVerificationWait(remaining) {
+            input.onVerificationWait(remaining);
+            if (remaining == null) offset += 30e3;
+            else queueMicrotask(() => fake.scan());
+          },
+        });
+        return oldAdapter;
+      } },
+    }]);
+    const owner = createRunner({ handlers, now: () => at });
+    const reclaimer = createRunner({ handlers, now: () => at });
+    const click = fake.tab.clickInShadow;
+    let replacement;
+    fake.tab.clickInShadow = async (...args) => {
+      if (fake.clicks() === previousClicks) {
+        at = db().prepare("SELECT lease_until FROM run WHERE id=?").get(runId).lease_until;
+        await reclaimer.sweep();
+        replacement = reclaimer.claim();
+        await openTab({ accountId });
+        await owner.sweep();
+      }
+      return click(...args);
+    };
+    await owner.tick();
+    await assert.rejects(oldAdapter, /发布任务已被收回/);
+    assert.equal(replacement?.id, runId);
+    assert.equal(fake.clicks(), previousClicks);
+    assert.equal(browser.accountCloses, 0);
+    assert.equal(oldClosed, true);
+    assert.equal(await newTab.eval(), "new page");
   });
 }

@@ -14,7 +14,7 @@ process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-sph-"));
 
 const core = await import("../../core/src/index.mjs");
 const adapter = (await import("../src/index.mjs")).default;
-const { checkShortTitle, checkDescription, shipinhaoParams, planDraft } = await import("../src/copy.mjs");
+const { MIN_SHORT_TITLE, checkShortTitle, checkDescription, shipinhaoParams, planDraft } = await import("../src/copy.mjs");
 const { fillDraft, setPace, UPLOAD_TIMEOUT_MS, CREATE } = await import("../src/form.mjs");
 const { startQrLogin, qrLoginStatus, QR_SESSION_MS } = await import("../src/login.mjs");
 const { ChannelsMock, fakeTab, LIST_PATH } = await import("../fixtures/channels-mock.mjs");
@@ -37,7 +37,7 @@ before(() => core.migrate());
 test("ACC-nav-dialog-02 视频号把 onNote 原样传给 openAccount", async () => {
   const onNote = () => {};
   const options = await capturePublishOpen(new URL("../src/index.mjs", import.meta.url), {
-    publishId: "p_on_note", asset: VIDEO, copy: { title: "视频号测试" }, fillOptions: { accountId: "a_on_note" }, onNote,
+    publishId: "p_on_note", asset: VIDEO, copy: { title: "视频号测试标题" }, fillOptions: { accountId: "a_on_note" }, onNote,
   });
   assert.equal(options.onNote, onNote);
 });
@@ -233,7 +233,7 @@ test("ACC-cover-01 视频号封面编辑框打不开时仍可发表，最多尝�
 });
 
 test("ACC-cover-01 视频号使用版本封面，分比例指定时优先，文件缺失仍可发表", async () => {
-  const copy = { title: "视频号封面", body: "正文", metaJson: { cover: COVER34 } };
+  const copy = { title: "视频号封面标题", body: "正文", metaJson: { cover: COVER34 } };
   const preview = await adapter.publish({ publishId: "p_cover", asset: VIDEO, copy, dryRun: true });
   assert.deepEqual(preview.target.covers, { profile: COVER34, share: COVER34 });
   const custom = { ...copy, overridesJson: { shipinhao: { cover43: COVER43 } } };
@@ -285,6 +285,37 @@ test("ACC-shipinhao-02 短标题：16 字（含空格）、标点白名单；不
   assert.throws(() => checkShortTitle("  "), (e) => e.code === "asset_invalid");
 });
 
+test("ACC-shipinhao-pub-07 短标题最少 6 个字：确认前就拦下，区分单独填的和取自作品标题", () => {
+  assert.equal(MIN_SHORT_TITLE, 6);
+  assert.equal(checkShortTitle("一二三四五六"), "一二三四五六", "恰好 6 个字可以");
+  assert.equal(checkShortTitle("一二三四五六七八九十一二三四五六"), "一二三四五六七八九十一二三四五六", "恰好 16 个字可以");
+  assert.throws(() => checkShortTitle("一二三四五"), (e) =>
+    e.code === "asset_invalid"
+    && /少于 6 个字/.test(e.message) && /现在是 5 字/.test(e.message)
+    && /最少 6 个字/.test(e.message) && /补长.*再确认/.test(e.message)
+    && !/取自作品标题/.test(e.message));
+  assert.throws(() => checkShortTitle("一二三四五六七八九十一二三四五六七"), (e) => e.code === "asset_invalid" && /超过 16 字.*现在是 17 字/.test(e.message));
+  assert.throws(() => checkShortTitle("  一二三四五  "), (e) => e.code === "asset_invalid" && /少于 6 个字.*现在是 5 字/.test(e.message), "去掉首尾空格后算字数");
+  // 没单独填短标题、取自作品标题：提示可以在这条平台稿里另写一个短标题。
+  assert.throws(() => planDraft({ title: "五个字标题", body: "b" }), (e) =>
+    e.code === "asset_invalid"
+    && /取自作品标题/.test(e.message) && /少于 6 个字/.test(e.message)
+    && /现在是 5 字/.test(e.message) && /另写一个.*短标题/.test(e.message)
+    && /补长.*再确认/.test(e.message));
+  // 单独填的短标题：不说取自作品标题，提示补长后再确认。
+  assert.throws(() => planDraft({ title: "合规的作品标题", body: "b", overridesJson: JSON.stringify({ shipinhao: { shortTitle: "五个字标题" } }) }), (e) =>
+    e.code === "asset_invalid"
+    && /少于 6 个字/.test(e.message) && /现在是 5 字/.test(e.message)
+    && !/取自作品标题/.test(e.message) && /补长到最少 6 个字后再确认/.test(e.message));
+  // 不替人补字或改字。
+  const copy = { title: "五个字标题", body: "b" };
+  assert.throws(() => planDraft(copy), (e) => e.code === "asset_invalid");
+  assert.equal(copy.title, "五个字标题");
+  // preflight 在确认之前就拦下，不开浏览器。
+  assert.throws(() => adapter.preflight({ publishId: "p_x", copy: { title: "五个字标题", body: "b" } }), (e) => e.code === "asset_invalid" && /取自作品标题/.test(e.message));
+  assert.equal(planDraft({ title: "六个字的标题", body: "b" }).shortTitle, "六个字的标题");
+});
+
 test("ACC-shipinhao-02 描述：正文加话题最多 950 字，超了在确认前拦下；没有从 YouTube 文案推导，也没有「更多：」", () => {
   const d = checkDescription({ body: "正文", tags: ["汇率", "#理财"] });
   assert.equal(d, "正文\n\n#汇率 #理财");
@@ -294,9 +325,9 @@ test("ACC-shipinhao-02 描述：正文加话题最多 950 字，超了在确认�
   assert.equal(checkDescription({ body: "", title: "只有标题" }), "只有标题");
   assert.ok(!/更多：/.test(d));
   // 短标题没写：标题本身合规才能当短标题，否则要人写。
-  assert.equal(planDraft({ title: "短标题", body: "b" }).shortTitle, "短标题");
+  assert.equal(planDraft({ title: "三分钟看懂汇率", body: "b" }).shortTitle, "三分钟看懂汇率");
   assert.throws(() => planDraft({ title: "这是一个远远超过十六个字的很长很长的作品标题啊", body: "b" }), (e) => e.code === "asset_invalid");
-  assert.equal(planDraft({ title: "很长很长很长很长很长很长很长很长很长很长很长很长标题", body: "b", overridesJson: JSON.stringify({ shipinhao: { shortTitle: "短一点" } }) }).shortTitle, "短一点");
+  assert.equal(planDraft({ title: "很长很长很长很长很长很长很长很长很长很长很长很长标题", body: "b", overridesJson: JSON.stringify({ shipinhao: { shortTitle: "短一点也可以" } }) }).shortTitle, "短一点也可以");
 });
 
 test("ACC-shipinhao-02 填完逐项回读：描述被编辑器吞字、位置没选对，抛 flaky_ui 并留截图，不点发表", async () => {
@@ -311,7 +342,7 @@ test("ACC-shipinhao-02 填完逐项回读：描述被编辑器吞字、位置没
   db().prepare("INSERT INTO publish (id,work_id,account_id,mode,visibility,state,created_at,updated_at) VALUES (?,?,?,'draft','public','draft_running',?,?)").run(`p${k}`, `w${k}`, `a${k}`, k, k);
   const bad = new ChannelsMock({ eatDescription: true });
   await assert.rejects(
-    adapter.publish({ publishId: `p${k}`, asset: VIDEO, copy: { title: "回读", body: "正文", tags: [] }, tab: fakeTab(bad), fillOptions: { listTimeoutMs: 50 } }),
+    adapter.publish({ publishId: `p${k}`, asset: VIDEO, copy: { title: "回读测试标题", body: "正文", tags: [] }, tab: fakeTab(bad), fillOptions: { listTimeoutMs: 50 } }),
     (e) => e.code === "flaky_ui" && /页面截图：/.test(e.message) && e.evidence && !e.message.includes("channels-error.png"),
   );
 });
@@ -373,8 +404,8 @@ test("ACC-shipinhao-pub-03 找不到可用发表按钮时不记账，可以重�
 });
 
 test("ACC-shipinhao-02 preflight：短标题不合规在确认之前就抛 asset_invalid，不开浏览器", () => {
-  assert.throws(() => adapter.preflight({ publishId: "p_x", copy: { title: "短", body: "b", overridesJson: JSON.stringify({ shipinhao: { shortTitle: "这个短标题其实有一点点长超过了十六个字" } }) } }), (e) => e.code === "asset_invalid");
-  assert.equal(adapter.preflight({ publishId: "p_x", copy: { title: "短", body: "b" } }).shortTitle, "短");
+  assert.throws(() => adapter.preflight({ publishId: "p_x", copy: { title: "合规的作品标题", body: "b", overridesJson: JSON.stringify({ shipinhao: { shortTitle: "这个短标题其实有一点点长超过了十六个字" } }) } }), (e) => e.code === "asset_invalid");
+  assert.equal(adapter.preflight({ publishId: "p_x", copy: { title: "合规的作品标题", body: "b" } }).shortTitle, "合规的作品标题");
 });
 
 // ---------------------------------------------------------------- ACC-shipinhao-03 登录检查

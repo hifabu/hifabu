@@ -85,7 +85,7 @@ test("ACC-partial-01 视频号预检失败写在行上，三条里确认两条�
   ]);
   assert.throws(() => handlers["publish.approve"]({ cutId: f.cutId }), (e) =>
     e.code === "publish_blocked" && e.blocked.length === 1 && /视频号：短标题.*这次没有确认任何一条/.test(e.message));
-  handlers["publish.edit"]({ publishId: bad, title: "短题", body: "长".repeat(951) });
+  handlers["publish.edit"]({ publishId: bad, title: "合规的短标题", body: "长".repeat(951) });
   assert.deepEqual(cut().publishes.find((p) => p.id === bad).blockers.map((b) => b.field), ["body"]);
   handlers["publish.edit"]({ publishId: bad, body: "短正文" });
   assert.deepEqual(cut().publishes.find((p) => p.id === bad).blockers, []);

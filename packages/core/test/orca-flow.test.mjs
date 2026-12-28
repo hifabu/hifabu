@@ -402,9 +402,9 @@ function fakeIo(text, agent = "antigravity") {
   };
 }
 
-test("route-02：Codex worker 屏幕出现用量上限 → 写 codex-exhausted、停掉、同一轮在原 worktree 改派 Neon", () => {
+test("route-02：Codex worker 屏幕出现用量上限 → 写 codex-exhausted、停掉、同一轮在原 worktree 改派 DeepSeek", () => {
   const dir = mkdtempSync(join(tmpdir(), "flow-route-"));
-  const { io, calls } = fakeIo(`x\n${LIMIT}`);
+  const { io, calls } = fakeIo(`x\n${LIMIT}`, "opencode");
   const out = rerouteExhaustedCodex(fakeState(), { runId: "r" }, { stateDir: dir, io });
   assert.deepEqual(out.map((o) => [o.issue, o.kind, o.dispatchId]), [[99999, "impl", "d2"]]);
   const body = readFileSync(join(dir, "codex-exhausted"), "utf8").trim();
@@ -412,9 +412,9 @@ test("route-02：Codex worker 屏幕出现用量上限 → 写 codex-exhausted�
   assert.equal(text, "2099-11-25 03:41:00");
   assert.ok(Number(ts) > Date.now() / 1000);
   assert.deepEqual(calls.map((c) => c[0]), ["stop", "choose", "task", "start"]);
-  assert.deepEqual(calls[3], ["start", { worktreeId: "repo::/wt/issue-99999" }, "antigravity"]);
-  assert.match(calls[2][1], /^vk#99999 实现 neon$/);
-  assert.match(calls[2][2], /原任务书[\s\S]*本次改派 Neon[\s\S]*已有它的提交/);
+  assert.deepEqual(calls[3], ["start", { worktreeId: "repo::/wt/issue-99999" }, "opencode"]);
+  assert.match(calls[2][1], /^vk#99999 实现 deepseek$/);
+  assert.match(calls[2][2], /原任务书[\s\S]*本次改派 DeepSeek[\s\S]*已有它的提交/);
   assert.equal(codexCooldown(dir)?.text, "2099-11-25 03:41:00");
 });
 
@@ -432,7 +432,7 @@ test("route-02：只有 Tip 提示行、worker 不是 Codex、已结算 worker�
   assert.equal(existsSync(join(dir, "codex-exhausted")), false);
 });
 
-test("route-02：返工 worker 在 Neon 不可用时改派 DeepSeek（保留轮次）；dry-run 只记日志不动手", () => {
+test("route-02：返工 worker 改派 DeepSeek（保留轮次）；dry-run 只记日志不动手", () => {
   const dir = mkdtempSync(join(tmpdir(), "flow-route-"));
   let { io, calls } = fakeIo(LIMIT, "opencode");
   rerouteExhaustedCodex(fakeState("codex", { title: "vk#99999 返工 r1" }), { runId: "r" }, { stateDir: dir, io });
@@ -453,7 +453,9 @@ test("route-02：冷却期内派新单走 Neon，到点恢复 Codex（chooseChan
   exe("codex", 'echo "Logged in"; exit 0');
   exe("agy", "exit 0");
   const saved = { ...process.env };
-  Object.assign(process.env, { PATH: `${join(dir, "bin")}:/usr/bin:/bin:${process.env.PATH}`, STATE_DIR: dir, CLAUDE_PROBE: "0" });
+  Object.assign(process.env, { PATH: `${join(dir, "bin")}:/usr/bin:/bin`, HOME: dir, STATE_DIR: dir, CLAUDE_PROBE: "0",
+    CODEX_BIN: "codex", AGY_BIN: "agy", IMPL_CHANNEL: "", IMPL_MODEL: "",
+    ARKCLI_CODING_PLAN_API_KEY: "", QWEN_TOKEN_PLAN_CN_API_KEY: "" });
   try {
     writeFileSync(join(dir, "codex-exhausted"), `${Math.floor(Date.now() / 1000) + 3600}\t2099-01-01 00:00:00\n`);
     assert.equal(chooseChannel("engineer", []).agent, "antigravity");
@@ -836,13 +838,13 @@ esac
     async voidFail(issue) {
       return this.agentctl(["void", "--issue", String(issue), "--reason", "验收账号离线"]);
     },
-    async tick({ expectError } = {}) {
+    async tick({ expectError, dryRun = false } = {}) {
       let code = 0;
       const views = Object.fromEntries(pulls.map(({ number, head }) => [number, {
         headRefName: head.ref, headRefOid: head.sha, ...prViews[number],
       }]));
       const tickEnv = { ...env, FIXTURE_PR_VIEWS: JSON.stringify(views), FIXTURE_NOTE_PAGES: JSON.stringify(notePages) };
-      const { stdout, stderr } = await promisify(execFile)(process.execPath, [flowScript, "tick", "--json"], { env: tickEnv, timeout: 45_000 }).catch((err) => {
+      const { stdout, stderr } = await promisify(execFile)(process.execPath, [flowScript, "tick", "--json", ...(dryRun ? ["--dry-run"] : [])], { env: tickEnv, timeout: 45_000 }).catch((err) => {
         code = err.code;
         return err;
       });
@@ -1145,7 +1147,7 @@ test("route-08(b)(d)：返工和验收按最近一次交活模型选路，包括
     [540, "codex", "id:repo::/wt/issue-540"],
   ]);
   assert.match(result.log, /#540 round 2.*上一轮用 Neon → 换 Codex/);
-  assert.match(result.log, /#541.*验收改用 Neon/);
+  assert.match(result.log, /#541.*实现方使用 Codex.*验收改用 Neon/);
 });
 
 test("route-08(c)：Codex 在验收中耗尽时仍在原 head 改派，避开实际交活的 Neon", { skip: posixOnly }, async (t) => {
@@ -1226,8 +1228,8 @@ test("ACC-harness-route-09：千问两种额度报错都改派，无法解析恢
   assert.ok(Number(until) >= start + 3600 && Number(until) <= Math.floor(Date.now() / 1000) + 3600, until);
   assert.equal(existsSync(join(runner.dir, "volc-exhausted")), false);
   assert.deepEqual(result.stops, cases.map(({ id }) => id));
-  assert.deepEqual(result.starts.map(({ issue, agent }) => [issue, agent]), [[550, "antigravity"], [551, "antigravity"]]);
-  assert.match(result.log, /DeepSeek（千问） 额度用完.*#551 改派 Neon/);
+  assert.deepEqual(result.starts.map(({ issue, agent }) => [issue, agent]), [[550, "codex"], [551, "codex"]]);
+  assert.match(result.log, /DeepSeek（千问） 额度用完.*#551 改派 Codex/);
 });
 
 test("ACC-harness-route-09：DeepSeek 实现先试备用通道，备用也在冷却时改派 Codex", { skip: posixOnly }, async (t) => {
@@ -1255,6 +1257,29 @@ test("ACC-harness-route-09：DeepSeek 实现先试备用通道，备用也在冷
   assert.deepEqual(rerouted.starts.map(({ agent, worktree }) => [agent, worktree]),
     [["codex", `id:repo::/wt/issue-${issue}`]]);
   assert.equal(existsSync(join(fallback.dir, "deepseek-probes")), false);
+});
+
+test("ACC-harness-route-12(d)：空跑列出各通道的改派顺序，不停工、不写冷却", { skip: posixOnly }, async (t) => {
+  const cases = [
+    [552, "impl", "codex", LIMIT, "DeepSeek → Neon"],
+    [553, "impl", "antigravity", "Individual quota reached. Resets in 1h", "Codex → DeepSeek"],
+    [554, "impl", "opencode", "Error: quota exceeded", "备用 DeepSeek → Codex → Neon"],
+    [555, "accept", "opencode", "Error: quota exceeded", "Codex → Neon"],
+  ];
+  const runner = await offlineTick(t, {
+    issues: cases.map(([issue, kind]) => boardIssue(issue, kind === "accept" ? "review" : "doing")),
+    tasks: cases.map(([issue, kind]) => task(String(issue), taskTitle(kind, issue, kind === "accept" ? "aaaaaaa" : ""))),
+    workers: cases.map(([issue, , agent, notice]) => neonWorker(`d-${issue}`, String(issue), issue, [notice], agent)),
+  });
+  const result = await runner.tick({ dryRun: true });
+  assert.deepEqual(result.stops, []);
+  assert.deepEqual(result.starts, []);
+  for (const [issue, , , , order] of cases) {
+    assert.match(result.log, new RegExp(`\\[dry-run\\].*#${issue} 将尝试改派 ${order}$`, "m"));
+  }
+  for (const channel of ["codex", "neon", "volc"]) {
+    assert.equal(existsSync(join(runner.dir, `${channel}-exhausted`)), false);
+  }
 });
 
 test("route-08(c)：两个通道同轮用完时直接兜底，验收没有独立模型则本轮停派", { skip: posixOnly }, async (t) => {
@@ -1448,7 +1473,7 @@ test("ACC-flowops-02：只改派超过 15 分钟无改动、提交或 heartbeat 
   ]);
 });
 
-test("route-06：已结算的 Codex 实现和 Neon 返工同轮复用原 worktree，Codex 两次失败后本轮新单走 Neon", { skip: posixOnly }, async (t) => {
+test("route-06：已结算的 Codex 实现和 Neon 返工同轮复用原 worktree，Codex 两次失败后本轮新单走 DeepSeek", { skip: posixOnly }, async (t) => {
   const runner = await offlineTick(t, {
     issues: [boardIssue(406, "doing", "bin/orca-flow.mjs"), boardIssue(407, "doing", "bin/worker-channel.sh"), boardIssue(408, "ready", "README.md")],
     pulls: [{ number: 500, body: "Closes #407", head: { sha: testHead, ref: "issue-407" } }],
@@ -1463,14 +1488,14 @@ test("route-06：已结算的 Codex 实现和 Neon 返工同轮复用原 worktre
   const result = await runner.tick();
   assert.equal(result.code, 0);
   assert.deepEqual(result.starts.map(({ issue, taskId, agent, model, retryOf, worktree }) => [issue, taskId, agent, model, retryOf, worktree]), [
-    [406, "impl", "antigravity", "gemini-4-neon-high", "d2", "id:repo::/wt/issue-406"],
+    [406, "impl", "opencode", null, "d2", "id:repo::/wt/issue-406"],
     [407, "rework", "opencode", null, "r1", "id:repo::/wt/issue-407"],
-    [408, "new-task-2", "antigravity", "gemini-4-neon-high", null, "new-child"],
+    [408, "new-task-2", "opencode", null, null, "new-child"],
   ]);
   assert.deepEqual(result.report.dispatched.map(({ issue, kind, rerouted }) => [issue, kind, rerouted]), [
     [406, "impl", true], [407, "rework", true], [408, "impl", undefined],
   ]);
-  assert.match(result.log, /#406 Codex 启动失败（Agent startup blocked: agent-update-prompt）→ 改派 Neon/);
+  assert.match(result.log, /#406 Codex 启动失败（Agent startup blocked: agent-update-prompt）→ 改派 DeepSeek/);
   assert.match(result.log, /#407 Neon 启动失败（Agent startup blocked: agent-update-prompt）→ 改派 DeepSeek/);
   assert.ok(result.workers.filter((w) => ["d2", "r1"].includes(w.dispatchId)).every((w) => w.terminalState === "released"));
   assert.deepEqual(runner.labelChanges, [[408, "s:doing"]]);
@@ -1485,14 +1510,14 @@ test("route-06：worker-start 当场失败便原地改派，三个通道均启�
   const { starts, log, code, report } = await runner.tick();
   assert.deepEqual(starts.map(({ issue, agent, retryOf, worktree }) => [issue, agent, retryOf, worktree]), [
     [406, "codex", null, "new-child"],
-    [406, "antigravity", "start-1", "id:repo::/wt/issue-406"],
-    [406, "opencode", "start-2", "id:repo::/wt/issue-406"],
+    [406, "opencode", "start-1", "id:repo::/wt/issue-406"],
+    [406, "antigravity", "start-2", "id:repo::/wt/issue-406"],
     [407, "codex", null, "new-child"],
   ]);
   assert.deepEqual(runner.labelChanges, [[406, "s:doing"], [407, "s:doing"], [406, "s:ready"]]);
   assert.equal(code, 10);
   assert.deepEqual(report.needsCoordinator.map(({ issue }) => issue), [406]);
-  assert.match(log, /⚠ 需要协调器：没有可用的非 Claude 通道.*#406：DeepSeek 启动失败（Agent startup blocked: agent-update-prompt），退回 s:ready/);
+  assert.match(log, /⚠ 需要协调器：没有可用的非 Claude 通道.*#406：Neon 启动失败（Agent startup blocked: agent-update-prompt），退回 s:ready/);
 });
 
 test("ACC-harness-route-09：派工或改派无候选，保持验收队列并恢复实现与返工队列", { skip: posixOnly }, async (t) => {

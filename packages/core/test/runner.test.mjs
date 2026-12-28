@@ -303,6 +303,13 @@ function queuedPublish(accountId = "a1") {
 test("ACC-bigupload-01/02 B 站上传逾 30 分钟仍续租，停止心跳后回收，迟到的失败保留账本", async (t) => {
   const minute = 60e3;
   t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: Date.now() });
+  // The real handler checks for a configured CLI before calling the stub adapter.
+  const previousBin = process.env.HIFABU_BILIUP_BIN;
+  process.env.HIFABU_BILIUP_BIN = process.execPath;
+  t.after(() => {
+    if (previousBin === undefined) delete process.env.HIFABU_BILIUP_BIN;
+    else process.env.HIFABU_BILIUP_BIN = previousBin;
+  });
   const { id, runId } = queuedPublish("a2");
   attachVersion(db(), id);
   const ready = Promise.withResolvers();
@@ -325,7 +332,10 @@ test("ACC-bigupload-01/02 B 站上传逾 30 分钟仍续租，停止心跳后回
   const owner = createRunner({ handlers });
   const other = createRunner({ handlers });
   const publishing = owner.tick();
-  const { input, reservation } = await ready.promise;
+  const { input, reservation } = await Promise.race([
+    ready.promise,
+    publishing.then(() => assert.fail(`上传尚未开始，队列已返回：${runRow(runId).last_error}`)),
+  ]);
   const initialLease = runRow(runId).lease_until;
   for (let elapsed = 2; elapsed <= 32; elapsed += 2) {
     t.mock.timers.tick(2 * minute);

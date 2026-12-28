@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { isIP } from "node:net";
+import { supportedDeliveryFeatures } from "../../relay/src/delivery-v1.mjs";
 
 export const isInboxHash = (hash) => typeof hash === "string" && /^[0-9a-f]{64}$/.test(hash);
 
@@ -59,11 +60,12 @@ export function projectInboxGroupSnapshot(snapshot, { deviceId, name }, invalid)
   if (!Number.isSafeInteger(snapshot.reportedAt) || snapshot.reportedAt <= 0 || !Array.isArray(snapshot.groups)) {
     throw invalid();
   }
-  const features = ["cut-targets", "cut-covers", "copy-overlimit", "publish-times", "direct-inbox"];
+  const features = supportedDeliveryFeatures(snapshot.features);
+  if (Array.isArray(snapshot.features) && snapshot.features.includes("direct-inbox")) features.push("direct-inbox");
   return {
     device: { id: deviceId, name },
     reportedAt: snapshot.reportedAt,
-    ...(Array.isArray(snapshot.features) && { features: features.filter((feature) => snapshot.features.includes(feature)) }),
+    ...(Array.isArray(snapshot.features) && { features }),
     groups: snapshot.groups.map((group) => {
       if (!Array.isArray(group?.accounts)) throw invalid();
       return {

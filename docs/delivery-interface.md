@@ -9,12 +9,12 @@
 | `schema` | 固定为 `hifabu.delivery/1`。 |
 | `work.key` | `<项目 id>/<期标识>`。项目 id 随项目约定保存，期标识在项目内保持稳定。 |
 | `work.title`、`work.language` | 作品标题和可选的语言标记。省略语言时使用发布机的默认标记。 |
-| `cuts[]` | 至少一支成片。每支有 `video`，可附 `cover`、`covers` 和 `copy`。新清单有多支成片时，各自的 `title` 必须填写且互不相同，复交时按标题识别同一支。单支成片省略标题时使用作品标题。 |
+| `cuts[]` | 至少一支成片。每支有 `video`，可附 `cover`、`covers`、`tiktokApiVideo` 和 `copy`。新清单有多支成片时，各自的 `title` 必须填写且互不相同，复交时按标题识别同一支。单支成片省略标题时使用作品标题。 |
 | `cuts[].language` | 可选的成片语言，省略时沿用 `work.language` 或发布机的默认语言。 |
 | `cuts[].platforms` | 可选的发布平台列表，至少一项，不能重复。取值为 `bilibili`、`douyin`、`shipinhao`、`tiktok`、`xiaohongshu`、`youtube`。填写时对这支成片覆盖发布方案，在目标组的这些平台下为账号生成待确认稿。省略时沿用账号组的发布方案。 |
 | `cuts[].video`、`cuts[].cover` | 每个文件包含 `name`、`sha256`、`size`，分别为文件名、64 位十六进制 SHA-256 和正整数文件字节数。 |
 | `cuts[].covers` | 可选对象，至少一项。键为 `3:4`、`4:3`、`9:16`、`16:9` 或 `1:1`，值为与 `video` 同格式的文件对象。可同时提供 `cover` 作为通用封面。 |
-| `cuts[].tiktokApiVideo` | 可选，待实现（#1390）。给走 TikTok 官方接口的账号用的视频副本，第一帧就是封面。包含 `file`（与 `video` 同格式）、`firstFrameCover: true`、`sourceSha256` 和 `coverSha256`（原片和所用封面的摘要）。原 `video` 不变，其他平台仍用原片。 |
+| `cuts[].tiktokApiVideo` | 可选。给走 TikTok 官方接口的账号用的视频副本，第一帧就是封面。包含 `file`（与 `video` 同格式）、`firstFrameCover: true`、`sourceSha256` 和 `coverSha256`（原片和所用封面的摘要）。两项摘要须分别匹配同一支成片的 `video.sha256` 和 `cover` 或 `covers` 中的一张封面，否则拒收。原 `video` 不变，其他平台仍用原片。 |
 | `cuts[].copy` | `default` 是通用文案。`bilibili`、`douyin`、`shipinhao`、`tiktok`、`xiaohongshu`、`youtube` 是平台覆盖，只写要替换的 `title`、`body` 或 `tags`。 |
 | `target.group` | 发布机上的账号组名，必填。 |
 | `from.client`、`from.device` | 客户端标识必填，制作机的公开设备标识可省略。 |
@@ -28,7 +28,7 @@
   "cuts": [
     {
       "title": "中文竖屏",
-      "platforms": ["xiaohongshu", "douyin", "shipinhao"],
+      "platforms": ["xiaohongshu", "douyin", "shipinhao", "tiktok"],
       "video": {
         "name": "17_AI算法简史_v3.mp4",
         "sha256": "cf5664a86426afa42799efd6c0e8b2e9df0ef34c9024dc89e132032872edf938",
@@ -50,6 +50,16 @@
           "sha256": "5d41402abc4b2a76b9719d911017c592d92b1e2ac0954e9a3c64d6de9974ed51",
           "size": 631072
         }
+      },
+      "tiktokApiVideo": {
+        "file": {
+          "name": "17_tiktok.mp4",
+          "sha256": "a2b198309288d7108d569814c4d161cd96a2293e1bff1337f53acbeb5ba423c7",
+          "size": 105152512
+        },
+        "firstFrameCover": true,
+        "sourceSha256": "cf5664a86426afa42799efd6c0e8b2e9df0ef34c9024dc89e132032872edf938",
+        "coverSha256": "5d41402abc4b2a76b9719d911017c592d92b1e2ac0954e9a3c64d6de9974ed51"
       },
       "copy": {
         "default": { "title": "AI 算法简史", "body": "从感知机讲起。", "tags": ["AI", "算法"] },
@@ -98,8 +108,10 @@
 - 平台稿优先使用单独指定的封面，然后找对应比例，其次使用通用 `cover`，最后使用平台默认封面。`cover_missing_ratio`、`cover_unsupported`、`cover_too_large`、`cover_too_small` 按比例写入预览和交付回报的 `problems`。这些提醒带 `blocksConfirm: false`，并说明发布机将使用的封面。
 - 清单各层都禁止本机路径。以 `/`、`\`、`~` 或盘符开头，以及含 `..` 的字符串，会在中转和发布机被拒收，错误码为 `local_path_in_manifest`。`work.key` 中的单个 `/` 是项目与期标识的分隔符。文件 `name` 只写文件名。
 - 中转把 v1 清单原样保存在现有投递对象的 `manifest` 字段。`group` 要与 `target.group` 一致，`blobs` 只登记清单引用的文件身份。发布机验证后，在接口边界将 `video` 映射为 `versions[].asset` 的本地素材路径，并继续走现有的作品入库和平台稿生成流程。
+- `tiktokApiVideo.file` 和其余素材一样登记、去重和校验。发布机把副本登记到同一个语言版本的元数据中，供 TikTok 官方接口稿预览、选帧和发布。确认会冻结当时选用的文件。复交省略副本时，待确认稿改用原片。已选帧按实际发出的视频内容校验。
 - 同一中转账号再次交相同的 `work.key` 会更新作品。未发的平台稿跟随新的成片、封面和文案，同时保留人工编辑和原有排期。已发的平台稿沿用发布时的素材和文案，回报里会列出保留的稿件。不同项目、不同期或不同中转账号独立匹配。
 - 复交时明确指定或修改去向，待确认稿按新的去向增删。已确认排期和已发稿保留原内容与状态。回报按成片列出平台稿的变化。
+- 整部作品从发布机删除后，发布机清理该作品已收下且未被其他素材或投递引用的首帧封面副本，包括复交的旧副本。原片和封面保留。
 - 插件 0.1.0 的清单没有 `schema`，仍按原有 `source` 路径匹配。旧记录无需迁移。
 
 ## 交付回报的账号字段
@@ -113,6 +125,8 @@
 支持逐支指定语言或平台的发布机同时声明 `features: ["cut-targets"]`，中转通过 `GET /v1/ping` 的 `features` 和账号组快照转达。中转自身的能力由 `relay.features` 声明。清单使用成片级语言或平台时，制作机先检查中转的能力（缺失时报 `service_outdated`），再检查发布机的能力（缺失时报 `publisher_outdated`）。预览逐支检查要去的平台。显式平台在目标组中没有账号时，预览和正式交付都在上传前报 `platform_not_in_group`。旧清单不需要这项能力。
 
 多封面由中转和发布机共同声明 `cut-covers`，可与 `cut-targets` 并存。使用 `covers` 的清单在上传前检查两端的功能。中转缺少声明时报 `service_outdated`，发布机缺少声明时报 `publisher_outdated`。未声明 `cut-covers` 的发布机仍可领取旧清单。
+
+首帧封面副本要求收件服务的 `relay.features` 和发布机的 `features` 都声明 `tiktok-api-video`。任一端缺少声明时，制作机继续交付原片清单。携带副本的清单只分发给声明支持的发布机。
 
 首帧封面的视频副本由收件服务和发布机共同声明 `tiktok-api-video`（待实现，#1390）。缺任何一边时，制作机只交原片，不报错。
 

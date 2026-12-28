@@ -24,6 +24,7 @@ export const coverPlatformLabel = (platform) => platform === "tiktok-api" ? "Tik
 
 export const validCoverTimestamp = (ms) => Number.isInteger(ms) && ms >= 0 && ms <= 0x7fffffff && ms % 100 === 0;
 
+export const TIKTOK_FIRST_FRAME_COVER = "第一帧就是你的封面";
 export const TIKTOK_FRAME_DEFAULT = "TikTok 官方接口不能传封面图，只能选视频里的一帧。没选，发布时用第一帧";
 
 export function coverSlots(platform, capability) {
@@ -41,7 +42,7 @@ function fileInfo(path) {
 }
 
 /** Resolve the cards, the adapter's file paths, and delivery notices from the same choices. */
-export function selectCovers({ platform, capability = { slots: BUILTIN_COVER_SLOTS[platform] ?? [] }, meta: rawMeta, overrides: rawOverrides }) {
+export function selectCovers({ platform, capability = { slots: BUILTIN_COVER_SLOTS[platform] ?? [] }, meta: rawMeta, overrides: rawOverrides, firstFrameCover = false }) {
   const meta = asObject(rawMeta);
   const overrides = asObject(rawOverrides);
   if (platform === "tiktok-api") {
@@ -49,12 +50,12 @@ export function selectCovers({ platform, capability = { slots: BUILTIN_COVER_SLO
     const ms = coverFrame?.timestampMs;
     const choice = validCoverTimestamp(ms) && ms > 0
       ? { source: "video_frame", timestampMs: ms }
-      : { source: "platform_default", reason: coverFrameReason?.message ?? TIKTOK_FRAME_DEFAULT };
-    const problems = Object.keys(asObject(meta.covers)).map((slot) => ({
+      : { source: "platform_default", reason: coverFrameReason?.message ?? (firstFrameCover ? TIKTOK_FIRST_FRAME_COVER : TIKTOK_FRAME_DEFAULT) };
+    const problems = (firstFrameCover ? [] : Object.keys(asObject(meta.covers))).map((slot) => ({
       slot, code: "cover_unsupported", blocksConfirm: false,
       message: `TikTok 官方接口不能传封面图，交的 ${slot} 封面用不上，只能从视频里选一帧`,
     }));
-    return { choices: [{ slot: null, ...choice }], problems, hasRatioCovers: false };
+    return { choices: [{ slot: null, ...choice, ...(firstFrameCover && { firstFrameCover: true }) }], problems, hasRatioCovers: false };
   }
   const platformFields = { ...meta[platform], ...overrides[platform] };
   const slots = coverSlots(platform, capability);

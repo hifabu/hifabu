@@ -312,12 +312,13 @@ window.VKPanel = function createPanel(state) {
   };
   const frameChoice = (p) => p.covers?.find((c) => c.slot === null) ?? p.cover;
   const frameTimestamp = (p) => frameChoice(p)?.timestampMs ?? 0;
-  const frameLabel = (ms) => ms ? frameTime(ms) : "第一帧";
+  const firstFrameCoverLabel = "第一帧就是你的封面";
+  const frameLabel = (ms, firstFrameCover = false) => ms ? frameTime(ms) : firstFrameCover ? firstFrameCoverLabel : "第一帧";
   const frameThumb = (p, height) => `<video src="${esc(p.coverFrameVideoUrl)}#t=${frameTimestamp(p) / 1000}" muted playsinline preload="auto" tabindex="-1" aria-hidden="true" height="${height}" data-frame-thumb></video>`;
   const detCover = (p) => {
     if (p.platform === "tiktok-api" && p.coverFrameVideoUrl) {
       const timestampMs = frameTimestamp(p);
-      const source = timestampMs ? `视频里的一帧 · ${frameTime(timestampMs)}` : "平台默认 · 第一帧";
+      const source = timestampMs ? `视频里的一帧 · ${frameTime(timestampMs)}` : frameChoice(p)?.firstFrameCover ? firstFrameCoverLabel : "平台默认 · 第一帧";
       return `<div class="dl"><span class="k">封面</span><div class="bd cvdet">${frameThumb(p, 64)}<span class="cvsrc">${source}</span></div></div>`;
     }
     // 一支成片有多张封面时，每个 slot 一项（ACC-covers-07）；老服务只给 cover 就按一张写。
@@ -516,8 +517,9 @@ window.VKPanel = function createPanel(state) {
     const failed = (cut.publishes ?? []).filter((p) => p.coverWarning?.message)
       .map((p) => `<div class="cvbad" role="alert">${esc(coverName(p))} ${esc(p.coverWarning.message)}</div>`).join("");
     const fallback = !thumbs && (!tiktok.length || live.length) ? '<div class="cvln">各平台用自己的默认封面（通常是视频里的一帧）</div>' : "";
-    const frameNotes = tiktok.length ? `<div class="cvln">TikTok 官方接口不能传封面图，只能选视频里的一帧。${tiktok.some((p) => !frameTimestamp(p)) ? "没选，发布时用第一帧。" : ""}</div>` +
-      '<div class="sub">只有点 Post 直接发布时才会使用这一帧。</div>' : "";
+    const standardTikTok = tiktok.filter((p) => !frameChoice(p)?.firstFrameCover);
+    const frameNotes = (standardTikTok.length ? `<div class="cvln">TikTok 官方接口不能传封面图，只能选视频里的一帧。${standardTikTok.some((p) => !frameTimestamp(p)) ? "没选，发布时用第一帧。" : ""}</div>` : "") +
+      (tiktok.some((p) => !frameChoice(p)?.firstFrameCover || frameTimestamp(p)) ? '<div class="sub">只有点 Post 直接发布时才会使用这一帧。</div>' : "");
     const row = `<div class="cvrow cvmulti" data-cover-row><div class="cvfigs">${thumbs}${first}${tiktok.map(frameCard).join("")}</div><div class="cvtx"><b>${head}</b>${lines || fallback}${frameNotes}${failed}</div></div>`;
     return tiktok.length ? `<div data-tiktok-cover-area>${row}</div>` : row;
   }
@@ -565,20 +567,24 @@ window.VKPanel = function createPanel(state) {
     const who = p.accountName || p.handle || "TikTok";
     const choice = frameChoice(p);
     const reason = frameFallbackReason(choice);
-    return `<figure class="cvfig tk-frame-card" data-tk-frame="${esc(p.id)}" data-label="${esc(who)}" data-src="${esc(p.coverFrameVideoUrl)}" data-ms="${frameTimestamp(p)}">` +
-      `<span class="cvthumb frame">${frameThumb(p, 96)}</span><figcaption><b>TikTok · ${esc(who)}</b><span data-frame-label>${frameLabel(frameTimestamp(p))}</span></figcaption>` +
+    return `<figure class="cvfig tk-frame-card" data-tk-frame="${esc(p.id)}" data-label="${esc(who)}" data-src="${esc(p.coverFrameVideoUrl)}" data-ms="${frameTimestamp(p)}"${choice?.firstFrameCover ? " data-first-frame-cover" : ""}>` +
+      `<span class="cvthumb frame">${frameThumb(p, 96)}</span><figcaption><b>TikTok · ${esc(who)}</b><span data-frame-label>${frameCoverLabel(p)}</span></figcaption>` +
       (p.coverFrameEditable && (!TK.pubs.get(p.id)?.live || reconfirmReason(p)) ? `<button class="btn" type="button" data-frame-open aria-expanded="false" aria-label="给 ${esc(who)} 换一帧">换一帧</button>` : "") +
       `<span class="cvbad" data-frame-reason role="status"${reason ? "" : " hidden"}>${esc(reason)}</span></figure>`;
   }
 
-  function frameFallbackReason(choice) {
-    return choice?.source === "platform_default" && !choice.reason?.startsWith("TikTok 官方接口不能传封面图") ? choice.reason : null;
+  function frameCoverLabel(p) {
+    return frameLabel(frameTimestamp(p), frameChoice(p)?.firstFrameCover);
   }
 
-  function renderSavedFrame(card, ms, reason) {
+  function frameFallbackReason(choice) {
+    return choice?.source === "platform_default" && choice.reason !== firstFrameCoverLabel && !choice.reason?.startsWith("TikTok 官方接口不能传封面图") ? choice.reason : null;
+  }
+
+  function renderSavedFrame(card, ms, reason, label = frameLabel(ms)) {
     if (Number(card.dataset.ms) !== ms) {
       card.dataset.ms = String(ms);
-      card.querySelector("[data-frame-label]").textContent = frameLabel(ms);
+      card.querySelector("[data-frame-label]").textContent = label;
       card.querySelector("video").src = `${card.dataset.src}#t=${ms / 1000}`;
     }
     const note = card.querySelector("[data-frame-reason]");
@@ -752,7 +758,7 @@ window.VKPanel = function createPanel(state) {
         method: "POST", body: { timestampMs: ms, assetSha256: pick.assetSha256 },
       });
       if (result.publishId !== id || result.timestampMs !== ms) throw new Error("没有收到选帧回执，请刷新后查看。");
-      renderSavedFrame(card, ms, null);
+      renderSavedFrame(card, ms, null, frameLabel(ms, card.hasAttribute("data-first-frame-cover")));
       closePicker();
       await ctx?.reload().catch((err) => window.VKShell?.toast(`封面已存好。${err.message}`));
       document.querySelector(`[data-tk-frame="${CSS.escape(id)}"] [data-frame-open]`)?.focus();
@@ -1898,7 +1904,7 @@ window.VKPanel = function createPanel(state) {
         t.live = live;
         t.waitingLong = waitingLong;
         const card = document.querySelector(`[data-tk-frame="${CSS.escape(id)}"]`);
-        if (row?.coverFrameVideoUrl && card) renderSavedFrame(card, frameTimestamp(row), frameFallbackReason(frameChoice(row)));
+        if (row?.coverFrameVideoUrl && card) renderSavedFrame(card, frameTimestamp(row), frameFallbackReason(frameChoice(row)), frameCoverLabel(row));
         if (changed) tkRedraw(id);
         if (finished) return;
         await new Promise((resolve) => setTimeout(resolve, elapsed >= 240_000 ? 10_000 : 1200));

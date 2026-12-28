@@ -218,7 +218,7 @@ export function getPublishRow(publishId) {
 export function resolvePublishAsset(publishId) {
   const row = open()
     .prepare(
-      `SELECT p.id, p.cut_id, p.version_id, p.state, p.overrides_json, a.platform, v.asset_path AS asset, v.language, v.cut_id AS version_cut
+      `SELECT p.id, p.cut_id, p.version_id, p.state, p.overrides_json, a.platform, v.asset_path AS asset, v.meta_json AS version_meta, v.language, v.cut_id AS version_cut
          FROM publish p
          JOIN account a ON a.id = p.account_id
          LEFT JOIN cut_version v ON v.id = p.version_id
@@ -239,11 +239,16 @@ export function resolvePublishAsset(publishId) {
   const pendingTikTok = row.platform === "tiktok-api" && CONFIRMABLE_STATES.includes(row.state);
   const published = pendingTikTok ? null : overrides.relayPublishedV1;
   const confirmedAsset = row.platform === "tiktok-api" && !pendingTikTok ? overrides.tiktokConfirmedAsset : null;
-  const asset = confirmedAsset ?? published?.asset ?? row.asset;
+  const candidate = row.platform === "tiktok-api" ? asObject(row.version_meta).tiktokApiVideo : null;
+  const variant = candidate?.firstFrameCover === true ? candidate : null;
+  const asset = confirmedAsset ?? published?.asset ?? variant?.asset ?? row.asset;
+  const firstFrameCover = confirmedAsset ? overrides.tiktokConfirmedFirstFrameCover
+    : published?.asset ? published.firstFrameCover : variant?.firstFrameCover;
   if (typeof asset !== "string" || !asset.trim()) {
     throw new AdapterError("asset_invalid", `平台稿 ${publishId} 的语言版本 ${row.version_id}（${row.language}）没有素材路径；没有调用平台`);
   }
-  return { asset, versionId: row.version_id, language: published?.language ?? row.language, cutId: row.version_cut };
+  return { asset, versionId: row.version_id, language: published?.language ?? row.language, cutId: row.version_cut,
+    ...(row.platform === "tiktok-api" && firstFrameCover === true && { firstFrameCover: true }) };
 }
 
 export function videoFileIdentity(stat) {

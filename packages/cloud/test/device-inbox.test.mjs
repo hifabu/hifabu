@@ -70,7 +70,7 @@ test("ACC-direct-02: inbox registration is device-bound, account-scoped and writ
   };
   const snapshot = {
     device: { id: otherPublisher.id, name: "Untrusted device label" }, reportedAt: now,
-    features: ["direct-inbox", "publish-times", "cut-covers"],
+    features: ["direct-inbox", "publish-times", "tiktok-api-video", "cut-covers"],
     groups: [{ name: "示例", default: true, accounts: [
       { platform: "tiktok", name: "样例账号", backend: "tiktok-api", state: "needs_login", cookie: "private-cookie", id: "private-id" },
     ] }],
@@ -110,7 +110,7 @@ test("ACC-direct-02: inbox registration is device-bound, account-scoped and writ
     deviceId: publisher.id, name: publisher.name, lastSeenAt: now, inbox,
     groupSnapshot: {
       device: { id: publisher.id, name: publisher.name }, reportedAt: now,
-      features: ["cut-covers", "publish-times", "direct-inbox"],
+      features: ["cut-covers", "publish-times", "tiktok-api-video", "direct-inbox"],
       groups: [{ name: "示例", default: true, accounts: [
         { platform: "tiktok", name: "样例账号", backend: "tiktok-api", state: "needs_login" },
       ] }],

@@ -60,6 +60,16 @@
             "minProperties": 1,
             "additionalProperties": false
           },
+          "tiktokApiVideo": {
+            "type": "object",
+            "required": ["file", "firstFrameCover", "sourceSha256", "coverSha256"],
+            "properties": {
+              "file": { "$ref": "#/$defs/file" },
+              "firstFrameCover": { "const": true },
+              "sourceSha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+              "coverSha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" }
+            }
+          },
           "copy": {
             "type": "object",
             "properties": {

@@ -958,8 +958,18 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
   function deliveryPlan(delivery, filePaths, inboxDir) {
     const m = delivery.manifest ?? {};
-    return isVersionedDelivery(m) ? deliveryWorkPlan(m, (file) => filePaths[deliveryFileKey(file)], DEFAULT_LANGUAGE)
-      : legacyDeliveryPlan(delivery, m, filePaths, inboxDir);
+    if (!isVersionedDelivery(m)) return legacyDeliveryPlan(delivery, m, filePaths, inboxDir);
+    const plan = deliveryWorkPlan(m, (file) => filePaths[deliveryFileKey(file)], DEFAULT_LANGUAGE);
+    for (const [index, { tiktokApiVideo }] of m.cuts.entries()) {
+      if (!tiktokApiVideo) continue;
+      const { file, firstFrameCover, sourceSha256, coverSha256 } = tiktokApiVideo;
+      const version = plan.cuts[index].versions[0];
+      version.meta = { ...version.meta, tiktokApiVideo: {
+        asset: filePaths[deliveryFileKey(file)], firstFrameCover, sha256: file.sha256.toLowerCase(),
+        sourceSha256: sourceSha256.toLowerCase(), coverSha256: coverSha256.toLowerCase(),
+      } };
+    }
+    return plan;
   }
 
   function observeDelivery(delivery, inboxDir, accountId) {
@@ -1063,7 +1073,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       for (const { platform, publishId, accountId, handle } of [...r.created, ...r.skipped, ...r.rejected]) {
         const capability = byPlatform.get(platform)?.cover;
         const overrides = publishId ? store.getPublish(publishId).overrides_json : null;
-        for (const { message, ...issue } of selectCovers({ platform, capability, meta, overrides }).problems) {
+        const selection = platform === "tiktok-api" && publishId ? store.publishCoverSelection(publishId, capability)
+          : selectCovers({ platform, capability, meta, overrides, firstFrameCover: meta?.tiktokApiVideo?.firstFrameCover });
+        for (const { message, ...issue } of selection.problems) {
           const key = JSON.stringify([accountId, issue.slot, issue.code, message]);
           coverWarningsForCut.set(key, { cut: cut.title, language: r.language, platform, accountId, account: accountNames.get(accountId) || handle, handle, ...issue, reason: message });
         }
@@ -1177,7 +1189,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
   }
 
   function emitDeliveryFailure(id, { errorCode, reason, nextStep }, key = id) {
-    emit({ type: "delivery.failed", severity: "warn", payload: { id, errorCode, message: reason, nextStep }, dedupeKey: `delivery:${key}:failed` });
+    emit({ type: "delivery.failed", severity: "warn", payload: { id, errorCode, error_code: errorCode, message: reason, nextStep }, dedupeKey: `delivery:${key}:failed` });
   }
 
   const deliveryKey = (accountId, id) => accountId ? `${accountId}.${id}` : id;
@@ -1446,7 +1458,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         `).all(accountId ?? "", manifest.work.key);
         return versions.flatMap(({ asset_path, meta_json }) => {
           const meta = asObject(meta_json);
-          return [asset_path, meta.cover, ...Object.values(asObject(meta.covers))];
+          return [asset_path, meta.cover, ...Object.values(asObject(meta.covers)), meta.tiktokApiVideo?.asset];
         })
           .filter((path) => typeof path === "string" && path);
       },
@@ -1473,6 +1485,14 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
   function saveRelayIngest(delivery, filePaths, cfg, reacceptWorkId) {
     const result = ingestDelivery(delivery, filePaths, inboxDirectory(cfg), cfg.accountId, reacceptWorkId);
+    if (isVersionedDelivery(delivery.manifest)) {
+      const cuts = delivery.manifest.cuts;
+      const local = (file) => filePaths[deliveryFileKey(file)];
+      const originals = new Set(cuts.flatMap(({ video, cover, covers }) =>
+        [video, cover, ...Object.values(covers ?? {})].filter(Boolean).map(local)));
+      const variants = cuts.flatMap(({ tiktokApiVideo }) => tiktokApiVideo ? [local(tiktokApiVideo.file)] : []);
+      store.recordFirstFrameFiles(result.workId, cfg.accountId, delivery.id, variants.filter((file) => !originals.has(file)));
+    }
     const name = delivery.manifest?.from?.device;
     if (cfg.sourceKey) result.fromMaker = safeLabel(name) ? name : "制作机";
     recordRelay(delivery.id, { ...result, state: "ingested", at: Date.now(), title: delivery.manifest?.work?.title ?? delivery.manifest?.title }, cfg, delivery);
@@ -1829,7 +1849,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
     "work.settle": store.settleWork,
     "work.delete": (args) => {
-      const result = store.deleteWork(args);
+      const result = store.deleteWork(args, { log });
       for (const id of result.deleted ?? []) retryReady.delete(id);
       return result;
     },

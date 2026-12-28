@@ -640,11 +640,8 @@ export function createAdapter({
 
   // 彩排和真发共用发布前的填表及回读步骤，彩排在实际点击发布前返回截图。
   async function run({ tab, accountId, plan, asset, cover, notes, signal, onStep, onUploadProgress, onUploadStage, publishId, dryRun, beforeSubmit, withPublishOwnership }) {
-    const saveCoverOutcome = (outcome, payload) => {
-      const save = () => recordCoverOutcome(publishId, outcome, payload);
-      if (withPublishOwnership) withPublishOwnership(save);
-      else save();
-    };
+    const record = withPublishOwnership ?? ((write) => write());
+    const saveCoverOutcome = (outcome, payload) => record(() => recordCoverOutcome(publishId, outcome, payload));
     const ctx = ctxOf(tab, accountId);
     const steps = [];
     const step = (name) => {
@@ -687,10 +684,10 @@ export function createAdapter({
         if (!(await dismissCover(ctx, signal))) {
           checkAbort(signal);
           const blocked = new AdapterError("flaky_ui", "抖音封面弹窗关不掉，没有发布", { cause: err, evidence });
-          if (!dryRun) emit({
+          if (!dryRun) record(() => emit({
             type: "publish.attempt_failed", severity: "warn", publishId,
             payload: { error_code: blocked.code, message: blocked.message, evidence },
-          });
+          }));
           throw blocked;
         }
       }

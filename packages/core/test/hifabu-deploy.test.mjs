@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { runInNewContext } from "node:vm";
 import { createCloudServer } from "../../cloud/src/server.mjs";
 import { createMachineSigner } from "../../cloud/src/machine-token.mjs";
@@ -262,4 +262,34 @@ test("ACC-cloud-11 发布机切到直接传片后隐藏旧中转提醒", () => {
   ui.cloud.relayEnabled = false;
   assert.equal(view.waitingForPublisherUpdate(), 0);
   assert.equal(view.rows(), "<span>两台电脑都装上 Tailscale、登录同一个 Hifabu 账号，就能直接传。</span>");
+});
+
+test("部署包带齐账号服务引用的每个文件，解开就能加载", (t) => {
+  const script = read("deploy.sh");
+  const packed = script.match(/archive "\$revision" ([^|\n]+) \|/)?.[1].trim().split(/\s+/);
+  assert.ok(packed?.length, "找不到 deploy.sh 里的打包清单");
+  assert.ok(script.includes(`git archive <SHA> ${packed.join(" ")} | tar`), "--dry-run 列出的清单要和实际打包的一致");
+
+  const repo = fileURLToPath(new URL("../../../", import.meta.url));
+  const dir = temp(t);
+  for (const path of packed) cpSync(join(repo, path), join(dir, path), { recursive: true });
+
+  const cloud = join(dir, "packages/cloud/src");
+  const pending = readdirSync(cloud).filter((name) => name.endsWith(".mjs")).map((name) => join(cloud, name));
+  const seen = new Set();
+  const missing = [];
+  while (pending.length) {
+    const file = pending.pop();
+    if (seen.has(file)) continue;
+    seen.add(file);
+    for (const [, target] of readFileSync(file, "utf8").matchAll(/(?:from\s+|import\s*\(?\s*)["'](\.[^"']+)["']/g)) {
+      const next = join(dirname(file), target);
+      if (!existsSync(next)) missing.push(`${relative(dir, file)} → ${target}`);
+      else if (next.endsWith(".mjs")) pending.push(next);
+    }
+  }
+  assert.deepEqual(missing, []);
+
+  const loaded = spawnSync(process.execPath, ["--no-warnings", "--input-type=module", "-e", `await import(${JSON.stringify(pathToFileURL(join(cloud, "server.mjs")).href)})`], { cwd: dir, encoding: "utf8" });
+  assert.equal(loaded.status, 0, loaded.stderr);
 });

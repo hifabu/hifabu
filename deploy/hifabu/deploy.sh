@@ -28,7 +28,7 @@ Hifabu 部署预览
   配置：cp 模板或已有 ${ENV_FILE} 到暂存目录；chown root:root 和 chmod 600；grep 检查密钥
   缺密钥时在服务器终端 read -rs，用 sed 和 printf 更新 600 临时文件，再 mv 到 ${ENV_FILE}
   签名私钥（缺失时）：openssl genpkey -algorithm ED25519，先写 ${CONFIG} 下的临时文件，再 chown hifabu-cloud:hifabu-cloud、chmod 600、mv 到 ${KEY}
-  发布目录：git -C "${ROOT}" rev-parse HEAD；在 ${APP}/releases 下 mktemp -d；git archive <SHA> packages/cloud/src packages/core/src/commands.mjs packages/core/src/routes.mjs | tar -xf -；chmod 755 后 mv 到 ${APP}/releases/<SHA>
+  发布目录：git -C "${ROOT}" rev-parse HEAD；在 ${APP}/releases 下 mktemp -d；git archive <SHA> packages/cloud/src packages/core/src/commands.mjs packages/core/src/routes.mjs packages/relay/src/delivery-v1.mjs | tar -xf -；chmod 755 后 mv 到 ${APP}/releases/<SHA>
   systemd：cp -p 备份已有 ${UNIT_FILE}；install -m 644 ${SOURCE}/${UNIT} ${UNIT_FILE}；readlink 记录旧版本；ln -s + mv -Tf 切换 ${APP}/current
   systemctl daemon-reload；systemctl restart ${UNIT}；curl http://127.0.0.1:8791${KEY_URL}，按需 sleep 1 重试
   nginx：cp -p ${NGINX} 到暂存目录，再用 ${NODE} ${SOURCE}/render-nginx.mjs 和 ${SOURCE}/nginx-account.conf.snippet 生成新配置
@@ -170,7 +170,7 @@ revision="$(git -C "$ROOT" rev-parse HEAD)"
 release="$APP/releases/$revision"
 if [[ ! -d "$release" ]]; then
   staged_release="$(mktemp -d "$APP/releases/staging.XXXXXX")"
-  git -C "$ROOT" archive "$revision" packages/cloud/src packages/core/src/commands.mjs packages/core/src/routes.mjs |
+  git -C "$ROOT" archive "$revision" packages/cloud/src packages/core/src/commands.mjs packages/core/src/routes.mjs packages/relay/src/delivery-v1.mjs |
     (umask 022; tar -xf - -C "$staged_release" --no-same-owner)
   chmod 0755 "$staged_release"
   mv -T "$staged_release" "$release"

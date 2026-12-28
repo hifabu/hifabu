@@ -28,7 +28,11 @@
 
 `hifabu group list --json` 的数据字段共有 `reportedAt` 和 `groups`。组有 `name`、可选的布尔字段 `default` 和 `accounts`，账号只列 `platform` 和 `name`。完整版用读取时间填 `reportedAt`，另外保留 `current` 和组的 `id`、`created_at`、`account_count`。制作机显示最近同步的时间和发布机 `device`。发布机从未同步时，制作机返回空数组和 `reportedAt: null`。
 
-`hifabu work push <清单> --dry-run --json` 只检查清单和中转状态。交付时，制作机先登记投递，再在当前命令中上传。遇到可重试的失败，下次交付时会尝试续传队列中的投递。
+`hifabu work push <清单> --dry-run --json` 只检查清单和中转状态。插件先登记投递，由后台上传进程继续处理和续传。`hifabu delivery show <投递号>` 显示等待、处理和上传进度。
+
+当发布机和收件服务都声明 `tiktok-api-video`，且成片有封面并要交给使用 TikTok 官方接口的账号时，后台进程优先用和画面比例相符的封面，其次用通用封面。预览会显示交付时计划处理的成片。直传、云端收件以及本机挂载的共享素材都由同一个后台进程处理。制作机只调用已经装好的 `ffmpeg` 和 `ffprobe`。
+
+封面等比缩放、居中补边，只替换副本的第一帧。后台进程核对画面、帧数和时间轴后才把副本加入清单。逐帧时间和视频轨时长最多相差 1 毫秒，音频、字幕和章节仍精确核对。传输重试使用同一份清单和文件。临时文件留在插件数据目录的 `first-frame/`，进程重启后只复用摘要一致的已核对副本，投递结束后清理。缺少工具、遇到 HDR、超时、空间或体积不足、核对失败时，照常交原片，投递详情显示原因。
 
 ## 作品数据
 
@@ -36,12 +40,13 @@
 
 ## 重建与校验
 
-在要核对的源码版本上，从仓库根目录运行以下命令。构建会把 `lib/hifabu.mjs` 和两个启动脚本写入临时目录，打印三个文件的大小和 SHA-256。最后一条命令输出的两份完整文件 SHA-256 应一致。
+在要核对的源码版本上，从仓库根目录运行以下命令。构建会把 ESM 文件和两个启动脚本写入临时目录，打印每个文件的大小和 SHA-256。每条校验命令输出的两份文件 SHA-256 应一致。
 
 ```sh
 out=$(mktemp -d)
 node scripts/build-maker-client.mjs --out-dir "$out"
 shasum -a 256 plugins/hifabu/lib/hifabu.mjs "$out/lib/hifabu.mjs"
+shasum -a 256 plugins/hifabu/lib/first-frame.mjs "$out/lib/first-frame.mjs"
 ```
 
 文件头包含构建脚本路径和两项 SHA-256。`SHA-256 (inputs)` 对按仓库相对路径排序的 `[路径, 内容 SHA-256]` 数组的 JSON 编码计算，覆盖实际打包的模块、构建脚本和两个启动脚本。模块源码去掉末尾空白后再计算。命令注册表只使用打包时生成的内容，包含以固定格式序列化的 `MAKER_COMMANDS`（含本地 `scan`）、制作机调用的云端命令，以及共用的参数校验源码。只改根 `package.json` 的发布机版本号，或新增或修改完整版专用命令时，制作机产物逐字相同。插件版本记录在 `plugins/hifabu/.claude-plugin/plugin.json` 的 `version` 中。

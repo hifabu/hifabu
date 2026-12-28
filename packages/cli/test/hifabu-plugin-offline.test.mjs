@@ -68,6 +68,7 @@ test("ACC-userfb-submit-01—05: packaged feedback uses short receipts, retry, p
     await fixture.exec("unzip", ["-q", join(output, `hifabu-${version}.zip`), "-d", installed]);
     entry = join(installed, "lib", "hifabu.mjs");
     assert.ok(existsSync(join(installed, "lib", "user-feedback.mjs")));
+    assert.deepEqual(readFileSync(join(installed, "lib", "first-frame.mjs")), readFileSync(join(plugin, "lib", "first-frame.mjs")));
     assert.deepEqual(readFileSync(join(installed, "lib", "maker-stats.mjs")), readFileSync(join(plugin, "lib", "maker-stats.mjs")));
     assert.deepEqual(readFileSync(join(installed, "lib", "plugin-update.mjs")), readFileSync(join(plugin, "lib", "plugin-update.mjs")));
   }

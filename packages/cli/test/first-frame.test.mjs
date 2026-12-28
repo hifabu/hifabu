@@ -102,7 +102,7 @@ test("ACC-firstframe-05: MOV keeps a screen recording's positive audio start", {
       "-show_entries", "stream=start_time:packet=pts,dts,duration,data_hash:packet_side_data=side_data_type,skip_samples,discard_padding");
     return { start_time, packets };
   };
-  for (const trim of [0, 1426]) await t.test(trim ? "AAC preroll starts at zero" : "first AAC packet is delayed", async () => {
+  for (const trim of [0, 2112]) await t.test(trim ? "AAC preroll starts before zero" : "first AAC packet is delayed", async () => {
     if (trim) {
       // Add a media-time trim after the existing empty audio edit, as in a
       // recording that retains AAC preroll before the audible start.

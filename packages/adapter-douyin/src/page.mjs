@@ -154,9 +154,25 @@ export function uploadState(doneTexts, failTexts) {
 }
 
 export function uploadProgressText() {
-  const progress = [...document.querySelectorAll('.progress-div, [class^="long-card"]')]
-    .find((e) => e.offsetParent && /上传中|正在上传|处理中|正在处理|\buploading\b|\d\s*[%％]/i.test(e.innerText || ""));
-  return progress?.innerText ?? "";
+  const visible = (element) => {
+    const { width, height } = element.getBoundingClientRect();
+    return width > 0 && height > 0 &&
+      (element.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) ??
+        getComputedStyle(element).visibility === "visible");
+  };
+  const inProgress = /上传中|正在上传|处理中|正在处理|\buploading\b|\d\s*[%％]/i;
+  const cards = [...document.querySelectorAll('[class^="long-card"]')].filter(visible);
+  const controls = [...document.querySelectorAll(".progress-div, .progress-div progress, .progress-div [role='progressbar'], [class^='long-card'] progress, [class^='long-card'] [role='progressbar']")]
+    .filter(visible);
+  const text = [...controls, ...cards.filter((card) => inProgress.test(card.innerText))]
+    .map((element) => element.innerText).join("\n");
+  const measured = controls.find((element) => element.hasAttribute("aria-valuenow") ||
+    (element.tagName === "PROGRESS" && element.hasAttribute("value")));
+  if (!text && !controls.length) return null;
+  if (!measured || /\d\s*[%％]/.test(text)) return text;
+  const value = Number(measured.getAttribute("aria-valuenow") ?? measured.value);
+  const max = Number(measured.getAttribute("aria-valuemax") ?? measured.max ?? 100);
+  return max > 0 && value >= 0 && value <= max ? `${(100 * value / max).toFixed(2)}%` : text;
 }
 
 export function findTitleInput(hints) {

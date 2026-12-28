@@ -292,7 +292,7 @@ export function createAdapter({
 
   // ---------------------------------------------------------------- 页面步骤
 
-  async function uploadVideo(ctx, asset, signal) {
+  async function uploadVideo(ctx, asset, signal, onUploadStage) {
     const { tab } = ctx;
     const links = page.urls(page.baseUrl(env));
     await uiStep("打开抖音上传页", () => tab.goto(links.upload, { waitUntil: "domcontentloaded" }));
@@ -304,6 +304,9 @@ export function createAdapter({
       await guard(ctx, "上传页");
       throw new AdapterError("flaky_ui", "抖音上传页没有出现文件控件，页面可能改版了", { cause: err });
     }
+    checkAbort(signal);
+    onUploadStage?.(true);
+    checkAbort(signal);
     await uiStep("上传视频", () => tab.upload(page.UPLOAD_INPUT_EXPR, [asset]));
 
     // 上传后进发布页：地址变化 + 风控 / 登录守卫，一起轮询。
@@ -382,7 +385,7 @@ export function createAdapter({
   async function waitUploadDone(ctx, signal, onUploadProgress) {
     const { tab } = ctx;
     const end = signal && onUploadProgress ? Infinity : now() + TIMEOUTS.upload;
-    const report = uploadProgressReporter(onUploadProgress, now);
+    const report = uploadProgressReporter(onUploadProgress, now, { heartbeatBeforePercentOnly: true });
     for (;;) {
       checkAbort(signal);
       const state = await tab.eval(page.uploadState, page.T.reupload, page.T.uploadFailed).catch(() => "");
@@ -394,9 +397,9 @@ export function createAdapter({
       }
       await guard(ctx, "视频上传中");
       if (onUploadProgress) {
-        const text = await tab.eval(page.uploadProgressText).catch(() => "");
+        const text = await tab.eval(page.uploadProgressText).catch(() => null);
         checkAbort(signal);
-        report(text ? uploadPercent(text) : undefined);
+        report(typeof text === "string" ? uploadPercent(text) : undefined);
       }
       if (now() > end) throw new AdapterError("flaky_ui", "20 分钟内没有等到抖音视频上传完成");
       await sleep(SETTLE.pollMs); // 轮询间隔，不是同步手段：同步靠上面的 uploadState
@@ -633,7 +636,7 @@ export function createAdapter({
   }
 
   // 彩排和真发共用发布前的填表及回读步骤，彩排在实际点击发布前返回截图。
-  async function run({ tab, accountId, plan, asset, cover, notes, signal, onStep, onUploadProgress, publishId, dryRun, beforeSubmit }) {
+  async function run({ tab, accountId, plan, asset, cover, notes, signal, onStep, onUploadProgress, onUploadStage, publishId, dryRun, beforeSubmit }) {
     const ctx = ctxOf(tab, accountId);
     const steps = [];
     const step = (name) => {
@@ -644,7 +647,13 @@ export function createAdapter({
     await uiStep("设置视口", () => tab.send("Emulation.setDeviceMetricsOverride", page.VIEWPORT));
 
     step("打开上传页并选择视频");
-    await uploadVideo(ctx, asset, signal);
+    try {
+      await uploadVideo(ctx, asset, signal, onUploadStage);
+      step("等视频上传完成");
+      await waitUploadDone(ctx, signal, onUploadProgress);
+    } finally {
+      onUploadStage?.(false);
+    }
     step("填写标题");
     await fillTitle(ctx, plan.title);
     step("填写正文与话题");
@@ -653,8 +662,6 @@ export function createAdapter({
     } catch (err) {
       throw await withDescriptionEvidence(ctx, err);
     }
-    step("等视频上传完成");
-    await waitUploadDone(ctx, signal, onUploadProgress);
     if (cover) {
       step("设置封面");
       let dialogDom = "";
@@ -696,7 +703,7 @@ export function createAdapter({
 
   // ---------------------------------------------------------------- 发布
 
-  async function publish({ publishId = null, asset: given = null, copy = null, covers: selectedCovers, dryRun = false, preview = null, signal = null, onStep = null, onUploadProgress, onNote, beforeSubmit } = {}) {
+  async function publish({ publishId = null, asset: given = null, copy = null, covers: selectedCovers, dryRun = false, preview = null, signal = null, onStep = null, onUploadProgress, onUploadStage, onNote, beforeSubmit } = {}) {
     let tab = null;
     let accountId = null;
     const closeOnAbort = () => void tab?.close().catch(() => {});
@@ -726,7 +733,7 @@ export function createAdapter({
         topics: plan.topics,
         cover: cover ?? "平台默认封面",
         asset: media,
-        steps: ["打开抖音上传页并选择视频", "填写标题", "填写正文与话题", "等视频上传完成", ...(cover ? ["设置封面"] : []), "点「发布」", "到「内容管理 → 作品」核对"],
+        steps: ["打开抖音上传页并选择视频", "等视频上传完成", "填写标题", "填写正文与话题", ...(cover ? ["设置封面"] : []), "点「发布」", "到「内容管理 → 作品」核对"],
         ...(plan.droppedTopics.length ? { droppedTopics: plan.droppedTopics } : {}),
       };
 
@@ -737,7 +744,7 @@ export function createAdapter({
         if (!page.isLocalBase(base) || !accountId) return plain;
         tab = await open({ accountId, onNote });
         signal?.addEventListener("abort", closeOnAbort, { once: true });
-        const out = await run({ tab, accountId, plan, asset: media, cover, notes, signal, onStep, onUploadProgress, dryRun });
+        const out = await run({ tab, accountId, plan, asset: media, cover, notes, signal, onStep, onUploadProgress, onUploadStage, dryRun });
         return { ...plain, rehearsed: true, steps: out.steps, ...(notes.length ? { notes } : {}), ...(out.evidence ? { evidence: out.evidence } : {}) };
       }
 
@@ -745,7 +752,7 @@ export function createAdapter({
 
       tab = await open({ accountId, onNote });
       signal?.addEventListener("abort", closeOnAbort, { once: true });
-      const out = await run({ tab, accountId, plan, asset: media, cover, notes, signal, onStep, onUploadProgress, publishId, dryRun, beforeSubmit });
+      const out = await run({ tab, accountId, plan, asset: media, cover, notes, signal, onStep, onUploadProgress, onUploadStage, publishId, dryRun, beforeSubmit });
       if (plan.droppedTopics.length) notes.push(`话题超过 ${MAX_TOPICS} 个或过长，没有填：${plan.droppedTopics.map((t) => `#${t}`).join(" ")}`);
 
       return {

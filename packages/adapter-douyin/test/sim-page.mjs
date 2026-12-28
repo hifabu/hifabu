@@ -20,7 +20,7 @@ const PATH = {
 const COVER_SAMPLE = { ratio: 2 / 3, pixels: [240, 125, 40, 255] };
 const FIRST_FRAME_SAMPLE = { ratio: 2 / 3, pixels: [32, 64, 220, 255] };
 
-export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } = {}) {
+export function createSim({ clockStart = Date.now(), evidenceDir, faults = {}, onSleep } = {}) {
   const clock = { t: clockStart };
   const site = {
     path: "/",
@@ -46,6 +46,7 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
 
   const sleep = async (ms) => {
     clock.t += ms;
+    onSleep?.(ms);
   };
   const now = () => clock.t;
 
@@ -93,7 +94,8 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {} } 
     uploadInputReady: () => site.path === PATH.upload && site.faults.noUploadInput !== true,
     onPublishPage: () => site.path === PATH.publish,
     uploadState: () => (site.path !== PATH.publish ? "" : site.faults.uploadFail ? "failed" : uploadDone() ? "done" : ""),
-    uploadProgressText: () => site.faults.uploadProgressText?.(clock.t - site.uploadedAt) ?? "上传中",
+    uploadProgressText: () => site.faults.uploadProgressText
+      ? site.faults.uploadProgressText(clock.t - site.uploadedAt) : "上传中",
     titleInputReady: () => site.path === PATH.publish && site.faults.noTitleInput !== true,
     titleValue: () => (site.path === PATH.publish ? site.form.title : null),
     titleEmpty: () => site.form.title === "",

@@ -80,8 +80,8 @@ Task 标题 `vk#<issue> <实现|返工 r<k>|验收 <head7>>` 是脚本与 Orca �
 | `worker_done` outcome=failed | 同 escalation | 告诉人 worker 报告了什么 |
 | 验收 FAIL，但原因与代码无关 | `agentctl void --issue N --reason "…"` | 先把环境修好再重验 |
 | 验收 worker 跑在火山上，屏幕末尾是额度用尽（如 `You have exceeded the 5-hour usage quota. It will reset at …`） | 写火山冷却、停掉它，下一轮自动用千问重派 | 见下面「额度用尽（手动）」 |
-| Codex 实现 worker 停在用量上限（`You've hit your usage limit … try again at <时间>`） | **orca-flow 自动处理**：写 `codex-exhausted`、停掉它、同一轮在原 worktree 改派 Sonnet | 不用动手；日志有「Codex 额度用完，到 <时间> 为止 → #N 改派 Sonnet」 |
-| Neon 实现、返工或验收 worker 停在额度上限（`Individual quota reached … Resets in <时长>`） | **orca-flow 自动处理**：写 `neon-exhausted`、停掉它、同一轮在原 worktree 改派 Sonnet | 验收任务保留原任务书和 head；日志有「Neon 额度用完，到 <时间> 为止 → #N 改派 Sonnet」 |
+| Codex 实现 worker 停在用量上限（`You've hit your usage limit … try again at <时间>`） | **orca-flow 自动处理**：写 `codex-exhausted`、停掉它、同一轮在原 worktree 改派，依次试 DeepSeek、Neon | 日志记录冷却到期时间和实际改派的通道 |
+| Neon 实现、返工或验收 worker 停在额度上限（`Individual quota reached … Resets in <时长>`） | **orca-flow 自动处理**：写 `neon-exhausted`、停掉它、同一轮在原 worktree 改派，依次试 Codex、DeepSeek | 验收仍排除交活模型，保留原任务书和 head |
 | `orca-flow status` 里某行 `requiresAction` | 按它给的 `nextAction` argv 处理 | 只认 `exited` 等正证据；`unverifiable` 是「不知道」，不是「死了」 |
 
 **火山额度用尽（手动，ACC-harness-orca-07）**：发现途径是 `orca-flow status` 里它 `requiresAction`，或 `orca orchestration worker-read --dispatch <id> --source auto` 末尾是额度报错。1 token 探测在火山额度用尽时仍可能返回 200，写了冷却文件后，下一轮会跳过火山。
@@ -93,7 +93,7 @@ printf '%s\t%s\n' "$(date -v+5H +%s)" "$(date -v+5H '+%F %T')" > $S/volc-exhaust
 orca orchestration worker-stop --dispatch <id> --json      # 有额度报错这个正证据才 stop
 ```
 
-（Codex 不在这里：orca-flow 每轮自己读在跑的 Codex worker 屏幕末尾，认出用量上限就写 `codex-exhausted`、停掉、同一轮改派 Sonnet，不再要协调器手写。Codex 自带的 `Tip: … /usage … usage limit resets` 提示行不算用完。）
+（Codex 不在这里：orca-flow 每轮自己读在跑的 Codex worker 屏幕末尾，认出用量上限就写 `codex-exhausted`、停掉、同一轮依次试 DeepSeek、Neon，无需协调器手写冷却记录。Codex 自带的 `Tip: … /usage … usage limit resets` 提示行不算用完。）
 
 冷却文件格式统一为「到期 epoch 秒<TAB>到期时间文本」。火山冷却期间，`bin/dsh-model.sh` 跳过火山并探测千问。手动停掉的火山验收 Task 在 Orca 里是 `blocked`，下一轮 `orca-flow` 会为同一 head 重新选通道并派出。
 
@@ -212,23 +212,23 @@ orca orchestration worker-stop --dispatch <id> --json      # 有额度报错这�
 
 | 档 | label | 通道 | 适合 | 例子 |
 |---|---|---|---|---|
-| 默认 | （无 label） | Codex → Neon → DeepSeek | 口径明确的后端、脚本、测试、文档 | 核心逻辑、CLI、适配器内部、不稳定测试排查 |
+| 默认 | （无 label） | Codex → DeepSeek → Neon | 口径明确的后端、脚本、测试、文档 | 核心逻辑、CLI、适配器内部、不稳定测试排查 |
 | 设计 / 出图 | `model:neon` | Neon → Codex → DeepSeek | 设计稿、页面视觉、出图、截图对照 | 页面还原、封面图 |
 | 简单活 | `model:deepseek` | opencode + DeepSeek（火山优先，千问兜底） | 口径明确、改动小、有现成测试可对照 | 补测试、改文案、按已有模式加命令或字段 |
 
 - 上表适用于实现和首轮返工。`model:codex` 是默认档的旧写法。`model:sonnet` 和 `model:opus` 已停用，路由时忽略这些 label 并记日志。实现与返工共用 `FLOW_LANES`（默认 2），Codex 可占多个名额。
-- 第 2 轮返工起按上一轮实际交活通道换模型。Codex 换 Neon，Neon 换 Codex，对侧不可用时用 DeepSeek，都不可用时仍由上一轮的通道返工。上一轮用 DeepSeek 时先试 Codex，再试 Neon。旧任务缺少交活记录时按对应档的首选通道推断。返工可复用所选模型对应的原终端。
+- 第 2 轮返工起按上一轮实际交活通道换模型。上一轮用 Codex 时依次试 DeepSeek、Neon、Codex。上一轮用 Neon 时依次试 Codex、DeepSeek、Neon。上一轮用 DeepSeek 时依次试 Codex、Neon。旧任务缺少交活记录时按对应档的首选通道推断。返工可复用所选模型对应的原终端。
 - `model:deepseek` 的实现和首轮返工在火山与千问均不可用时本轮停派。第 2 轮起只用 Codex 或 Neon，先试与上一轮不同的那个，均不可用时停派。
 - Codex 用 Orca 原生 `--agent codex --model gpt-6.2-sol`，可用 `CODEX_MODEL` 覆盖。可用性看冷却文件、`command -v codex` 和 `codex login status`。
 - Neon 用 Orca 原生 `--agent antigravity --model gemini-4-neon-high`，可用 `NEON_MODEL` 覆盖。可用性看冷却文件和 `command -v agy`。界面单的任务书带 ACC-v3-fid-08 证据包要求。
 - orca-flow 按「到期 epoch 秒<TAB>到期时间文本」记录额度冷却，时间到期后恢复选路。Codex 从 `try again` 取恢复时间，Neon 从 `Resets in` 取时长，解析不出均按 5 小时。DeepSeek 按活跃模型写 `volc-exhausted` 或 `qwen-exhausted`，解析不出恢复时间按 1 小时。
-- 启动失败或额度用尽后，orca-flow 在原 worktree 尝试改派。Codex 优先换 Neon，Neon 优先换 Codex，对侧不可用时试 DeepSeek。DeepSeek 实现耗尽额度先试备用通道，再试 Codex 和 Neon。没有可用候选时本轮停派，恢复原排队状态并记录「⚠ 需要协调器：没有可用的非 Claude 通道」。
+- 启动失败或额度用尽后，orca-flow 在原 worktree 尝试改派。Codex 依次换 DeepSeek、Neon，Neon 依次换 Codex、DeepSeek。DeepSeek 实现改派依次试备用 DeepSeek、Codex、Neon，跳过本轮已停用的通道。启动失败时仍遵守显式 DeepSeek 和返工的候选限制。没有可用候选时本轮停派，恢复原排队状态并记录「⚠ 需要协调器：没有可用的非 Claude 通道」。
 - 遇到信任目录或权限提示，需要修改用户全局配置时先问所有者。
 
 ## 6. 模型与通道（供你解释给人听）
 
-- 派工只用 Codex、Neon（agy）和 DeepSeek（opencode）。验收依次尝试火山 DeepSeek `deepseek-v4.1-flash`、千问 DeepSeek `deepseek-v4.1-flash-1017`、Neon、Codex，跳过最近一次实际交活的模型。
-- 验收改派仍排除交活模型。Codex 或 Neon 额度耗尽时先试对侧，再试 DeepSeek，DeepSeek 额度耗尽时依次试 Neon 和 Codex。改派沿用原任务书和 head。没有可用的独立验收模型时保留 `s:review` 并提示协调器。
+- 派工只用 Codex、Neon（agy）和 DeepSeek（opencode）。验收依次尝试火山 DeepSeek `deepseek-v4.1-flash`、千问 DeepSeek `deepseek-v4.1-flash-1017`、Codex、Neon，跳过最近一次实际交活的模型。
+- 验收改派仍排除交活模型。启动失败或额度耗尽时，Codex 依次换 DeepSeek、Neon，Neon 依次换 Codex、DeepSeek，DeepSeek 依次换 Codex、Neon。改派沿用原任务书和 head。没有可用的独立验收模型时保留 `s:review` 并提示协调器。
 - 第 2 轮返工起先换一个模型。另外两个通道都不可用时，仍由上一轮的 Codex 或 Neon 返工，日志写明另外两个为什么不可用。没有交活记录时按 label 推断上一轮的通道。上一轮的通道也额度用完、本轮停用、Codex 未登录或找不到 `agy` 命令时才停派；选路不查 `agy` 的登录，没登录要到启动时才会发现，启动失败时按 §5.1 改派。`model:deepseek` 的单从这一轮起不选 DeepSeek（完整规则见 §5.1）。
 - 所有者同意时可以限期让 Codex 验收 Codex 的单：在 `~/.orca/versekit-state/codex-self-accept` 写「到期 epoch 秒<TAB>到期时间文本」。只在独立通道都不可用时生效，验收另开 Codex 会话，日志写明期限。到期自动恢复原规则，没有所有者同意不写这个文件。
 

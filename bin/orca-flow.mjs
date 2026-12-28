@@ -1107,8 +1107,8 @@ function rerouteQuotaWorkers(state, ctx, {
     const detail = `${source} ${reason}，到 ${cooldown.text} 为止`;
     if (dryRun) {
       const candidates = agent === "opencode"
-        ? kind === "accept" ? "Neon → Codex" : "备用 DeepSeek → Codex → Neon"
-        : agent === "codex" ? "Neon → DeepSeek" : "Codex → DeepSeek";
+        ? kind === "accept" ? "Codex → Neon" : "备用 DeepSeek → Codex → Neon"
+        : agent === "codex" ? "DeepSeek → Neon" : "Codex → DeepSeek";
       log(`  [dry-run] ${detail} → #${issue} 将尝试改派 ${candidates}`);
       continue;
     }

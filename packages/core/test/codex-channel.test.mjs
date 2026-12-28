@@ -156,36 +156,36 @@ function cooldown(dir, agent, seconds = 3600) {
     `${Math.floor(Date.now() / 1000) + seconds}\t2099-01-01 00:00:00\n`);
 }
 
-test('route-09(a)：实现和首轮返工默认先用 Codex，设计单先用 Neon', { skip: posixOnly }, () => {
+test('ACC-harness-route-12(a)：实现和首轮返工默认先用 Codex，设计单先用 Neon', { skip: posixOnly }, () => {
   const dir = sandbox();
   withAgy(dir);
+  const both = { FIXTURE_DSH_CHANNEL: 'volc,qwen' };
   for (const args of [['--role', 'engineer'], ['--role', 'rework', '--round', '1']]) {
     for (const labels of ['', 's:ready', 'model:codex']) {
-      assert.match(channel(dir, [...args, '--labels', labels]).stdout, /^codex\|gpt-6\.2-sol\|/, labels);
+      assert.match(channel(dir, [...args, '--labels', labels], both).stdout, /^codex\|gpt-6\.2-sol\|/, labels);
     }
   }
   const design = ['--labels', 'model:neon'];
-  assert.match(channel(dir, ['--role', 'engineer', ...design]).stdout, /^antigravity\|gemini-4-neon-high\|issue 带 model:neon label/);
-  assert.match(channel(dir, ['--role', 'rework', '--round', '1', ...design]).stdout, /^antigravity\|/);
+  assert.match(channel(dir, ['--role', 'engineer', ...design], both).stdout, /^antigravity\|gemini-4-neon-high\|issue 带 model:neon label/);
+  assert.match(channel(dir, ['--role', 'rework', '--round', '1', ...design], both).stdout, /^antigravity\|/);
   assert.match(channel(dir, ['--role', 'engineer', ...design], { NEON_MODEL: 'neon-x' }).stdout, /^antigravity\|neon-x\|/);
   assert.equal(calls(dir, 'agy.calls'), '');
   assert.equal(calls(dir, 'claude.calls'), '');
   assert.doesNotMatch(calls(dir, 'codex.calls'), /exec/);
 });
 
-test('route-09(a)：Codex 缺失、未登录或冷却时先试 Neon，再兜底 DeepSeek', { skip: posixOnly }, () => {
+test('ACC-harness-route-12(a)：Codex 缺失、未登录或冷却时先试 DeepSeek，再兜底 Neon', { skip: posixOnly }, () => {
   for (const [codex, reason] of [
     ['missing', /找不到 codex 命令/], ['loggedout', /Codex 未登录/], ['ok', /Codex 额度用完，到 2099-01-01 00:00:00 为止/],
   ]) {
     const dir = sandbox({ codex });
     withAgy(dir);
     if (codex === 'ok') cooldown(dir, 'codex');
-    const initial = channel(dir, ['--role', 'engineer']);
-    assert.match(initial.stdout, /^antigravity\|gemini-4-neon-high\|.*改派 Neon/);
+    const initial = channel(dir, ['--role', 'engineer'], { FIXTURE_DSH_CHANNEL: 'volc' });
+    assert.match(initial.stdout, /^volc\|deepseek-v4.1-flash\|.*改派 DeepSeek/);
     assert.match(initial.stdout, reason);
-    cooldown(dir, 'neon');
-    const fallback = channel(dir, ['--role', 'rework', '--round', '1'], { FIXTURE_DSH_CHANNEL: 'volc' });
-    assert.match(fallback.stdout, /^volc\|deepseek-v4.1-flash\|.*Neon 额度用完.*改派 DeepSeek/);
+    const fallback = channel(dir, ['--role', 'rework', '--round', '1']);
+    assert.match(fallback.stdout, /^antigravity\|gemini-4-neon-high\|.*DeepSeek 不可用.*改派 Neon/);
     assert.match(fallback.stdout, reason);
     if (codex === 'loggedout') assert.equal(calls(dir, 'codex.calls').trim(), 'login status\nlogin status');
     if (codex === 'ok') {
@@ -196,35 +196,35 @@ test('route-09(a)：Codex 缺失、未登录或冷却时先试 Neon，再兜底 
   }
 });
 
-test('route-09(a)：Neon 缺失或冷却时先试 Codex，再兜底 DeepSeek', { skip: posixOnly }, () => {
+test('ACC-harness-route-12(a)：设计单 Neon 缺失或冷却时先试 Codex，再兜底 DeepSeek', { skip: posixOnly }, () => {
   const dir = sandbox();
   const design = ['--labels', 'model:neon'];
   assert.match(channel(dir, ['--role', 'engineer', ...design]).stdout, /^codex\|gpt-6\.2-sol\|.*找不到 agy 命令.*改派 Codex/);
   withAgy(dir);
   cooldown(dir, 'neon');
   const rework = ['--role', 'rework', '--round', '1', ...design];
-  assert.match(channel(dir, rework).stdout, /^codex\|gpt-6\.2-sol\|.*Neon 额度用完.*改派 Codex/);
+  assert.match(channel(dir, rework, { FIXTURE_DSH_CHANNEL: 'qwen' }).stdout, /^codex\|gpt-6\.2-sol\|.*Neon 额度用完.*改派 Codex/);
   cooldown(dir, 'codex');
   assert.match(channel(dir, rework, { FIXTURE_DSH_CHANNEL: 'qwen' }).stdout, /^qwen\|.*改派 DeepSeek/);
   cooldown(dir, 'neon', -5);
   assert.match(channel(dir, rework).stdout, /^antigravity\|/);
 });
 
-test('route-09(b)：返工第 2 轮起按上一轮实际通道双向切换，切换不了才用 DeepSeek', { skip: posixOnly }, () => {
+test('ACC-harness-route-12(b)：返工第 2 轮起按上一轮实际交活通道选候选顺序', { skip: posixOnly }, () => {
   const dir = sandbox();
   withAgy(dir);
-  const rework = (round, previous, labels = '') => channel(dir, ['--role', 'rework', '--round', round,
-    '--previous-agent', previous, '--labels', labels], { FIXTURE_DSH_CHANNEL: 'volc' }).stdout;
+  const rework = (round, previous, labels = '', available = 'volc') => channel(dir, ['--role', 'rework', '--round', round,
+    '--previous-agent', previous, '--labels', labels], { FIXTURE_DSH_CHANNEL: available }).stdout;
   // 实际交活的通道可能与原 label 所选的通道不同。
-  assert.match(rework('2', 'codex', 'model:neon'), /^antigravity\|.*上一轮用 Codex → 换 Neon/);
+  assert.match(rework('2', 'codex', 'model:neon'), /^volc\|.*上一轮用 Codex → 换 DeepSeek/);
   assert.match(rework('3', 'antigravity'), /^codex\|.*上一轮用 Neon → 换 Codex/);
-  assert.match(rework('2', ''), /^antigravity\|/);
+  assert.match(rework('2', ''), /^volc\|/);
   assert.match(rework('2', '', 'model:neon'), /^codex\|/);
-  cooldown(dir, 'neon');
-  assert.match(rework('2', 'codex'), /^volc\|deepseek-v4.1-flash\|.*Neon 额度用完.*改派 DeepSeek/);
-  cooldown(dir, 'neon', -5);
+  assert.match(rework('2', 'codex', '', ''), /^antigravity\|.*DeepSeek 不可用.*改派 Neon/);
+  assert.match(rework('2', 'opencode'), /^codex\|/);
   cooldown(dir, 'codex');
   assert.match(rework('3', 'antigravity'), /^volc\|deepseek-v4.1-flash\|.*Codex 额度用完.*改派 DeepSeek/);
+  assert.match(rework('2', 'opencode'), /^antigravity\|.*Codex 额度用完.*改派 Neon/);
 });
 
 test('route-11：换不了模型时由上一轮的通道返工，它也不可用才停派', { skip: posixOnly }, () => {
@@ -232,11 +232,11 @@ test('route-11：换不了模型时由上一轮的通道返工，它也不可用
   withAgy(dir);
   const rework = (previous, extra = [], env) => channel(dir, ['--role', 'rework', '--round', '2', '--previous-agent', previous, ...extra], env);
   cooldown(dir, 'neon');
-  assert.match(rework('codex').stdout, /^codex\|gpt-6\.2-sol\|.*Neon 额度用完.*DeepSeek 不可用（.*volc 不可用：HTTP 429.*qwen 不可用：HTTP 403）.*改派 Codex\n$/);
+  assert.match(rework('codex').stdout, /^codex\|gpt-6\.2-sol\|.*DeepSeek 不可用（.*volc 不可用：HTTP 429.*qwen 不可用：HTTP 403）.*Neon 额度用完.*改派 Codex\n$/);
   assert.match(rework('codex', ['--labels', 'model:deepseek']).stdout, /^codex\|.*Neon 额度用完.*DeepSeek 不选（model:deepseek .*只用 Codex 或 Neon）.*改派 Codex\n$/);
   assert.match(rework('codex', [], { FIXTURE_DSH_CHANNEL: 'volc' }).stdout, /^volc\|/);
   // 没有交活记录时按 label 推断上一轮的通道，同样兜底。
-  assert.match(rework('', ['--labels', 'model:codex']).stdout, /^codex\|.*Neon 额度用完.*DeepSeek 不可用.*改派 Codex\n$/);
+  assert.match(rework('', ['--labels', 'model:codex']).stdout, /^codex\|.*DeepSeek 不可用.*Neon 额度用完.*改派 Codex\n$/);
   assert.match(rework('').stdout, /^codex\|/);
   const avoided = rework('codex', ['--avoid-agents', 'codex']);
   assert.equal(avoided.status, 1);
@@ -259,7 +259,7 @@ test('route-11：换不了模型时由上一轮的通道返工，它也不可用
   }
 });
 
-test('route-09(d)：验收 DeepSeek → Neon → Codex，跳过实际交活模型', { skip: posixOnly }, () => {
+test('ACC-harness-route-12(c)：验收 DeepSeek → Codex → Neon，跳过实际交活模型', { skip: posixOnly }, () => {
   const dir = sandbox();
   withAgy(dir);
   const both = { FIXTURE_DSH_CHANNEL: 'volc,qwen' };
@@ -267,13 +267,19 @@ test('route-09(d)：验收 DeepSeek → Neon → Codex，跳过实际交活模�
   assert.match(review([], both).stdout, /^volc\|deepseek-v4\.1-flash\|/);
   assert.match(review(['--previous-agent', 'opencode', '--previous-model', 'volc/deepseek-v4.1-flash'], both).stdout, /^qwen\|deepseek-v4\.1-flash-1017\|/);
   assert.match(review(['--previous-agent', 'opencode', '--previous-model', 'deepseek-v4.1-flash-1017'], both).stdout, /^volc\|deepseek-v4\.1-flash\|/);
-  assert.match(review(['--previous-agent', 'opencode', '--previous-model', 'deepseek-v4.1-flash'], { FIXTURE_DSH_CHANNEL: 'volc' }).stdout, /^antigravity\|/);
-  assert.match(review().stdout, /^antigravity\|gemini-4-neon-high\|.*验收改用 Neon/);
-  assert.match(review(['--previous-agent', 'antigravity']).stdout, /^codex\|gpt-6\.2-sol\|.*实现方使用 Neon/);
+  assert.match(review(['--previous-agent', 'opencode', '--previous-model', 'deepseek-v4.1-flash'], { FIXTURE_DSH_CHANNEL: 'volc' }).stdout, /^codex\|/);
+  assert.match(review().stdout, /^codex\|gpt-6\.2-sol\|.*验收改用 Codex/);
+  assert.match(review(['--previous-agent', 'antigravity']).stdout, /^codex\|gpt-6\.2-sol\|/);
   assert.match(review(['--labels', 'model:neon', '--previous-agent', 'codex']).stdout, /^antigravity\|/);
   assert.match(review(['--labels', 'model:neon']).stdout, /^codex\|/);
+  cooldown(dir, 'codex');
+  assert.match(review().stdout, /^antigravity\|.*Codex 额度用完.*验收改用 Neon/);
+  const neonBuild = review(['--previous-agent', 'antigravity']);
+  assert.equal(neonBuild.status, 1);
+  assert.match(neonBuild.stderr, /实现方使用 Neon/);
   cooldown(dir, 'neon');
-  assert.match(review().stdout, /^codex\|.*Neon 额度用完/);
+  cooldown(dir, 'codex', -5);
+  assert.match(review().stdout, /^codex\|/);
   const independent = review(['--previous-agent', 'codex']);
   assert.equal(independent.status, 1);
   assert.match(independent.stderr, /实现方使用 Codex/);
@@ -342,12 +348,39 @@ test('route-09(c)：在跑的验收改派也排除实际交活模型', { skip: p
     '--replacing-agent', replacing, '--previous-agent', previous, '--previous-model', model], env);
   assert.match(retry('codex', 'claude', 'sonnet').stdout, /^antigravity\|/);
   assert.match(retry('antigravity', 'claude', 'sonnet').stdout, /^codex\|/);
-  assert.match(retry('codex', 'antigravity', '', { FIXTURE_DSH_CHANNEL: 'qwen' }).stdout, /^qwen\|.*实现方使用 Neon/);
+  assert.match(retry('codex', 'antigravity', '', { FIXTURE_DSH_CHANNEL: 'qwen' }).stdout, /^qwen\|/);
+  const neonBuild = retry('codex', 'antigravity');
+  assert.equal(neonBuild.status, 1);
+  assert.match(neonBuild.stderr, /实现方使用 Neon/);
   assert.match(retry('antigravity', 'codex', '', { FIXTURE_DSH_CHANNEL: 'volc' }).stdout, /^volc\|.*实现方使用 Codex/);
   cooldown(dir, 'codex');
   const blocked = retry('antigravity', 'opencode', 'deepseek-v4.1-flash', { FIXTURE_DSH_CHANNEL: 'volc' });
   assert.equal(blocked.status, 1);
   assert.match(blocked.stderr, /没有可用的非 Claude 通道.*Codex 额度用完/);
+});
+
+test('ACC-harness-route-12(d)：按失败通道改派，依次停用候选验证完整顺序', { skip: posixOnly }, () => {
+  const dir = sandbox();
+  withAgy(dir);
+  const both = { FIXTURE_DSH_CHANNEL: 'volc,qwen' };
+  const cases = [
+    ['engineer', 'codex', [['', 'volc'], ['opencode', 'antigravity']]],
+    ['engineer', 'antigravity', [['', 'codex'], ['codex', 'volc']]],
+    ['acceptance', 'opencode', [['', 'codex'], ['codex', 'antigravity']]],
+    ['engineer', 'opencode', [['', 'qwen'], ['opencode', 'codex'], ['opencode,codex', 'antigravity']]],
+  ];
+  for (const [role, replacing, order] of cases) {
+    for (const [avoid, expected] of order) {
+      const providers = replacing === 'opencode' ? { ...both, ARKCLI_CODING_PLAN_API_KEY: '' } : both;
+      const result = channel(dir, ['--role', role, '--replacing-agent', replacing, '--avoid-agents', avoid], providers);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout.split('|')[0], expected, `${role} / ${replacing} / ${avoid}`);
+    }
+  }
+  const retryRework = (previous, replacing) => channel(dir, ['--role', 'rework', '--round', '2',
+    '--previous-agent', previous, '--replacing-agent', replacing, '--avoid-agents', replacing, '--startup-retry'], both);
+  assert.match(retryRework('codex', 'antigravity').stdout, /^codex\|/);
+  assert.match(retryRework('opencode', 'codex').stdout, /^antigravity\|/);
 });
 
 test('route-09(b)：已停用的 label 或覆盖会记日志，DeepSeek 显式路由仍可用', { skip: posixOnly }, () => {

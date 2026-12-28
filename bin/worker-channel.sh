@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 选 worker 的通道与模型（ACC-harness-route-09）。
+# 选 worker 的通道与模型（ACC-harness-route-12）。
 # 输出单行 <通道>|<模型>|<原因>，通道为 codex / antigravity / volc / qwen。
 # 退出码 1 时不派工，stderr 写明原因。
 # 用法：bin/worker-channel.sh --role engineer|rework|acceptance [--labels a,b] [--round N]
@@ -158,7 +158,7 @@ for label in model:sonnet model:opus; do
   if has_label "$label"; then add_reason "该 label 已停用（${label}）"; fi
 done
 
-PREFERRED=(codex antigravity opencode)
+PREFERRED=(codex opencode antigravity)
 ACTION="改派"
 PRIMARY="默认先用 Codex"
 if has_label model:neon; then
@@ -186,7 +186,7 @@ if [ "$ROLE" = "acceptance" ]; then
       PREVIOUS_AGENT="codex"
     fi
   fi
-  PREFERRED=(opencode antigravity codex)
+  PREFERRED=(opencode codex antigravity)
   PRIMARY="验收优先 DeepSeek"
   ACTION="验收改用"
 elif [ "$late_rework" -eq 1 ]; then
@@ -198,46 +198,60 @@ elif [ "$late_rework" -eq 1 ]; then
     *) PREFERRED=(codex antigravity); PRIMARY="返工第 ${ROUND} 轮，换 Codex 或 Neon" ;;
   esac
   if ! has_label model:deepseek && [ "$PREVIOUS_AGENT" != "opencode" ]; then
-    PREFERRED+=(opencode)
+    case "$last_agent" in
+      codex)
+        PREFERRED=(opencode antigravity)
+        PRIMARY="返工第 ${ROUND} 轮，上一轮用 Codex → 换 DeepSeek"
+        ;;
+      antigravity) PREFERRED+=(opencode) ;;
+      *) PREFERRED=(codex opencode antigravity) ;;
+    esac
   fi
   # 换不了模型时仍由上一轮的通道返工，不让单子停到额度恢复（ACC-harness-route-11）。
   case "$last_agent" in codex|antigravity) PREFERRED+=("$last_agent") ;; esac
 fi
 
 unavailable_reason="额度不可用"
+startup_rework_candidates=""
 if [ "$STARTUP_RETRY" -eq 1 ]; then
   unavailable_reason="启动不可用"
-  if [ "$ROLE" != "acceptance" ] && { [ "$late_rework" -eq 1 ] || has_label model:deepseek || [ "${IMPL_CHANNEL:-}" = "dsh" ]; }; then
-    # 保留返工换模型和显式 DeepSeek 的候选限制，跳过已经启动失败的通道。
+  if [ "$ROLE" != "acceptance" ] && { has_label model:deepseek || [ "${IMPL_CHANNEL:-}" = "dsh" ]; }; then
+    # 保留显式 DeepSeek 的候选限制，跳过已经启动失败的通道。
     REPLACING_AGENT=""
+  elif [ "$late_rework" -eq 1 ]; then
+    # 返工按启动失败的通道重排，但只在该轮原有候选中改派。
+    startup_rework_candidates="${PREFERRED[*]}"
+  fi
+fi
+
+if [ -z "$REPLACING_AGENT" ] || [ -n "$startup_rework_candidates" ]; then
+  if [ "$ROLE" != "acceptance" ]; then
+    case "${IMPL_MODEL:-}" in
+      sonnet|opus) add_reason "IMPL_MODEL=${IMPL_MODEL} 已停用" ;;
+      '') ;;
+      *) printf 'worker-channel: 未知 IMPL_MODEL %s\n' "$IMPL_MODEL" >&2; exit 1 ;;
+    esac
+    case "${IMPL_CHANNEL:-}" in
+      dsh) PREFERRED=(opencode); PRIMARY="IMPL_CHANNEL=dsh 强制" ;;
+      claude) add_reason "IMPL_CHANNEL=claude 已停用" ;;
+      '') ;;
+      *) printf 'worker-channel: 未知 IMPL_CHANNEL %s\n' "$IMPL_CHANNEL" >&2; exit 1 ;;
+    esac
   fi
 fi
 
 case "$REPLACING_AGENT" in
-  codex) PREFERRED=(antigravity opencode); add_reason "Codex ${unavailable_reason}" ;;
+  codex) PREFERRED=(opencode antigravity); add_reason "Codex ${unavailable_reason}" ;;
   antigravity) PREFERRED=(codex opencode); add_reason "Neon ${unavailable_reason}" ;;
   opencode)
     if [ "$ROLE" = "acceptance" ]; then
-      PREFERRED=(antigravity codex)
+      PREFERRED=(codex antigravity)
     else
       PREFERRED=(opencode codex antigravity)
     fi
     add_reason "DeepSeek ${unavailable_reason}"
     ;;
   '')
-    if [ "$ROLE" != "acceptance" ]; then
-      case "${IMPL_MODEL:-}" in
-        sonnet|opus) add_reason "IMPL_MODEL=${IMPL_MODEL} 已停用" ;;
-        '') ;;
-        *) printf 'worker-channel: 未知 IMPL_MODEL %s\n' "$IMPL_MODEL" >&2; exit 1 ;;
-      esac
-      case "${IMPL_CHANNEL:-}" in
-        dsh) PREFERRED=(opencode); PRIMARY="IMPL_CHANNEL=dsh 强制" ;;
-        claude) add_reason "IMPL_CHANNEL=claude 已停用" ;;
-        '') ;;
-        *) printf 'worker-channel: 未知 IMPL_CHANNEL %s\n' "$IMPL_CHANNEL" >&2; exit 1 ;;
-      esac
-    fi
     add_reason "$PRIMARY"
     ;;
   *) printf 'worker-channel: 未知改派来源 %s\n' "$REPLACING_AGENT" >&2; exit 1 ;;
@@ -256,6 +270,9 @@ self_accept_candidate=0
 fallback=0
 [ -z "$REPLACING_AGENT" ] || fallback=1
 for candidate in "${PREFERRED[@]}"; do
+  if [ -n "$startup_rework_candidates" ] && [[ " $startup_rework_candidates " != *" $candidate "* ]]; then
+    continue
+  fi
   case "$candidate" in
     codex) name="Codex"; ch="codex"; model="$CODEX_MODEL" ;;
     antigravity) name="Neon"; ch="antigravity"; model="$NEON_MODEL" ;;

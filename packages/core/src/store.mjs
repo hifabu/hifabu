@@ -9,7 +9,7 @@ import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep,
 import { types } from "node:util";
 import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit, MISSED_WHILE_LOGGED_OUT, SHIPINHAO_PUBLIC_RECONFIRM, RESTORED_BY_OPERATOR, TIKTOK_APP_RECONFIRM, PUBLISH_TRANSITIONS } from "./index.mjs";
 import { queueCollect, queuePublish } from "./runner.mjs";
-import { INTERNATIONAL_SUBMISSION_PLATFORMS, coverFrameProblem, currentVideoIdentity, publishClickLedger, publishSubmissionLedger, resolvePublishAsset, videoFingerprint } from "./publish-flow.mjs";
+import { CLICK_LEDGERS, INTERNATIONAL_SUBMISSION_PLATFORMS, coverFrameProblem, currentVideoIdentity, publishClickLedger, publishSubmissionLedger, resolvePublishAsset, videoFingerprint } from "./publish-flow.mjs";
 import {
   RANGE_DAYS, RANGE_MATURE_DAYS, RANK_WINDOW_DAYS, dailyCumulative, play24hWindow, postRatios, postValues, rankPosts, usualRange, withBaselines,
 } from "./baseline.mjs";
@@ -3974,10 +3974,10 @@ export function requeuePublish(row, patch, { clearSubmission, checked } = {}) {
         current.error_code !== row.error_code) {
       throw coded("publish_changed", "这条稿的状态已经变了，请刷新后查看");
     }
-    if (checked) {
+    if (checked || row.platform === "xiaohongshu") {
       const latest = submissionEvidence(current);
       if (!latest.readable) throw evidenceUnreadable(current);
-      if (latest.mark !== checked.mark) throw coded("publish_changed", "核对之后这条的发布记录又变了，没有重新排队。请重新核对");
+      if (checked ? latest.mark !== checked.mark : latest.records[0] !== null) throw coded("publish_changed", "核对之后这条的发布记录又变了，没有重新排队。请重新核对");
     }
     // 没有开始事件就说不清核对的是哪一次，照常重排，但不记成核对过。
     transitionPublish(row.id, "queued", { reason: "manual_retry", patch, checkedAttempt: checked?.attempt ?? undefined });
@@ -4172,12 +4172,11 @@ export function refusedRelayDeliveries(scope) {
 }
 
 const RUNNING_STATES = ["auto_running", "draft_running"];
-const CLICK_LEDGERS = { douyin: "抖音", shipinhao: "视频号" };
 
 /** 本机的提交记录原文。读不出来会抛错。 */
 function submissionRecords(row) {
   const { platform, id } = row;
-  if (CLICK_LEDGERS[platform]) return [publishClickLedger(platform, CLICK_LEDGERS[platform]).readPublishClick(id)];
+  if (Object.hasOwn(CLICK_LEDGERS, platform)) return [publishClickLedger(platform).readPublishClick(id)];
   // TikTok 的两个后端可以换着用，国际平台的记录一起查。
   const platforms = INTERNATIONAL_SUBMISSION_PLATFORMS.includes(platform) ? INTERNATIONAL_SUBMISSION_PLATFORMS
     : platform === "bilibili" ? [platform] : [];
@@ -5177,7 +5176,15 @@ const publishClaimed = (conn, id) =>
  * 要在写入用的同一个 BEGIN IMMEDIATE 事务里调用。rows 要有 id、platform。
  */
 export function assertNotClaimed(conn, rows, { code = "publish_started" } = {}) {
-  const started = rows.filter((row) => publishClaimed(conn, row.id));
+  const started = rows.filter((row) => {
+    if (publishClaimed(conn, row.id)) return true;
+    if (!Object.hasOwn(CLICK_LEDGERS, row.platform) || PUBLISHED_STATES.has(row.state)) return false;
+    try {
+      return publishClickLedger(row.platform).hasPublishClick(row.id);
+    } catch {
+      return true;
+    }
+  });
   if (!started.length) return;
   const names = [...new Set(started.map((row) => platformName(row.platform)))].join("、");
   throw coded(code, `${names} 已经开始发布，这次修改没有保存`);

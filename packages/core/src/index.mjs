@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID, createHash } from "node:crypto";
 import { eventForTransition, isKnownEvent } from "./events.mjs";
-import { publishClickLedger, publishSubmissionLedger, usesSubmissionLedger } from "./publish-flow.mjs";
+import { CLICK_LEDGERS, publishClickLedger, publishSubmissionLedger, usesSubmissionLedger } from "./publish-flow.mjs";
 import { backfillTimeSource } from "./time-source.mjs";
 import { frozenDeliveryOverrides, migrateAccountPosts, migrateDouyinPauses, migratePublishedEditBases, migrateRemovedAccountDrafts, migrateShipinhaoDrafts, recordPublishedPost } from "./store.mjs";
 
@@ -432,7 +432,7 @@ export function verifyEgressDeferral(row, lease) {
   if (!owned) throw deny();
   const platform = conn.prepare("SELECT platform FROM account WHERE id=?").get(row.account_id)?.platform;
   if (!platform || (usesSubmissionLedger(platform) && publishSubmissionLedger(platform).hasPublishClick(row.id)) ||
-      (["douyin", "shipinhao"].includes(platform) && publishClickLedger(platform, platform).hasPublishClick(row.id))) throw deny();
+      (Object.hasOwn(CLICK_LEDGERS, platform) && publishClickLedger(platform).hasPublishClick(row.id))) throw deny();
 }
 
 export function transitionPublish(publishId, to, { reason = null, patch = {}, input, screenshot, egressLease, checkedAttempt } = {}) {

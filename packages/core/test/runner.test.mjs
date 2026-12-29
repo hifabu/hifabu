@@ -4,7 +4,7 @@ import { execFile, spawn } from "node:child_process";
 import { test, before, beforeEach } from "node:test";
 import { promisify } from "node:util";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
@@ -15,7 +15,7 @@ const core = await import("../src/index.mjs");
 const { createRunner, MAX_ATTEMPTS, BACKOFF_MS } = await import("../src/runner.mjs");
 const { collectBudgetDay, getCollectBudget, nextCollectBudgetWindow, pauseAccount, migrateInternationalSubmissions, recordTikTokSubmission } = await import("../src/store.mjs");
 
-const { applyTerminalFailure, BilibiliUploadIncomplete, publishSubmissionLedger, INTERNATIONAL_SUBMISSION_PLATFORMS } = await import("../src/publish-flow.mjs");
+const { applyTerminalFailure, BilibiliUploadIncomplete, publishClickLedger, publishSubmissionLedger, INTERNATIONAL_SUBMISSION_PLATFORMS } = await import("../src/publish-flow.mjs");
 const { buildHandlers } = await import("../src/adapters.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { attachVersion } = await import("./fixtures/attach-version.mjs");
@@ -299,6 +299,65 @@ function queuedPublish(accountId = "a1") {
   const id = seedPublish(accountId);
   const runId = core.enqueue({ kind: "publish", targetType: "publish", targetId: id, lane: accountId });
   return { id, runId };
+}
+
+for (const readable of [true, false]) {
+  test(`ACC-pubowner-04 小红书点击后进程崩溃，重领时停止自动发布（账本可读：${readable}）`, async (t) => {
+    const accountId = `xhs-crash-${readable}`;
+    db().prepare("INSERT INTO account (id,platform,handle,created_at) VALUES (?,'xiaohongshu',?,1)").run(accountId, accountId);
+    const { id, runId } = queuedPublish(accountId);
+    attachVersion(db(), id);
+    const moduleUrl = (name) => JSON.stringify(new URL(`../src/${name}.mjs`, import.meta.url).href);
+    const child = spawn(process.execPath, ["--input-type=module", "--eval", `
+      import { buildHandlers } from ${moduleUrl("adapters")};
+      import { publishClickLedger } from ${moduleUrl("publish-flow")};
+      import { createRunner } from ${moduleUrl("runner")};
+      const ledger = publishClickLedger("xiaohongshu");
+      const handlers = buildHandlers([{
+        platform: "xiaohongshu", publish: "web", collect: "none",
+        adapter: { async publish({ publishId, beforeSubmit, withPublishOwnership }) {
+          beforeSubmit();
+          if (!withPublishOwnership(() => ledger.recordPublishClick(publishId, Date.now()))) {
+            throw new Error("无法登记点击");
+          }
+          process.send({ clicked: publishId });
+          return new Promise(() => {});
+        } },
+      }]);
+      await createRunner({ handlers }).tick();
+    `], { stdio: ["ignore", "ignore", "inherit", "ipc"] });
+    t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
+    const exited = once(child, "exit");
+    const [message] = await Promise.race([
+      once(child, "message"),
+      exited.then(() => { throw new Error("发布进程在登记点击前退出"); }),
+    ]);
+    assert.deepEqual(message, { clicked: id });
+    child.kill("SIGKILL");
+    assert.deepEqual(await exited, [null, "SIGKILL"]);
+
+    const ledger = publishClickLedger("xiaohongshu");
+    assert.equal(ledger.hasPublishClick(id), true, "旧进程已退出，点击记录仍在磁盘");
+    const file = join(core.paths().credentials, "xiaohongshu", "_state.json");
+    if (!readable) {
+      const saved = readFileSync(file);
+      t.after(() => writeFileSync(file, saved));
+      writeFileSync(file, "corrupt");
+    }
+    const { default: adapter } = await import("../../adapter-xiaohongshu/src/index.mjs");
+    let repeatClicks = 0;
+    const handlers = buildHandlers([{
+      platform: "xiaohongshu", publish: "web", collect: "none",
+      adapter: { ...adapter, async publish() { repeatClicks++; throw new Error("重领不应调用发布"); } },
+    }]);
+    const at = runRow(runId).lease_until;
+    const restarted = createRunner({ handlers, now: () => at });
+    await restarted.tick();
+    assert.equal(repeatClicks, 0, "旧进程的一次点击是唯一的点击");
+    assert.equal(publishRow(id).state, "notify_pending");
+    assert.equal(publishRow(id).error_code, "result_unconfirmed");
+    assert.equal(runRow(runId).state, "done");
+  });
 }
 
 test("ACC-bigupload-01/02 B 站上传逾 30 分钟仍续租，停止心跳后回收，迟到的失败保留账本", async (t) => {

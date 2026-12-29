@@ -251,11 +251,13 @@ driver 先校验顶层页面的域名，再识别登录路径和风控路径。�
 适配器可通过 `onDiagnostic(state)` 登记随取样更新的诊断，或把诊断放在抛出的错误的 `sampleDiagnostic` 字段里。
 阶段只用 `open_browser`、`open_page`、`wait_for_api`、`read_response`。可以附最后页面 URL、固定的原因枚举和按域名、CDP 资源类型、HTTP 状态码统计的响应数。core 只将白名单字段写入 `component.failed`，去掉 URL 的查询参数和片段并遮盖路径里的标识符。页面文字、Cookie、请求头、响应内容和原始报错文字不进事件。系统页通过现有事件接口读取取样诊断。
 
-## 发布租约与点击边界（ACC-pubowner-01～03）
+## 发布租约与点击边界（ACC-pubowner-01～04）
 
 队列发布由 core 持有租约。写入发布结果和续租前，core 在 SQLite 写事务内核对运行状态、领取次数、心跳和到期时间，并确认租约仍有效。租约收回时，core 中止原执行并释放本机名额。
 
-抖音、小红书和视频号从驱动的 `beforePress` 调用 core 提供的 `beforeSubmit()`。小红书的视频、图文和验证码之后的再次点击都走同一检查。抖音、视频号还用 `withPublishOwnership(recordClick)` 在 SQLite 写锁内重新核对租约，并同步写入已有的本地点击账本。取得写锁时租约已失效则不登记、不点击。事务退出后驱动立即发送按下事件。重领发现记录即转为 `result_unconfirmed`。小红书的点击记录落盘由 #1444 处理。
+抖音、小红书和视频号从驱动的 `beforePress` 调用 core 提供的 `beforeSubmit()`。首次点击用 `withPublishOwnership(recordClick)` 在 SQLite 写锁内重新核对租约，并通过 `publishClickLedger` 同步写入本机点击账本。租约失效、已有记录或写入失败时停止点击。事务退出后驱动立即发送按下事件。小红书的视频和图文使用同一个点击入口。验证码处理后仍需通过原有的平台结果和页面核对，并由原任务再次核对租约，沿用首次点击的记录。
+
+小红书重领时发现记录或无法读取记录，都会转为 `result_unconfirmed`。发布机在现有的 `publish.retry` 流程中核对结果，经用户确认未发布，再在写锁内检查证据版本、清理本次记录并重新排队。
 
 `stillCurrent()` 供适配器在中止和收尾时检查所有权。失去租约时调用驱动的 `closeExclusiveTab(tab)`，只关本次任务仍独占的标签。驱动发现标签被复用，就撤销原调用者的独占关闭资格。
 

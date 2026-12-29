@@ -17,7 +17,7 @@ const core = await import("../../core/src/index.mjs");
 const { buildHandlers } = await import("../../core/src/adapters.mjs");
 const { validateAdapter } = await import("../../core/src/contract.mjs");
 const { AdapterError } = await import("../../core/src/errors.mjs");
-const { applyPublishError, applyPublishResult } = await import("../../core/src/publish-flow.mjs");
+const { applyPublishError, applyPublishResult, publishClickLedger } = await import("../../core/src/publish-flow.mjs");
 const { publishAttemptEvidenceFile, showWork } = await import("../../core/src/store.mjs");
 const { createRunner, queuePublish } = await import("../../core/src/runner.mjs");
 const adapter = (await import("../src/index.mjs")).default;
@@ -906,7 +906,7 @@ test("planNote uses the title edited before confirmation (overrides.title)", () 
 const { buildToday, showWorkInScope } = await import("../../core/src/overview.mjs");
 const { XHS_VERIFICATION_MESSAGE, XHS_VERIFICATION_TIMEOUT } = await import("../../core/src/events.mjs");
 
-function verificationPage({ before = false, scenario, permissionError = false } = {}) {
+function verificationPage({ before = false, scenario, permissionError = false, onPress } = {}) {
   const calls = [];
   const frames = [];
   let challenge = false;
@@ -975,6 +975,7 @@ function verificationPage({ before = false, scenario, permissionError = false } 
     async clickInShadow(_host, _text, { beforePress }) {
       if (await beforePress() === false) return false;
       action("submit");
+      onPress?.();
       clicks++;
       if ((scenario === "normal" && clicks === 1) || clicks === 2) receipt();
       else {
@@ -1037,7 +1038,9 @@ for (const scenario of ["auto", "retry", "existing", "unreadable", "uncertain-re
     const publishId = fixture(asset);
     const { work_id: workId } = db().prepare("SELECT work_id FROM publish WHERE id = ?").get(publishId);
     const before = ["auto", "manual-before", "timeout-before"].includes(scenario);
-    const fake = verificationPage({ scenario, before });
+    const ledger = publishClickLedger("xiaohongshu");
+    const recordsAtPress = [];
+    const fake = verificationPage({ scenario, before, onPress: () => recordsAtPress.push(ledger.readPublishClick(publishId)) });
     const actualNow = Date.now;
     let offset = 0;
     t.mock.method(Date, "now", () => actualNow() + offset);
@@ -1115,12 +1118,29 @@ for (const scenario of ["auto", "retry", "existing", "unreadable", "uncertain-re
     }
     assert.equal(fake.uploads(), 1);
     assert.equal(fake.clicks(), ["retry", "image"].includes(scenario) ? 2 : before && scenario !== "auto" ? 0 : 1);
+    const clickRecord = ledger.readPublishClick(publishId);
+    assert.equal(clickRecord !== null, fake.clicks() > 0, "只有自动点发布才登记");
+    assert.deepEqual(recordsAtPress, Array(fake.clicks()).fill(clickRecord), "按下前已有记录，扫码重试沿用首次记录");
     assert.equal(waitingCount, scenario === "auto" ? 2 : 1);
     assert.equal(clearCount, waitingCount);
     assert.equal(fake.calls.filter(([name]) => name === "goto").length, 1);
     assert.equal(fake.calls.filter(([name]) => name === "manager-goto").length, Number(["retry", "image", "existing", "unreadable", "uncertain-receipt", "disabled", "left-form"].includes(scenario)));
   });
 }
+
+test("ACC-pubowner-04 点击登记发现已有记录时不覆盖、不按下", async () => {
+  const publishId = fixture(join(imageDir("already-registered", ["clip.mp4"]), "clip.mp4"));
+  const ledger = publishClickLedger("xiaohongshu");
+  const fake = verificationPage({ scenario: "normal" });
+  const click = fake.tab.clickInShadow;
+  fake.tab.clickInShadow = (...args) => {
+    assert.equal(ledger.recordPublishClick(publishId, 123), true);
+    return click(...args);
+  };
+  await assert.rejects(adapter.publish({ publishId, ...fake }), { code: "result_unconfirmed" });
+  assert.equal(fake.clicks(), 0);
+  assert.equal(ledger.readPublishClick(publishId), "123");
+});
 
 for (const submitted of [false, true]) {
   for (const image of [false, true]) {

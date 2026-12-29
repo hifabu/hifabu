@@ -288,7 +288,7 @@ function findPublishedVideo(response, plan, clickedAt) {
   return matches.length === 1 ? matches[0] : null;
 }
 
-export async function publishFilledForm(tab, plan, { step, signal, recordClick, beforeSubmit, listTimeoutMs = 60e3 }) {
+export async function publishFilledForm(tab, plan, { step, signal, recordClick, beforeSubmit, withPublishOwnership, listTimeoutMs = 60e3 }) {
   const point = await at(tab, `(R) => {
     const buttons = [...(R?.querySelectorAll('button') ?? [])].filter((e) => e.offsetParent && e.innerText.trim() === '发表');
     if (buttons.length !== 1) return null;
@@ -310,14 +310,13 @@ export async function publishFilledForm(tab, plan, { step, signal, recordClick, 
   try {
     signal?.throwIfAborted();
     step("点「发表」");
-    let clickedAt = beforeSubmit ? null : recordClick();
+    let clickedAt;
     const read = async () => {
       await tab.click(point, { beforePress: () => {
         signal?.throwIfAborted();
-        if (beforeSubmit) {
-          beforeSubmit();
-          clickedAt = recordClick();
-        }
+        beforeSubmit?.();
+        clickedAt = withPublishOwnership ? withPublishOwnership(recordClick) : recordClick();
+        if (clickedAt === undefined) throw new AdapterError("timeout", "发布任务已被收回");
       } });
       signal?.throwIfAborted();
       step("到「内容管理 → 视频」核对");

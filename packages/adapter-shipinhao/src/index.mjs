@@ -17,7 +17,7 @@ import { basename, resolve } from "node:path";
 import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { getPublishRow, publishClickLedger, resolvePublishAsset, resolvePublishCopy } from "../../core/src/publish-flow.mjs";
-import { openAccount, closeAccount, closeLoginWindow, hasLiveBrowser, browserReady, evidencePath } from "../../driver-browser/src/index.mjs";
+import { openAccount, closeAccount, closeExclusiveTab, closeLoginWindow, hasLiveBrowser, browserReady, evidencePath } from "../../driver-browser/src/index.mjs";
 import { createBrowserSample } from "../../driver-browser/src/web-sample.mjs";
 import { planDraft } from "./copy.mjs";
 import { fillDraft, publishFilledForm, CREATE, VIDEO_LIST } from "./form.mjs";
@@ -67,7 +67,7 @@ async function withEvidence(tab, accountId, tag, err) {
   return e;
 }
 
-async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, onNote, beforeSubmit, tab: injectedTab = null, fillOptions = {} } = {}) {
+async function publish({ publishId, asset: given = null, copy: givenCopy = null, covers: selectedCovers, dryRun = false, signal, onStep, onUploadProgress, onNote, beforeSubmit, withPublishOwnership, stillCurrent, tab: injectedTab = null, fillOptions = {} } = {}) {
   if (typeof publishId !== "string" || !publishId.trim()) throw new AdapterError("unknown", "publishId 必须是非空字符串");
   if (!dryRun) {
     const recorded = publishClickError(publishId);
@@ -98,12 +98,16 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
   let clicked = false;
   const onAbort = () => {
     aborted = true;
-    if (!clicked && accountId && !injectedTab) closeAccount(accountId).catch(() => {});
+    if (stillCurrent?.() === false) {
+      if (!injectedTab) closeExclusiveTab(tab)?.catch(() => {});
+    } else if (!clicked && accountId && !injectedTab) {
+      closeAccount(accountId).catch(() => {});
+    }
   };
   signal?.addEventListener("abort", onAbort, { once: true });
   try {
     if (!tab) {
-      tab = await openCreatorTab({ accountId, onNote });
+      tab = await openCreatorTab({ accountId, onNote, signal });
       if (await probeLogin(tab) === "expired") throw new AdapterError("auth", EXPIRED_DETAIL);
       await tab.goto(CREATE);
     }
@@ -119,7 +123,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       return { dryRun: true, target, form: result.form, screenshot, ...(result.notes.length ? { notes: result.notes } : {}) };
     }
     const outcome = await publishFilledForm(tab, plan, {
-      listTimeoutMs: fillOptions.listTimeoutMs, step, signal, beforeSubmit,
+      listTimeoutMs: fillOptions.listTimeoutMs, step, signal, beforeSubmit, withPublishOwnership,
       recordClick() {
         const clickedAt = Date.now();
         if (!ledger.recordPublishClick(publishId, clickedAt)) throw publishClickError(publishId);
@@ -152,7 +156,9 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
     throw await withEvidence(tab, accountId, "publish", err);
   } finally {
     signal?.removeEventListener("abort", onAbort);
-    if (aborted) await closeAccount(accountId).catch(() => {});
+    if (stillCurrent?.() === false) {
+      if (!injectedTab) await closeExclusiveTab(tab)?.catch(() => {});
+    } else if (aborted) await closeAccount(accountId).catch(() => {});
     else if (!injectedTab) await tab?.close().catch(() => {});
   }
 }

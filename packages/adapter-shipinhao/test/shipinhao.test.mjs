@@ -8,7 +8,8 @@ import { mkdtempSync, writeFileSync, readdirSync, readFileSync, statSync } from 
 import { tmpdir } from "node:os";
 import { join, dirname, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { capturePublishOpen } from "../../core/test/fixtures/capture-publish-open.mjs";
+import { attachVersion } from "../../core/test/fixtures/attach-version.mjs";
+import { capturePublishOpen, loadAdapterWithPublishBrowser } from "../../core/test/fixtures/capture-publish-open.mjs";
 
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-sph-"));
 
@@ -19,6 +20,8 @@ const { fillDraft, setPace, UPLOAD_TIMEOUT_MS, CREATE } = await import("../src/f
 const { startQrLogin, qrLoginStatus, QR_SESSION_MS } = await import("../src/login.mjs");
 const { ChannelsMock, fakeTab, LIST_PATH } = await import("../fixtures/channels-mock.mjs");
 const { validateAdapter } = await import("../../core/src/contract.mjs");
+const { buildHandlers } = await import("../../core/src/adapters.mjs");
+const { createRunner } = await import("../../core/src/runner.mjs");
 const { AdapterError } = await import("../../core/src/errors.mjs");
 
 setPace(0.001); // 页面动画级别的等待压到几乎为零；超时与重试次数照旧
@@ -518,3 +521,71 @@ test("ACC-shipinhao-06 10 分钟没人扫：会话作废，按过期处理", asy
     Date.now = real;
   }
 });
+
+for (const stage of ["beforePress", "afterPress"]) {
+  test(`ACC-pubowner-02 视频号在 ${stage} 收回租约，旧任务最多点一次`, async () => {
+    const publishId = `pub_owner_${stage}`;
+    const accountId = `acc_owner_${stage}`;
+    const at = Date.now();
+    db().prepare("INSERT INTO account (id, platform, handle, created_at) VALUES (?, 'shipinhao', ?, ?)").run(accountId, accountId, at);
+    db().prepare("INSERT INTO work (id, title, asset_path, created_at) VALUES (?, ?, ?, ?)").run(publishId, plan().shortTitle, VIDEO, at);
+    db().prepare("INSERT INTO publish (id, work_id, account_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)").run(publishId, publishId, accountId, at, at);
+    attachVersion(db(), publishId);
+    const runId = core.enqueue({ kind: "publish", targetType: "publish", targetId: publishId, lane: accountId });
+    let now = at;
+    const first = new ChannelsMock();
+    const tab = fakeTab(first);
+    const nextTab = fakeTab(new ChannelsMock());
+    const fixtureBrowser = await loadAdapterWithPublishBrowser(new URL("../src/index.mjs", import.meta.url), [tab, nextTab]);
+    const click = tab.click;
+    let replacement;
+    let oldAdapter;
+    let calls = 0;
+    const handlers = buildHandlers([{
+      ...validateAdapter(adapter),
+      adapter: { ...fixtureBrowser.adapter, publish(input) {
+        calls++;
+        assert.equal(calls, 1, "已有点击记录时重领不能进入浏览器");
+        oldAdapter = fixtureBrowser.adapter.publish({
+          ...input, copy: { title: plan().shortTitle, body: "正文" }, fillOptions: { listTimeoutMs: 35 },
+        });
+        return oldAdapter;
+      } },
+    }]);
+    const reclaimer = createRunner({ now: () => now, handlers });
+    const reclaim = async () => {
+      now = db().prepare("SELECT lease_until FROM run WHERE id=?").get(runId).lease_until;
+      if (stage === "afterPress") assert.equal(adapter.publishClickError(publishId)?.code, "result_unconfirmed");
+      await reclaimer.sweep();
+      if (stage === "afterPress") assert.equal(await reclaimer.tick(), 1);
+      else {
+        replacement = reclaimer.claim();
+        await fixtureBrowser.openTab({ accountId });
+        await runner.sweep();
+      }
+    };
+    tab.click = async (point, options) => {
+      if (first.hitAt(...point)?.innerText.trim() === "发表") {
+        if (stage === "beforePress") await reclaim();
+        await click(point, options);
+        if (stage === "afterPress") await reclaim();
+      } else await click(point, options);
+    };
+    const runner = createRunner({ now: () => now, handlers });
+    await runner.tick();
+    assert.equal(calls, 1);
+    assert.equal(first.log.filter((line) => line === "click:发表").length, Number(stage === "afterPress"),
+      db().prepare("SELECT last_error FROM run WHERE id=?").get(runId).last_error ?? first.log.join("\n"));
+    if (stage === "afterPress") assert.equal(core.open().prepare("SELECT error_code FROM publish WHERE id=?").get(publishId).error_code, "result_unconfirmed");
+    else {
+      assert.equal(replacement?.id, runId);
+      await assert.rejects(oldAdapter, /发布任务已被收回/);
+      assert.equal(adapter.publishClickError(publishId), null);
+      assert.equal(fixtureBrowser.browser.accountCloses, 0);
+      assert.equal(tab.closed, true);
+      assert.equal(nextTab.closed, false);
+      await nextTab.goto(CREATE);
+      assert.match(await nextTab.url(), /\/platform\/post\/create/);
+    }
+  });
+}

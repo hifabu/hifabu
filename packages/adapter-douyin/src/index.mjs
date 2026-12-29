@@ -606,7 +606,7 @@ export function createAdapter({
     }
   }
 
-  async function publishAndVerify(ctx, { publishId, title, signal, step, beforeSubmit }) {
+  async function publishAndVerify(ctx, { publishId, title, signal, step, beforeSubmit, withPublishOwnership }) {
     const { tab } = ctx;
     await tab.eval(page.removeOverlays).catch(() => 0);
     const point = await pointOrNull(tab, page.findButton, page.T.publish);
@@ -615,15 +615,18 @@ export function createAdapter({
     step("点「发布」");
     let clickedAt;
     const recordClick = () => {
-      checkAbort(signal);
-      beforeSubmit?.();
       const at = now();
       if (!ledger.recordPublishClick(publishId, at)) throw clickRecorded();
-      clickedAt = at;
+      return at;
     };
-    if (!beforeSubmit) recordClick();
+    const beforePress = () => {
+      checkAbort(signal);
+      beforeSubmit?.();
+      clickedAt = withPublishOwnership ? withPublishOwnership(recordClick) : recordClick();
+      if (clickedAt === undefined) throw new AdapterError("timeout", "发布任务已被收回");
+    };
     try {
-      await tab.click(point, beforeSubmit ? { beforePress: recordClick } : undefined);
+      await tab.click(point, { beforePress });
       await waitAfterClick(ctx, signal, "点发布之后", TIMEOUTS.publish,
         (tab) => tab.eval(page.publishOutcome, page.T.publishSuccess), "没有等到抖音跳转或显示发布成功");
 
@@ -636,7 +639,9 @@ export function createAdapter({
   }
 
   // 彩排和真发共用发布前的填表及回读步骤，彩排在实际点击发布前返回截图。
-  async function run({ tab, accountId, plan, asset, cover, notes, signal, onStep, onUploadProgress, onUploadStage, publishId, dryRun, beforeSubmit }) {
+  async function run({ tab, accountId, plan, asset, cover, notes, signal, onStep, onUploadProgress, onUploadStage, publishId, dryRun, beforeSubmit, withPublishOwnership }) {
+    const record = withPublishOwnership ?? ((write) => write());
+    const saveCoverOutcome = (outcome, payload) => record(() => recordCoverOutcome(publishId, outcome, payload));
     const ctx = ctxOf(tab, accountId);
     const steps = [];
     const step = (name) => {
@@ -674,20 +679,20 @@ export function createAdapter({
         await guard(ctx, "设置封面");
         const evidence = await captureCoverFailure(ctx, dialogDom);
         const message = `封面没设上：${err.message}`;
-        if (!dryRun) recordCoverOutcome(publishId, "cover_not_set", { code: "cover_not_set", platform: PLATFORM, message, evidence });
+        if (!dryRun) saveCoverOutcome("cover_not_set", { code: "cover_not_set", platform: PLATFORM, message, evidence });
         notes.push(message);
         if (!(await dismissCover(ctx, signal))) {
           checkAbort(signal);
           const blocked = new AdapterError("flaky_ui", "抖音封面弹窗关不掉，没有发布", { cause: err, evidence });
-          if (!dryRun) emit({
+          if (!dryRun) record(() => emit({
             type: "publish.attempt_failed", severity: "warn", publishId,
             payload: { error_code: blocked.code, message: blocked.message, evidence },
-          });
+          }));
           throw blocked;
         }
       }
       if (coverSet && !dryRun) {
-        recordCoverOutcome(publishId, "cover_set", { filename: basename(cover) });
+        saveCoverOutcome("cover_set", { filename: basename(cover) });
       }
     }
     await applyDefaultCover(ctx);
@@ -698,15 +703,16 @@ export function createAdapter({
       return { steps, evidence: shot ?? undefined };
     }
 
-    return publishAndVerify(ctx, { publishId, title: plan.title, signal, step, beforeSubmit });
+    return publishAndVerify(ctx, { publishId, title: plan.title, signal, step, beforeSubmit, withPublishOwnership });
   }
 
   // ---------------------------------------------------------------- 发布
 
-  async function publish({ publishId = null, asset: given = null, copy = null, covers: selectedCovers, dryRun = false, preview = null, signal = null, onStep = null, onUploadProgress, onUploadStage, onNote, beforeSubmit } = {}) {
+  async function publish({ publishId = null, asset: given = null, copy = null, covers: selectedCovers, dryRun = false, preview = null, signal = null, onStep = null, onUploadProgress, onUploadStage, onNote, beforeSubmit, withPublishOwnership, stillCurrent } = {}) {
     let tab = null;
     let accountId = null;
-    const closeOnAbort = () => void tab?.close().catch(() => {});
+    const close = () => stillCurrent?.() === false ? realDriver.closeExclusiveTab(tab) : tab?.close();
+    const closeOnAbort = () => void close()?.catch(() => {});
     try {
       const row = accountOf(publishId, preview?.accountId);
       accountId = row?.account_id ?? null;
@@ -752,7 +758,7 @@ export function createAdapter({
 
       tab = await open({ accountId, onNote });
       signal?.addEventListener("abort", closeOnAbort, { once: true });
-      const out = await run({ tab, accountId, plan, asset: media, cover, notes, signal, onStep, onUploadProgress, onUploadStage, publishId, dryRun, beforeSubmit });
+      const out = await run({ tab, accountId, plan, asset: media, cover, notes, signal, onStep, onUploadProgress, onUploadStage, publishId, dryRun, beforeSubmit, withPublishOwnership });
       if (plan.droppedTopics.length) notes.push(`话题超过 ${MAX_TOPICS} 个或过长，没有填：${plan.droppedTopics.map((t) => `#${t}`).join(" ")}`);
 
       return {
@@ -765,7 +771,7 @@ export function createAdapter({
       throw await withEvidence(tab, accountId, "douyin-publish", err);
     } finally {
       signal?.removeEventListener("abort", closeOnAbort);
-      await tab?.close().catch(() => {});
+      await close()?.catch(() => {});
     }
   }
 

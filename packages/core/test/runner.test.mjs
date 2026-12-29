@@ -1,12 +1,13 @@
 // The runner loop is the part that can silently lose work, so the tests here are about failure:
 // a crashed process, a handler that throws, one account that must not run two jobs at once.
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { test, before, beforeEach } from "node:test";
 import { promisify } from "node:util";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { once } from "node:events";
 
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-runner-"));
 
@@ -737,3 +738,86 @@ test("ACC-net-route-11 没有提交记录的过期执行仍按普通中断计数
   assert.equal(runRow(runId).state, "queued");
   assert.equal(runRow(runId).attempts, 2);
 });
+
+for (const first of ["heartbeat", "sweep"]) {
+  test(`ACC-pubowner-01 休眠后 ${first} 先执行，过期发布不能续租且释放运行名额`, async (t) => {
+    t.mock.timers.enable({ apis: ["setInterval"] });
+    const { id, runId } = queuedPublish();
+    const entered = Promise.withResolvers();
+    const completion = Promise.withResolvers();
+    let at = Date.now();
+    const runner = createRunner({ now: () => at, concurrency: 1, heartbeatMs: 10, handlers: {
+      publish(run, _budget, execution) {
+        if (run.attempts > 0) return;
+        entered.resolve(execution.signal);
+        return completion.promise;
+      },
+    } });
+    const publishing = runner.tick();
+    const signal = await entered.promise;
+    const original = runRow(runId);
+    at = original.lease_until;
+    if (first === "heartbeat") {
+      t.mock.timers.tick(10);
+      assert.deepEqual(runRow(runId), original);
+      assert.equal(signal.aborted, true);
+    }
+    assert.equal(await runner.tick(), 1, "同一 runner 释放名额后可以清扫并重领");
+    assert.equal(await publishing, 1, "被收回的执行无需等旧处理器返回");
+    assert.equal(signal.aborted, true);
+    assert.equal(runRow(runId).attempts, 1);
+    assert.equal(runRow(runId).state, "done");
+    assert.equal(runRow(runId).target_id, id);
+    completion.resolve();
+  });
+}
+
+for (const action of ["heartbeat", "finish"]) {
+  test(`ACC-pubowner-01 等待 SQLite 写锁时过期：${action} 不写入`, async (t) => {
+    t.mock.timers.enable({ apis: ["setInterval"] });
+    const { runId } = queuedPublish();
+    const entered = Promise.withResolvers();
+    const completion = Promise.withResolvers();
+    const releaseFile = join(process.env.HIFABU_HOME, `released-publish-lock-${action}`);
+    let at = Date.now();
+    const runner = createRunner({
+      heartbeatMs: 10,
+      now: () => existsSync(releaseFile) ? at + 1 : at,
+      handlers: { publish(_run, _budget, execution) { entered.resolve(execution); return completion.promise; } },
+    });
+    const publishing = runner.tick();
+    const execution = await entered.promise;
+    const original = runRow(runId);
+    at = original.lease_until - 1;
+    const coreUrl = new URL("../src/index.mjs", import.meta.url).href;
+    const child = spawn(process.execPath, ["--input-type=module", "--eval", `
+        import { open } from ${JSON.stringify(coreUrl)};
+        import { writeFileSync } from "node:fs";
+        const conn = open();
+        conn.exec("BEGIN IMMEDIATE");
+        process.send("locked");
+        process.once("message", () => {
+          setTimeout(() => {
+            writeFileSync(${JSON.stringify(releaseFile)}, "");
+            conn.exec("COMMIT");
+            process.disconnect();
+          }, 100);
+        });
+      `], {
+      stdio: ["ignore", "ignore", "inherit", "ipc"],
+    });
+    t.after(() => { if (child.exitCode === null) child.kill(); });
+    await once(child, "message");
+    assert.equal(execution.stillCurrent(), true);
+    child.send("release");
+    if (action === "heartbeat") {
+      t.mock.timers.tick(10);
+      assert.equal(execution.signal.aborted, true);
+      assert.deepEqual(runRow(runId), original);
+    }
+    completion.resolve();
+    assert.equal(await publishing, 1);
+    assert.equal(existsSync(releaseFile), true, "等到了独立进程释放写锁");
+    assert.deepEqual(runRow(runId), original);
+  });
+}

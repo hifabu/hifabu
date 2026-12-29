@@ -3874,9 +3874,10 @@ export function rotateTikTokCredentials({ stage, isBusy, expectedImpact }) {
 }
 
 /** 旧视频号稿的授权只覆盖草稿，不能用作公开发布授权。 */
-export function migrateShipinhaoDrafts(publishId = null) {
+export function migrateShipinhaoDrafts(publishId = null, assertOwnership) {
   const conn = open();
   return inTransaction(() => {
+    assertOwnership?.();
     const rows = conn.prepare(
       `SELECT p.id, p.state, p.overrides_json FROM publish p JOIN account a ON a.id = p.account_id
         WHERE a.platform = 'shipinhao' AND p.mode = 'draft' AND p.state IN ('queued', 'draft_running')

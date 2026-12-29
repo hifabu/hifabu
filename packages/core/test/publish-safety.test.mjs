@@ -471,3 +471,95 @@ test("assetTypes：合法声明可加载；空数组和未知值直接报错，�
   assert.throws(() => validateAdapter({ ...base, capabilities: { publish: "web", collect: "none", assetTypes: [] } }), /空数组/);
   assert.throws(() => validateAdapter({ ...base, capabilities: { publish: "web", collect: "none", assetTypes: ["audio"] } }), /未知值/);
 });
+
+for (const platform of ["douyin", "xiaohongshu", "shipinhao"]) {
+  for (const late of ["success", "failure", "timeout"]) {
+    test(`ACC-pubowner-01 ${platform} 重领后，旧任务迟到的 ${late} 不写状态或事件`, async (t) => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const { publishId, accountId } = seed({ platform });
+      const runId = core.enqueue({ kind: "publish", targetType: "publish", targetId: publishId, lane: accountId });
+      const entered = Promise.withResolvers();
+      const completion = Promise.withResolvers();
+      let at = Date.now();
+      const handlers = buildHandlers([{
+        platform, publish: "web", collect: "none",
+        adapter: { publish(input) { entered.resolve(input); return completion.promise; } },
+      }], { publishTimeoutMs: 100 });
+      const owner = createRunner({ handlers, now: () => at });
+      const reclaimer = createRunner({ handlers, now: () => at });
+      const publishing = owner.tick();
+      await Promise.race([entered.promise, publishing.then(() => assert.fail("旧任务未进入适配器"))]);
+      const runRow = () => db().prepare("SELECT * FROM run WHERE id=?").get(runId);
+      const snapshot = () => ({
+        run: runRow(),
+        publish: getPublishRow(publishId),
+        events: db().prepare("SELECT * FROM event ORDER BY rowid").all(),
+      });
+      at = runRow().lease_until;
+      await reclaimer.sweep();
+      assert.equal(reclaimer.claim()?.id, runId);
+      assert.equal(runRow().attempts, 1);
+      const replacement = snapshot();
+      if (late === "success") {
+        completion.resolve({ id: "late", url: "https://example.invalid/late", visibility: "public", state: "published", followups: [] });
+      } else if (late === "failure") {
+        completion.reject(new Error("旧任务迟到的失败"));
+      } else {
+        t.mock.timers.tick(100);
+      }
+      assert.equal(await publishing, 1);
+      assert.deepEqual(snapshot(), replacement);
+      assert.equal(owner.activeCount, 0);
+    });
+  }
+}
+
+test("ACC-pubowner-01 旧视频号草稿任务重领后，迟到的迁移不改状态也不发事件", async () => {
+  const { publishId, accountId } = seed({ platform: "shipinhao" });
+  db().prepare("UPDATE publish SET mode='draft' WHERE id=?").run(publishId);
+  const runId = core.enqueue({ kind: "publish", targetType: "publish", targetId: publishId, lane: accountId });
+  const owner = createRunner();
+  const original = owner.claim();
+  assert.equal(original.id, runId);
+  const replacement = createRunner({ now: () => original.lease_until + 1 });
+  await replacement.sweep();
+  assert.equal(replacement.claim().id, runId);
+  const row = getPublishRow(publishId);
+  const events = db().prepare("SELECT * FROM event ORDER BY rowid").all();
+  const handlers = buildHandlers([{
+    platform: "shipinhao", publish: "web", collect: "none",
+    adapter: { publish() { assert.fail("旧草稿不能调用适配器"); } },
+  }]);
+  await assert.rejects(handlers.publish(original), /发布任务已被收回/);
+  assert.deepEqual(getPublishRow(publishId), row);
+  assert.deepEqual(db().prepare("SELECT * FROM event ORDER BY rowid").all(), events);
+});
+
+test("ACC-pubowner-01 小红书长任务正常续租后仍能提交发布结果", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { publishId, accountId } = seed();
+  const runId = core.enqueue({ kind: "publish", targetType: "publish", targetId: publishId, lane: accountId });
+  const entered = Promise.withResolvers();
+  const completion = Promise.withResolvers();
+  let at = Date.now();
+  const handlers = buildHandlers([{
+    platform: "xiaohongshu", publish: "web", collect: "none",
+    adapter: { publish(input) { entered.resolve(input); return completion.promise; } },
+  }]);
+  const runner = createRunner({ handlers, now: () => at });
+  const publishing = runner.tick();
+  const input = await Promise.race([entered.promise, publishing.then(() => assert.fail("未进入适配器"))]);
+  const runRow = () => db().prepare("SELECT * FROM run WHERE id=?").get(runId);
+  const firstLease = runRow().lease_until;
+  for (let i = 0; i < 12; i++) {
+    at += 30_000;
+    t.mock.timers.tick(30_000);
+  }
+  assert.ok(at > firstLease);
+  assert.ok(runRow().lease_until > at);
+  assert.equal(input.stillCurrent(), true);
+  completion.resolve({ id: "long", url: "https://example.invalid/long", visibility: "public", state: "published", followups: [] });
+  assert.equal(await publishing, 1);
+  assert.equal(runRow().state, "done");
+  assert.equal(getPublishRow(publishId).external_id, "long");
+});

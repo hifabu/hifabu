@@ -10,7 +10,7 @@ import { join, dirname } from "node:path";
 import { open, transitionPublish, emit, enqueue } from "./index.mjs";
 import { validateAdapter } from "./contract.mjs";
 import { AdapterError, toAdapterError } from "./errors.mjs";
-import { recordSnapshot, applyPublishResult, applyPublishError, getPublishRow, publishInputFor, publishSubmissionLedger, submissionTransaction, submissionRouteFingerprint, SubmissionReservationError, BilibiliUploadIncomplete, usesSubmissionLedger, INTERNATIONAL_SUBMISSION_PLATFORMS } from "./publish-flow.mjs";
+import { recordSnapshot, applyPublishResult, applyPublishError, getPublishRow, ownsPublishLease, publishInputFor, publishSubmissionLedger, submissionTransaction, submissionRouteFingerprint, SubmissionReservationError, BilibiliUploadIncomplete, usesSubmissionLedger, INTERNATIONAL_SUBMISSION_PLATFORMS } from "./publish-flow.mjs";
 import { nextCollectAt } from "./collect-plan.mjs";
 import { publishTimeoutMs as configuredPublishTimeoutMs, explicitPublishMaxMs, DEFAULT_PUBLISH_MAX_MS, DEFAULT_PUBLISH_UPLOAD_MAX_MS } from "./config.mjs";
 import { LOGIN_TRACKED, takeCheckTrigger } from "./scheduler.mjs";
@@ -449,10 +449,23 @@ export function buildHandlers(adapters, {
       const row = getPublishRow(publishId);
       if (!row) throw new Error(`找不到发布：${publishId}`);
 
+      const tracked = INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform);
+      const usesLedger = usesSubmissionLedger(row.platform);
+      const passGuard = execution?.beforeSubmit;
+      const stillCurrent = () => execution ? execution.stillCurrent()
+        : !run.id || (run.lease_until == null && !tracked) || ownsPublishLease(run, Date.now());
+      const writeWhileOwned = (write) => submissionTransaction(() => {
+        if (stillCurrent()) return write();
+      });
+      const skipped = { skipped: true };
+      const assertOwnership = () => {
+        if (!stillCurrent()) throw new AdapterError("timeout", "发布任务已被收回");
+      };
+
       // 红线第二道防线（#146）：白名单，不是黑名单。只有已经被人确认、在队列里（或租约过期重领时
       // 还停在 running）的平台稿才往下走；待确认、先不发、已取消以及以后新增的任何状态都不调适配器。
       // 第一道防线是「待确认的平台稿根本不排 run」；这里兜住遗留的或误排的 run。不静默：留事件。
-      if (!RUNNABLE_PUBLISH_STATES.includes(row.state)) {
+      if (!RUNNABLE_PUBLISH_STATES.includes(row.state)) return writeWhileOwned(() => {
         const message = `平台稿 ${publishId} 现在是 ${row.state}，不在可发状态（${RUNNABLE_PUBLISH_STATES.join(" / ")}）：没有调用适配器${row.state === "pending_confirm" ? "，等人确认后才会发" : ""}`;
         emit({
           type: "publish.not_runnable",
@@ -463,24 +476,16 @@ export function buildHandlers(adapters, {
         });
         log(`[publish] ${message}`);
         return { skipped: true, state: row.state, error_code: "not_runnable" };
-      }
+      }) ?? skipped;
 
       // 升级时清理既有旧稿，执行边界也挡住后来由旧版本写入的草稿任务。
       if (row.platform === "shipinhao" && row.mode === "draft" && ["queued", "draft_running"].includes(row.state)) {
-        migrateShipinhaoDrafts(publishId);
+        migrateShipinhaoDrafts(publishId, assertOwnership);
         const current = getPublishRow(publishId);
         return { state: current.state, error: current.error_code };
       }
 
-      // 租约重领时，先保留上次提交的未确认结果，无论账号或文案后来发生了什么变化。
-      const tracked = INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform);
-      const usesLedger = usesSubmissionLedger(row.platform);
-      const passGuard = execution?.beforeSubmit;
-      const stillCurrent = () => (!usesLedger && !passGuard) || !run.id || (
-        execution ? execution.stillCurrent() : (!tracked && run.lease_until == null) || Boolean(open().prepare(
-          "SELECT 1 FROM run WHERE id=? AND state='running' AND attempts=? AND heartbeat_at IS ? AND lease_until IS ?",
-        ).get(run.id, run.attempts ?? 0, run.heartbeat_at ?? null, run.lease_until ?? null))
-      );
+      // 租约重领时先保留上次提交的未确认结果。
       const registered = byPlatform.get(row.platform);
       if (usesLedger || registered?.adapter.recoverSubmission) {
         const recovered = await recoverRecordedPublish(row, stillCurrent, execution?.finishRecorded);
@@ -488,81 +493,80 @@ export function buildHandlers(adapters, {
         if (recovered) return recovered;
       }
       const adapter = adapterFor(publishId);
-      const recorded = recordedPublishError(adapter, publishId);
-      if (recorded) {
-        const saveRecorded = () => {
-          if (!stillCurrent()) return { skipped: true };
+      let acc;
+      const prepared = writeWhileOwned(() => {
+        const recorded = recordedPublishError(adapter, publishId);
+        if (recorded) {
           applyPublishError(publishId, recorded);
           return { state: getPublishRow(publishId)?.state, error: recorded.code };
-        };
-        return usesLedger ? submissionTransaction(saveRecorded) : saveRecorded();
-      }
+        }
 
-      // 暂停中的账号不再发（#143）：TikTok 判了 spam_risk_* / 活跃用户上限后，账号已被暂停；
-      // 队列里同账号的其他平台稿不能绕过暂停继续往外发。不静默：转「待人处理」并留事件。
-      if (adapter.adapter.respectsPause) resumeLapsedPauses(adapter);
-      const acc = getAccount(row.account_id, { includeRemoved: true });
-      const timedPause = acc?.paused_until > Date.now();
-      if (timedPause || (adapter.adapter.respectsPause && acc?.is_manual)) {
-        const name = acc.display_name?.trim() || platformLabel(row.platform);
-        const why = timedPause ? acc.pause_reason : adapter.adapter.pausedWhy ?? "TikTok 风控或用户上限";
-        const recovery = timedPause ? "" : "；确认没问题后到系统页恢复自动发布，再重新确认";
-        const message = `账号 ${name} 已被暂停自动发布（${why}）：这条没有发${recovery}`;
-        transitionPublish(publishId, "notify_pending", { reason: "account_paused", patch: { fallback_reason: "risk_control", error_message: message.slice(0, 500) } });
-        emit({
-          type: "publish.needs_human",
-          severity: "warn",
-          publishId,
-          payload: { error_code: "account_paused", accountId: row.account_id, message },
-          dedupeKey: `publish:${publishId}:account_paused`,
-        });
-        return { state: "notify_pending", error: "account_paused" };
-      }
+        // 暂停中的账号不再发（#143）：TikTok 判了 spam_risk_* / 活跃用户上限后，账号已被暂停；
+        // 队列里同账号的其他平台稿不能绕过暂停继续往外发。不静默：转「待人处理」并留事件。
+        if (adapter.adapter.respectsPause) resumeLapsedPauses(adapter);
+        acc = getAccount(row.account_id, { includeRemoved: true });
+        const timedPause = acc?.paused_until > Date.now();
+        if (timedPause || (adapter.adapter.respectsPause && acc?.is_manual)) {
+          const name = acc.display_name?.trim() || platformLabel(row.platform);
+          const why = timedPause ? acc.pause_reason : adapter.adapter.pausedWhy ?? "TikTok 风控或用户上限";
+          const recovery = timedPause ? "" : "；确认没问题后到系统页恢复自动发布，再重新确认";
+          const message = `账号 ${name} 已被暂停自动发布（${why}）：这条没有发${recovery}`;
+          transitionPublish(publishId, "notify_pending", { reason: "account_paused", patch: { fallback_reason: "risk_control", error_message: message.slice(0, 500) } });
+          emit({
+            type: "publish.needs_human",
+            severity: "warn",
+            publishId,
+            payload: { error_code: "account_paused", accountId: row.account_id, message },
+            dedupeKey: `publish:${publishId}:account_paused`,
+          });
+          return { state: "notify_pending", error: "account_paused" };
+        }
 
-      // notify / manual are choices, not failures: the person asked to be told, so tell them.
-      if (row.mode === "notify") {
-        if (row.state === "queued") transitionPublish(publishId, "notify_pending", { reason: "notify_mode" });
-        return { state: "notify_pending" };
-      }
+        // notify / manual are choices, not failures: the person asked to be told, so tell them.
+        if (row.mode === "notify") {
+          if (row.state === "queued") transitionPublish(publishId, "notify_pending", { reason: "notify_mode" });
+          return { state: "notify_pending" };
+        }
 
-      // 只能存草稿的平台：auto 模式的平台稿也按草稿跑——到草稿箱为止，发表由人在手机上点。
-      // 把 mode 写回库（而不是只改局部变量）：重试、界面和事件看到的都是 draft，不会出现库里 auto、实际按草稿跑的两种说法。
-      // auto_running 之后拿到 draft_pending 会撞非法迁移，所以必须在迁移前改。
-      if (adapter.adapter.draftOnly && row.mode === "auto") {
-        open().prepare("UPDATE publish SET mode = 'draft' WHERE id = ?").run(publishId);
-        row.mode = "draft";
-      }
+        // 只能存草稿的平台：auto 模式的平台稿也按草稿跑——到草稿箱为止，发表由人在手机上点。
+        // 把 mode 写回库（而不是只改局部变量）：重试、界面和事件看到的都是 draft，不会出现库里 auto、实际按草稿跑的两种说法。
+        // auto_running 之后拿到 draft_pending 会撞非法迁移，所以必须在迁移前改。
+        if (adapter.adapter.draftOnly && row.mode === "auto") {
+          open().prepare("UPDATE publish SET mode = 'draft' WHERE id = ?").run(publishId);
+          row.mode = "draft";
+        }
 
-      // Draft requested but the platform has no draft box: say so, do not pretend to try.
-      if (row.mode === "draft" && adapter.draft !== true) {
-        if (row.state === "queued") transitionPublish(publishId, "draft_running");
-        transitionPublish(publishId, "notify_pending", {
-          reason: "no_upload_path",
-          patch: { fallback_reason: "no_upload_path" },
-        });
-        return { state: "notify_pending", fallback: "no_upload_path" };
-      }
+        // Draft requested but the platform has no draft box: say so, do not pretend to try.
+        if (row.mode === "draft" && adapter.draft !== true) {
+          if (row.state === "queued") transitionPublish(publishId, "draft_running");
+          transitionPublish(publishId, "notify_pending", {
+            reason: "no_upload_path",
+            patch: { fallback_reason: "no_upload_path" },
+          });
+          return { state: "notify_pending", fallback: "no_upload_path" };
+        }
 
-      if (adapter.platform === "bilibili" && adapter.publish === "cli" && !componentBinary("biliup")) {
-        const error = new AdapterError("component_missing");
-        applyPublishError(publishId, error);
-        throw error;
-      }
+        if (adapter.platform === "bilibili" && adapter.publish === "cli" && !componentBinary("biliup")) {
+          const error = new AdapterError("component_missing");
+          applyPublishError(publishId, error);
+          return { failure: error };
+        }
+        return null;
+      });
+      if (prepared === undefined) return skipped;
+      if (prepared?.failure) throw prepared.failure;
+      if (prepared) return prepared;
 
       const running = row.mode === "draft" ? "draft_running" : "auto_running";
       if (!stillCurrent()) return { skipped: true };
       passGuard?.();
-      if (row.state === "queued") {
-        if (usesLedger && run.id) {
-          const started = submissionTransaction(() => {
-            if (!stillCurrent()) return false;
-            transitionPublish(publishId, running);
-            if (tracked) recordInternationalExecution(open().prepare("SELECT * FROM run WHERE id=?").get(run.id), { running: true });
-            return true;
-          });
-          if (!started) return { skipped: true };
-        } else transitionPublish(publishId, running);
-      }
+      if (row.state === "queued" && !writeWhileOwned(() => {
+        transitionPublish(publishId, running);
+        if (tracked && run.id) {
+          recordInternationalExecution(open().prepare("SELECT * FROM run WHERE id=?").get(run.id), { running: true });
+        }
+        return true;
+      })) return skipped;
 
       // ACC-bigupload-01：上传和其余阶段分别扣除已用的绝对时限。
       const reportsUploadStage = ["bilibili", "douyin"].includes(row.platform);
@@ -586,6 +590,11 @@ export function buildHandlers(adapters, {
       const notes = new Set();
       const deadline = Promise.withResolvers();
       let evidenceTimer;
+      const revoke = () => {
+        finished = true;
+        deadline.reject(execution.signal.reason);
+        controller.abort(execution.signal.reason);
+      };
       const expire = (absolute) => {
         if (finished) return;
         finished = true;
@@ -646,18 +655,23 @@ export function buildHandlers(adapters, {
           }
         }
         controller.signal.throwIfAborted();
-        if (!stillCurrent()) throw new AdapterError("timeout", "发布任务已被收回");
+        assertOwnership();
         if (route) passGuard?.(route);
         const beforeSubmit = () => {
-          if (!stillCurrent()) throw new AdapterError("timeout", "发布任务已被收回");
-          passGuard?.(route);
+          assertOwnership();
+          if (passGuard) {
+            passGuard(route);
+            assertOwnership();
+          }
         };
         if (passGuard) beforeSubmit.refreshPassRoute = beforeSubmit;
         // 素材路径由 core 按平台稿的语言版本解析后传入（ACC-v2-confirm-07）。
         input = publishInputFor(publishId, {
           signal: controller.signal,
           ...(route && { route }),
-          ...(usesLedger || passGuard ? { beforeSubmit } : {}),
+          beforeSubmit,
+          stillCurrent,
+          withPublishOwnership: writeWhileOwned,
           ...(row.platform === "bilibili" && { queued: true }),
           onStep: (label) => {
             if (!label || finished) return;
@@ -666,7 +680,7 @@ export function buildHandlers(adapters, {
           },
           ...(row.platform === "xiaohongshu" ? {
             onPublishSubmitted: () => { publishSubmitted = true; },
-            onVerificationWait: (remainingMs) => {
+            onVerificationWait: (remainingMs) => writeWhileOwned(() => {
               if (finished) return;
               if (remainingMs == null) {
                 if (!verificationEvent) return;
@@ -682,7 +696,7 @@ export function buildHandlers(adapters, {
                 clearTimeout(maxTimer);
                 clearTimeout(idleTimer);
               }
-            },
+            }),
           } : {}),
           onUploadProgress: reportProgress,
           ...(reportsUploadStage && { onUploadStage: reportUploadStage }),
@@ -693,127 +707,124 @@ export function buildHandlers(adapters, {
         return adapter.adapter.publish(input);
       });
       let savingResult = false;
+      execution?.signal?.addEventListener("abort", revoke, { once: true });
+      if (execution?.signal?.aborted) revoke();
       try {
         const result = await Promise.race([runAdapter, deadline.promise]);
-        if (!stillCurrent()) return { skipped: true };
+        if (!stillCurrent()) return skipped;
         if (result?.dryRun) return result;
         const usesList = ["api", "web"].includes(adapter.list) && postStorageReady();
-        const saveResult = () => stillCurrent()
-          ? applyPublishResult(publishId, result, input, { collect: !usesList && adapter.collect !== "none" })
-          : null;
         savingResult = true;
-        const applied = usesLedger ? submissionTransaction(saveResult) : saveResult();
-        savingResult = false;
-        if (!applied) return { skipped: true };
-        if (result?.notice?.code) recordNotice(publishId, result.notice);
-        for (const note of input?.coverNotes ?? []) notes.add(note);
-        if (Array.isArray(result?.notes)) for (const note of result.notes) notes.add(note);
-        // 选了「送草稿箱」不是失败也不是降级：说清楚下一步在 TikTok 收件箱里发。
-        if (result?.state === "draft_pending" && result.note) {
-          emit({
-            type: "publish.needs_human",
-            severity: "info",
-            publishId,
-            payload: { kind: "draft_sent", platform: adapter.platform, message: String(result.note).slice(0, 300) },
-            dedupeKey: `publish:${publishId}:draft_sent`,
-          });
-        }
-        if (notes.size) recordNotes(publishId, adapter.platform, [...notes], run);
-        return applied;
+        return writeWhileOwned(() => {
+          endVerification();
+          const applied = applyPublishResult(publishId, result, input, { collect: !usesList && adapter.collect !== "none" });
+          if (result?.notice?.code) recordNotice(publishId, result.notice);
+          for (const note of input?.coverNotes ?? []) notes.add(note);
+          if (Array.isArray(result?.notes)) for (const note of result.notes) notes.add(note);
+          // 选了「送草稿箱」不是失败也不是降级：说清楚下一步在 TikTok 收件箱里发。
+          if (result?.state === "draft_pending" && result.note) {
+            emit({
+              type: "publish.needs_human",
+              severity: "info",
+              publishId,
+              payload: { kind: "draft_sent", platform: adapter.platform, message: String(result.note).slice(0, 300) },
+              dedupeKey: `publish:${publishId}:draft_sent`,
+            });
+          }
+          if (notes.size) recordNotes(publishId, adapter.platform, [...notes], run);
+          return applied;
+        }) ?? skipped;
       } catch (err) {
-        if (!stillCurrent()) return { skipped: true };
-        if (err.egressPassEnded) {
-          if (publishSubmitted || recordedPublishError(adapter, publishId) ||
-              (usesLedger && publishSubmissionLedger(row.platform).hasPublishClick(publishId))) {
-            err = new AdapterError("result_unconfirmed", "平台可能已收到发布请求，请核对发布结果。");
-          } else {
-            throw err;
-          }
-        }
-        const paused = recordPublishPause(publishId, row, err);
-        if (paused && !["platform_reject", "result_unconfirmed"].includes(err.code)) {
-          err = new AdapterError("platform_reject", err.message, { cause: err, evidence: err.evidence });
-        }
-        if (tracked) {
-          const submission = publishSubmissionLedger(row.platform).read(publishId);
-          // 已保存的编号可以交给清扫流程只读核对一次，底层查询错误不决定是否核对。
-          if (submission && (savingResult || ((autoRoute || err?.code === "result_unconfirmed") &&
-              submission.platformId && submission.recoveryUntil === undefined && adapter.adapter.recoverSubmission))) {
-            if (err.cause?.code === "auth") {
-              expireAccountLogin(row.account_id, { source: "publish", publishId, expected: acc, error: err.cause });
+        const outcome = writeWhileOwned(() => {
+          endVerification();
+          if (err.egressPassEnded) {
+            if (publishSubmitted || recordedPublishError(adapter, publishId) ||
+                (usesLedger && publishSubmissionLedger(row.platform).hasPublishClick(publishId))) {
+              err = new AdapterError("result_unconfirmed", "平台可能已收到发布请求，请核对发布结果。");
+            } else {
+              return { failure: err };
             }
-            throw err;
           }
-        }
-        // 视频号发布途中落到二维码页（auth）：同样记一次「过期」，登录时长才算得准。
-        if (LOGIN_TRACKED.has(row.platform) && (toAdapterError(err).code === "auth" ||
-          (row.platform === "shipinhao" && err?.loginExpired === true))) {
-          const acct = open().prepare("SELECT * FROM account WHERE id = ?").get(row.account_id);
-          recordLoginCheck(acct, "expired", { trigger: "publish", publishId, wasOk: acct?.state === "ok" });
-        }
-        const saveError = () => {
-          if (!stillCurrent()) return null;
-          if (row.platform === "bilibili" && err instanceof BilibiliUploadIncomplete &&
-              !controller.signal.aborted && publishSubmissionLedger(row.platform).reject(publishId, err.reservation)) {
-            return applyPublishError(publishId, err, { account: acc });
+          const paused = recordPublishPause(publishId, row, err);
+          if (paused && !["platform_reject", "result_unconfirmed"].includes(err.code)) {
+            err = new AdapterError("platform_reject", err.message, { cause: err, evidence: err.evidence });
           }
-          const recordedSubmission = usesLedger && publishSubmissionLedger(row.platform).hasPublishClick(publishId);
-          if (err instanceof BilibiliUploadIncomplete ||
-              (recordedSubmission && err?.code !== "result_unconfirmed" && (autoRoute || row.platform === "bilibili"))) {
+          if (tracked) {
+            const submission = publishSubmissionLedger(row.platform).read(publishId);
+            // 已保存的编号可以交给清扫流程只读核对一次，底层查询错误不决定是否核对。
+            if (submission && (savingResult || ((autoRoute || err?.code === "result_unconfirmed") &&
+                submission.platformId && submission.recoveryUntil === undefined && adapter.adapter.recoverSubmission))) {
+              if (err.cause?.code === "auth") {
+                expireAccountLogin(row.account_id, { source: "publish", publishId, expected: acc, error: err.cause });
+              }
+              return { failure: err };
+            }
+          }
+          // 视频号发布途中落到二维码页（auth）：同样记一次「过期」，登录时长才算得准。
+          if (LOGIN_TRACKED.has(row.platform) && (toAdapterError(err).code === "auth" ||
+            (row.platform === "shipinhao" && err?.loginExpired === true))) {
+            const acct = open().prepare("SELECT * FROM account WHERE id = ?").get(row.account_id);
+            recordLoginCheck(acct, "expired", { trigger: "publish", publishId, wasOk: acct?.state === "ok" });
+          }
+          const safeUploadFailure = row.platform === "bilibili" && err instanceof BilibiliUploadIncomplete &&
+            !controller.signal.aborted && publishSubmissionLedger(row.platform).reject(publishId, err.reservation);
+          const recordedSubmission = !safeUploadFailure && usesLedger && publishSubmissionLedger(row.platform).hasPublishClick(publishId);
+          if (!safeUploadFailure && (err instanceof BilibiliUploadIncomplete ||
+              (recordedSubmission && err?.code !== "result_unconfirmed" && (autoRoute || row.platform === "bilibili")))) {
             err = new AdapterError("result_unconfirmed", "平台可能已收到发布请求，请核对发布结果。");
           }
           const disposition = applyPublishError(publishId, err, { account: acc });
           if (recordedSubmission && disposition.code === "result_unconfirmed") execution?.finishRecorded();
-          return disposition;
-        };
-        const disposition = usesLedger ? submissionTransaction(saveError) : saveError();
-        if (!disposition) return { skipped: true };
-        const evidence = err?.evidence?.kind === "douyin_description"
-          ? { screenshot: err.evidence.screenshot, description: err.evidence.description }
-          : row.platform === "xiaohongshu" && err?.message?.startsWith(XHS_VERIFICATION_TIMEOUT) && err.evidence
-            ? { screenshot: err.evidence }
-            : row.platform === "shipinhao" && typeof err?.evidence === "string" ? { screenshot: err.evidence } : null;
-        const reservationFailed = err instanceof SubmissionReservationError;
-        if (reservationFailed) log(`[publish] ${adapter.platform} ${publishId} ${err.message}（${err.code}）`);
-        if (reservationFailed || evidence || notes.size || err instanceof BilibiliUploadIncomplete ||
-            (row.platform === "bilibili" && disposition.retryable)) {
-          emit({
-            type: "publish.attempt_failed",
-            severity: "warn",
-            publishId,
-            payload: {
-              error_code: disposition.code,
-              message: String(err.message).slice(0, 500),
-              ...(evidence ? { evidence } : {}),
-              // 内部失败事件保留提示，避免发出「稿件已经发出」的提醒卡。
-              ...(notes.size ? { kind: "notes", hint: [...notes].join("；").slice(0, 500) } : {}),
-            },
-          });
-        }
-        // 适配器给了平台自己的错误码（uploadLimitExceeded、视频被拒、预估配额不够……）：留一条带原码的事件，
-        // 光有 error_code=platform_reject 分不清是哪一种。暂停类已在上面单独发过事件。
-        if (err?.platformCode && !paused && ["platform_reject", "result_unconfirmed"].includes(err.code)) {
-          emit({
-            type: "publish.needs_human",
-            severity: "warn",
-            publishId,
-            payload: { error_code: err.code, platform_error: err.platformCode, platform: row.platform, handle: row.handle, message: String(err.message).slice(0, 300) },
-            dedupeKey: `publish:${publishId}:${err.platformCode}`,
-          });
-        }
-        if (disposition.retryable) throw toAdapterError(err);
-        // 超时还要把 run 标成失败：任务页靠 run.state=failed 显示这条错误并给出「重试」入口。
-        // 其他终态失败（auth / asset_invalid …）已有对应状态与人话，run 正常结束即可。
-        if (["timeout", "component_missing"].includes(disposition.code)) throw toAdapterError(err);
-        // Terminal or already handed to a human: the run is done, the row carries the reason.
-        log(`[publish] ${adapter.platform} ${publishId} 失败（${disposition.code}），不再重试`);
-        return { state: getPublishRow(publishId)?.state, error: disposition.code };
+          const evidence = err?.evidence?.kind === "douyin_description"
+            ? { screenshot: err.evidence.screenshot, description: err.evidence.description }
+            : row.platform === "xiaohongshu" && err?.message?.startsWith(XHS_VERIFICATION_TIMEOUT) && err.evidence
+              ? { screenshot: err.evidence }
+              : row.platform === "shipinhao" && typeof err?.evidence === "string" ? { screenshot: err.evidence } : null;
+          const reservationFailed = err instanceof SubmissionReservationError;
+          if (reservationFailed) log(`[publish] ${adapter.platform} ${publishId} ${err.message}（${err.code}）`);
+          if (reservationFailed || evidence || notes.size || err instanceof BilibiliUploadIncomplete ||
+              (row.platform === "bilibili" && disposition.retryable)) {
+            emit({
+              type: "publish.attempt_failed",
+              severity: "warn",
+              publishId,
+              payload: {
+                error_code: disposition.code,
+                message: String(err.message).slice(0, 500),
+                ...(evidence ? { evidence } : {}),
+                // 内部失败事件保留提示，避免发出「稿件已经发出」的提醒卡。
+                ...(notes.size ? { kind: "notes", hint: [...notes].join("；").slice(0, 500) } : {}),
+              },
+            });
+          }
+          // 适配器给了平台自己的错误码（uploadLimitExceeded、视频被拒、预估配额不够……）：留一条带原码的事件，
+          // 光有 error_code=platform_reject 分不清是哪一种。暂停类已在上面单独发过事件。
+          if (err?.platformCode && !paused && ["platform_reject", "result_unconfirmed"].includes(err.code)) {
+            emit({
+              type: "publish.needs_human",
+              severity: "warn",
+              publishId,
+              payload: { error_code: err.code, platform_error: err.platformCode, platform: row.platform, handle: row.handle, message: String(err.message).slice(0, 300) },
+              dedupeKey: `publish:${publishId}:${err.platformCode}`,
+            });
+          }
+          if (disposition.retryable) return { failure: toAdapterError(err) };
+          // 超时还要把 run 标成失败：任务页靠 run.state=failed 显示这条错误并给出「重试」入口。
+          // 其他终态失败（auth / asset_invalid …）已有对应状态与人话，run 正常结束即可。
+          if (["timeout", "component_missing"].includes(disposition.code)) return { failure: toAdapterError(err) };
+          // Terminal or already handed to a human: the run is done, the row carries the reason.
+          log(`[publish] ${adapter.platform} ${publishId} 失败（${disposition.code}），不再重试`);
+          return { state: getPublishRow(publishId)?.state, error: disposition.code };
+        });
+        if (outcome?.failure) throw outcome.failure;
+        return outcome ?? skipped;
       } finally {
         finished = true;
         clearTimeout(idleTimer);
         clearTimeout(maxTimer);
         clearTimeout(evidenceTimer);
-        endVerification();
+        execution?.signal?.removeEventListener("abort", revoke);
+        if (verificationEvent && !execution?.signal?.aborted) writeWhileOwned(endVerification);
         // 超时后适配器可能还在收尾；它的 rejection 不能在别处冒成 unhandled。
         runAdapter.catch(() => {});
       }

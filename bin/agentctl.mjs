@@ -1889,6 +1889,10 @@ function latestCheckRun(runs) {
   return latest;
 }
 
+function checkSucceeded({ status, conclusion }) {
+  return status === "completed" && conclusion === "success";
+}
+
 async function gateStatus(repo, sha) {
   const { data } = await api(`/repos/${repo.owner}/${repo.repo}/commits/${sha}/check-runs`, {
     params: { per_page: "100" },
@@ -1909,7 +1913,7 @@ async function gateStatus(repo, sha) {
   if (WINDOWS_SHARD_GATES.some((name) => runsByName.has(name))) {
     results.push(...WINDOWS_SHARD_GATES.map(gate));
   }
-  return { ok: results.every((r) => r.status === "completed" && r.conclusion === "success"), results };
+  return { ok: results.every(checkSucceeded), results };
 }
 
 const CI_WAIT_MS = 30 * 60 * 1000;
@@ -1974,7 +1978,10 @@ async function acceptanceCi(repo, issue, pull, record, save, { dryRun, notices }
     }
   }
 
-  let ready = true;
+  // 分片生效后，验收与合并都要求 Windows 汇总和两份分片成功；仍保留下方的重跑流程。
+  const hasShards = results.some(({ name }) => WINDOWS_SHARD_GATES.includes(name));
+  const windowsChecks = results.filter(({ name }) => name === "test / npm test (Windows)" || WINDOWS_SHARD_GATES.includes(name));
+  let ready = !hasShards || windowsChecks.every(checkSucceeded);
   for (const [id, checks] of failures) {
     const names = checks.join("、");
     const path = `/repos/${repo.full}/actions/runs/${id}`;

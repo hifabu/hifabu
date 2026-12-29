@@ -595,16 +595,16 @@ const blockedWindowsCases = [
   }), `${windowsGateName}=缺失`],
   ["重跑进行中但汇总还留着上一轮的成功（按时间取最新）", () => shardedChecks({
     shard1: [
-      { name: windowsShardGateNames[0], status: "in_progress", conclusion: null, id: 22, started_at: "2026-12-28T02:00:00Z" },
-      checkRun(windowsShardGateNames[0], "failure", { id: 12, started_at: "2026-12-28T01:00:00Z" }),
+      checkRun(windowsShardGateNames[0], "success", { id: 22, started_at: "2026-12-28T01:00:00Z" }),
+      { name: windowsShardGateNames[0], status: "in_progress", conclusion: null, id: 12, started_at: "2026-12-28T02:00:00Z" },
     ],
     shard2: checkRun(windowsShardGateNames[1]),
     aggregate: checkRun(windowsGateName, "success", { id: 15, started_at: "2026-12-28T01:30:00Z" }),
   }), `${windowsShardGateNames[0]}=in_progress`],
   ["重跑进行中但汇总还留着上一轮的成功（只有编号）", () => shardedChecks({
     shard1: [
-      { name: windowsShardGateNames[0], status: "in_progress", conclusion: null, id: 23 },
       checkRun(windowsShardGateNames[0], "success", { id: 13 }),
+      { name: windowsShardGateNames[0], status: "in_progress", conclusion: null, id: 23 },
     ],
     shard2: checkRun(windowsShardGateNames[1], "success", { id: 14 }),
     aggregate: checkRun(windowsGateName, "success", { id: 16 }),
@@ -626,8 +626,8 @@ for (const [reason, checks, expected] of blockedWindowsCases) {
 test("ACC-ci-windows-01：只重跑失败的分片，两份和汇总最新结果都成功后才放行", async (t) => {
   const checks = shardedChecks({
     shard1: [
-      checkRun(windowsShardGateNames[0], "success", { id: 30, started_at: "2026-12-28T03:00:00Z" }),
       checkRun(windowsShardGateNames[0], "failure", { id: 20, started_at: "2026-12-28T01:00:00Z" }),
+      checkRun(windowsShardGateNames[0], "success", { id: 30, started_at: "2026-12-28T03:00:00Z" }),
     ],
     shard2: checkRun(windowsShardGateNames[1], "success", { id: 21, started_at: "2026-12-28T01:05:00Z" }),
     aggregate: checkRun(windowsGateName, "success", { id: 25, started_at: "2026-12-28T03:05:00Z" }),
@@ -636,6 +636,44 @@ test("ACC-ci-windows-01：只重跑失败的分片，两份和汇总最新结果
   const { results } = await run("merge", "--pending");
   assert.deepEqual(results, [{ issue: 1, merged: true, pull: 101, head: verdictHead, mergeSha: "1234567" }]);
   assert.equal(writes[0].action, "merge");
+});
+
+test("ACC-ci-windows-01：派验收也要求汇总和两份分片都成功", async (t) => {
+  const issue = { number: 1, labels: ["s:review"], body: "ACC-ci-windows-01" };
+  const pull = { number: 101, state: "open", body: "Closes #1", head: { sha: verdictHead } };
+  const runId = 12;
+  const retryFailed = checkRun(windowsShardGateNames[0], "failure", {
+    details_url: `https://github.com/example/versekit/actions/runs/${runId}/job/34`,
+  });
+  const passed = {
+    shard1: checkRun(windowsShardGateNames[0]),
+    shard2: checkRun(windowsShardGateNames[1]),
+    aggregate: checkRun(windowsGateName),
+  };
+  let checks;
+  const run = await mockAgentctl(t, new Map([
+    ["issues", [issue]],
+    ["issues/1", issue],
+    ["pulls/101", pull],
+    ["issues/101/comments", []],
+    [`commits/${verdictHead}/check-runs`, () => checks],
+    [`actions/runs/${runId}`, {
+      id: runId, status: "completed", run_attempt: 2, head_sha: verdictHead,
+      repository: { full_name: "example/versekit" }, path: ".github/workflows/ci.yml",
+      pull_requests: [{ number: pull.number }],
+    }],
+  ]));
+  for (const [reason, response, ready] of [
+    ...blockedWindowsCases.map(([reason, checks]) => [reason, checks(), false]),
+    ["分片重跑仍然失败", shardedChecks({ ...passed, shard1: retryFailed }), false],
+    ["汇总失败", shardedChecks({ ...passed, aggregate: checkRun(windowsGateName, "failure") }), false],
+    ["分片和汇总都通过", shardedChecks(passed), true],
+    ["旧分支的汇总通过", greenChecks, true],
+  ]) {
+    checks = response;
+    const result = await run("accept-check", "--issue", "1", "--pull", "101", "--head", verdictHead, "--dry-run");
+    assert.equal(result.ready, ready, reason);
+  }
 });
 
 const coreIssue = (path, acceptance = "- [ACC-arch-09]") =>

@@ -38,6 +38,13 @@ function useHome(name) {
   core.migrate();
   return process.env.HIFABU_HOME;
 }
+function usePreDeliveryOrderPublishTable(conn) {
+  // Only the historical fixture has this unique constraint. It predates the
+  // delivery order columns; the real previous release still rebuilds it.
+  conn.exec("ALTER TABLE publish DROP COLUMN delivery_time_source");
+  conn.exec("ALTER TABLE publish DROP COLUMN delivery_time_sequence");
+  useLegacyPublishTable(conn);
+}
 const count = (table) => core.open().prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n;
 const counts = () => Object.fromEntries(["publish", "run", "event"].map((table) => [table, count(table)]));
 const remove = (handlers, command, args) => handlers[command]({ ...args, version: handlers[command](args).version });
@@ -62,7 +69,11 @@ test("ACC-delete-07 退回旧版后，删掉的平台稿不能恢复、确认、
     [platform, store.addAccount({ platform, handle: `@${platform}`, groupId }).id]));
   const work = store.upsertWork({ title: "退回测试", source: video("a.mp4"), cuts: [{ title: "长片", versions: [{ language: "zh", asset: video("a.mp4") }] }] });
   const cutId = store.showWork(work.id).cuts[0].id;
-  const draft = (platform) => store.createPublish({ workId: work.id, cutId, accountId: account[platform], mode: "auto", timeSource: "user", scheduledAt: Date.now() - 1000 }).id;
+  const deliveryOrder = { source: "a".repeat(32), sequence: 4 };
+  const draft = (platform) => store.createPublish({
+    workId: work.id, cutId, accountId: account[platform], mode: "auto", timeSource: "user",
+    scheduledAt: Date.now() - 1000, deliveryOrder,
+  }).id;
   const [deleted, canceled, waiting] = [draft("bilibili"), draft("xiaohongshu"), draft("youtube")];
   core.enqueue({ kind: "publish", targetType: "publish", targetId: deleted, lane: account.bilibili });
   core.transitionPublish(canceled, "canceled", { reason: "你选了不发了" });
@@ -107,6 +118,10 @@ test("ACC-delete-07 退回旧版后，删掉的平台稿不能恢复、确认、
   core.migrate();
   assert.equal(store.isPublishDeleted(deleted), true);
   assert.equal(store.getPublish(deleted).state, "canceled");
+  for (const id of [deleted, canceled, waiting]) {
+    const { delivery_time_source, delivery_time_sequence } = store.getPublish(id);
+    assert.deepEqual([delivery_time_source, delivery_time_sequence], [deliveryOrder.source, deliveryOrder.sequence]);
+  }
   assert.notEqual(store.getPublish(waiting).state, "canceled");
   assert.throws(() => mk()["publish.restore"]({ publishId: deleted }), { code: "publish_deleted" });
   for (const [table, n] of Object.entries(before)) assert.ok(count(table) >= n, `${table} 不能变少`);
@@ -129,7 +144,7 @@ for (const [i, [name, fault]] of Object.entries(REBUILD_FAILURES).entries()) {
       accountId: store.addAccount({ platform, handle: `@${platform}`, groupId }).id }).id);
     core.transitionPublish(plain, "canceled", { reason: "你选了不发了" });
     remove(mk(), "publish.delete", { publishId: deleted });
-    useLegacyPublishTable(core.open());
+    usePreDeliveryOrderPublishTable(core.open());
     core.close();
 
     const crashed = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
@@ -174,8 +189,35 @@ for (const [i, [name, fault]] of Object.entries(REBUILD_FAILURES).entries()) {
 
 test("ACC-delete-07 没有删除记录的库，重建中断后照常能退回旧版", async () => {
   const home = useHome("rebuild-plain");
-  useLegacyPublishTable(core.open());
+  usePreDeliveryOrderPublishTable(core.open());
   assert.equal(await old(home, "return 'ok';"), "ok");
+});
+
+test("ACC-arch-09: reopening after the historical rebuild resumes the delivery-order column migration", async () => {
+  const home = useHome("rebuild-then-add-order");
+  usePreDeliveryOrderPublishTable(core.open());
+  assert.equal(await old(home, "return 'ok';"), "ok");
+  const columns = () => core.open().prepare("PRAGMA table_info(publish)").all().map(({ name }) => name);
+  assert.equal(columns().includes("delivery_time_source"), false);
+  core.close();
+
+  await assert.rejects(promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
+    const core = await import(${JSON.stringify(new URL("../src/index.mjs", import.meta.url).href)});
+    const conn = core.open();
+    const exec = conn.exec.bind(conn);
+    conn.exec = (sql) => {
+      if (sql.startsWith("ALTER TABLE publish ADD COLUMN delivery_time_sequence")) throw new Error("injected interruption");
+      exec(sql);
+    };
+    core.migrate();
+  `], { env: { ...process.env, HIFABU_HOME: home } }), /injected interruption/);
+  assert.equal(columns().includes("delivery_time_source"), true);
+  assert.equal(columns().includes("delivery_time_sequence"), false);
+
+  core.close();
+  core.migrate();
+  assert.ok(columns().includes("delivery_time_source"));
+  assert.ok(columns().includes("delivery_time_sequence"));
 });
 
 const cut = (title, name, platforms) => {

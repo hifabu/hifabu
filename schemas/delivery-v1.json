@@ -85,6 +85,14 @@
         }
       }
     },
+    "deliveryOrder": {
+      "type": "object",
+      "required": ["source", "sequence"],
+      "properties": {
+        "source": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+        "sequence": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
+      }
+    },
     "target": {
       "type": "object",
       "required": ["group"],

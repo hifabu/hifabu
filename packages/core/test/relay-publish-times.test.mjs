@@ -3,9 +3,9 @@ import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import {
-  setupRelay, cleanupRelay,
+  setupRelay, cleanupRelay, connectRelay,
   ROOT, MAKER, PUBLISHER, core, as, store, createDeliveryHandlers,
-  formatDelivery, formatWorkPush, updateConfig, createRelayServer, listDeliveries, pushDelivery, reportState,
+  formatDelivery, formatWorkPush, updateConfig, createRelayServer, listDeliveries, pushDelivery, reportState, deliveryFiles,
   PUSH, PULL, maker, publisher, url, relaySpace,
   manifestFile, cloudBlobs, cloudDeliveries, multiCutDelivery, deliver,
 } from "./relay-flow-fixture.mjs";
@@ -341,4 +341,178 @@ test("ACC-publish-at-07/09 复交排期以实际平台稿为准，逐账号覆�
     assert.equal(current.scheduled_at, Date.parse(proposed));
     assert.equal(afterRemoval.summary.schedule.length, 2);
   });
+});
+
+test("ACC-publish-at-07/12/13: a newer delivery reschedules in place and invalidates the prior confirmation", async (t) => {
+  await connectRelay();
+  const now = Date.parse("2027-01-08T12:00:00Z");
+  t.mock.method(Date, "now", () => now);
+  as(MAKER);
+  updateConfig({ relay: { url, push_token: PUSH } });
+  as(PUBLISHER);
+  updateConfig({ relay: { url, pull_token: PULL } });
+  const group = store.addGroup({ name: "复交时间组" });
+  const account = store.addAccount({ platform: "bilibili", handle: "@redelivery-time", groupId: group.id });
+  const doc = multiCutDelivery("test/reschedule-in-place", group.name, ["有指定时间", "初次没有指定时间"]);
+  const source = "a".repeat(32);
+  const early = new Date(now + 7200e3).toISOString();
+  doc.cuts[0].publish_at = { bilibili: early };
+  doc.deliveryOrder = { source, sequence: 1 };
+  const first = await deliver(doc);
+  as(PUBLISHER);
+  const [timed, system] = first.summary.drafts.map(({ publishId }) => publishId);
+  assert.equal(store.getPublish(timed).delivery_time_sequence, 1);
+  assert.equal(store.getPublish(system).delivery_time_sequence, 1);
+  const { seen } = store.confirmChoice({ publishId: timed });
+  const priorSystemAt = store.getPublish(system).scheduled_at;
+
+  doc.deliveryOrder.sequence = 3;
+  doc.cuts[0].publish_at.bilibili = new Date(now - 864e5).toISOString();
+  const next = await deliver(doc);
+  as(PUBLISHER);
+  assert.equal(next.summary.created.length, 0);
+  assert.ok(next.summary.updated.some(({ publishId }) => publishId === timed));
+  assert.match(formatDelivery(next, { showCuts: true }).join("\n"), /收到时改排在 .*原定 .*已顺延/);
+  assert.deepEqual(next.summary.schedule.map(({ result, suggestedAt, rescheduled }) => [result, suggestedAt, rescheduled]), [
+    ["shifted", now + 60e3, true],
+  ]);
+  const row = store.getPublish(timed);
+  assert.deepEqual([row.state, row.time_source, row.scheduled_at, row.requested_at, row.delivery_time_source, row.delivery_time_sequence],
+    ["pending_confirm", "delivery", now + 60e3, now - 864e5, source, 3]);
+  assert.equal(store.getPublish(system).scheduled_at, priorSystemAt);
+  assert.equal(store.getPublish(system).delivery_time_sequence, 1);
+  await assert.rejects(async () => publisher["publish.approve"]({ publishId: timed, at: Date.parse(early), seen }), { code: "confirm_stale" });
+  assert.deepEqual((await publisher["relay.pull"]()).ingested, []);
+
+  for (const [order, reason] of [
+    [{ source, sequence: 2 }, /更早/],
+    [{ source, sequence: 3 }, /序号相同/],
+    [{ source: "b".repeat(32), sequence: 4 }, /无法判断先后/],
+    [undefined, /无法判断先后/],
+  ]) {
+    if (order) doc.deliveryOrder = order;
+    else delete doc.deliveryOrder;
+    doc.cuts[0].publish_at.bilibili = early;
+    const receipt = await deliver(doc);
+    assert.equal(receipt.summary.schedule[0].result, "kept");
+    assert.match(receipt.summary.schedule[0].reason, reason);
+    as(PUBLISHER);
+    assert.equal(store.getPublish(timed).delivery_time_sequence, 3);
+    assert.equal(store.getPublish(timed).scheduled_at, row.scheduled_at);
+  }
+
+  publisher["publish.edit"]({ publishId: timed, at: Date.parse(early) + 3600e3 });
+  doc.deliveryOrder = { source, sequence: 5 };
+  const manual = await deliver(doc);
+  assert.match(manual.summary.schedule[0].reason, /发布机上有人改过时间/);
+  as(PUBLISHER);
+  assert.equal(store.getPublish(timed).time_source, "user");
+  assert.equal(store.getPublish(timed).account_id, account.id);
+});
+
+test("ACC-publish-at-12 / ACC-arch-09: the migration leaves older platform drafts without delivery order", async (t) => {
+  const home = join(ROOT, "before-delivery-order");
+  as(home);
+  t.after(() => as(PUBLISHER));
+  core.migrate();
+  const group = store.addGroup({ name: "旧库" });
+  const account = store.addAccount({ platform: "bilibili", handle: "@old-schedule", groupId: group.id });
+  const work = store.createWork({ title: "旧稿", assetPath: "/tmp/legacy-order.mp4" });
+  const requestedAt = Date.parse("2027-01-12T20:00:00Z");
+  const { id } = store.createPublish({ workId: work.id, accountId: account.id, scheduledAt: requestedAt, requestedAt });
+  for (const suffix of ["source", "sequence"]) core.open().exec(`ALTER TABLE publish DROP COLUMN delivery_time_${suffix}`);
+  core.close();
+
+  core.migrate();
+  const old = store.getPublish(id);
+  assert.deepEqual([old.delivery_time_source, old.delivery_time_sequence, old.time_source, old.scheduled_at, old.state],
+    [null, null, "delivery", requestedAt, "pending_confirm"]);
+});
+
+test("ACC-publish-at-07/12: newer delivery orders cannot replace protected drafts' times", async (t) => {
+  await connectRelay();
+  const now = Date.parse("2027-01-18T12:00:00Z");
+  t.mock.method(Date, "now", () => now);
+  as(PUBLISHER);
+  const group = store.addGroup({ name: "保护复交时间组" });
+  store.addAccount({ platform: "bilibili", handle: "@keep-times", groupId: group.id });
+  const wanted = new Date(now + 7200e3).toISOString();
+  const source = "d".repeat(32);
+  const doc = multiCutDelivery("test/protected-redelivery-times", group.name, ["已确认", "正在发", "已发布", "已取消", "已删除", "旧插件稿"]);
+  for (const cut of doc.cuts) cut.publish_at = { bilibili: wanted };
+  const oldCut = doc.cuts.pop();
+  doc.deliveryOrder = { source, sequence: 1 };
+  const first = await deliver(doc);
+  const legacy = { ...doc, cuts: [oldCut] };
+  delete legacy.deliveryOrder;
+  const old = await deliver(legacy);
+  as(PUBLISHER);
+  const [queued, running, published, canceled, deleted] = first.summary.drafts.map(({ publishId }) => publishId);
+  const historical = old.summary.drafts[0].publishId;
+  for (const id of [queued, running, published]) core.transitionPublish(id, "queued");
+  for (const id of [running, published]) core.transitionPublish(id, "auto_running");
+  core.transitionPublish(published, "published", { patch: { external_id: "redelivery-stays-published" } });
+  core.transitionPublish(canceled, "canceled");
+  const { version } = publisher["publish.delete"]({ publishId: deleted });
+  publisher["publish.delete"]({ publishId: deleted, version });
+
+  const scheduleOf = (id) => {
+    const { state, scheduled_at, requested_at, time_source, delivery_time_source, delivery_time_sequence } = store.getPublish(id);
+    return [state, scheduled_at, requested_at, time_source, delivery_time_source, delivery_time_sequence];
+  };
+  const ids = [queued, running, published, canceled, deleted, historical];
+  const before = ids.map(scheduleOf);
+  doc.cuts.push(oldCut);
+  doc.deliveryOrder.sequence = 3;
+  for (const cut of doc.cuts) cut.publish_at = { bilibili: new Date(now + 12 * 3600e3).toISOString() };
+  const newer = await deliver(doc);
+  as(PUBLISHER);
+  assert.equal(newer.summary.created.length, 0);
+  assert.deepEqual(ids.map(scheduleOf), before);
+  const reasons = [/已经确认/, /已经开始发/, /已经发出/, /已经取消/, /已经删除/, /无法判断先后/];
+  for (const [i, cut] of doc.cuts.entries()) {
+    const slot = newer.summary.schedule.find((item) => item.cut === cut.title);
+    assert.equal(slot.result, "kept");
+    assert.match(slot.reason, reasons[i]);
+  }
+
+  doc.deliveryOrder.sequence = 2;
+  const late = await deliver(doc);
+  as(PUBLISHER);
+  assert.equal(late.summary.created.length, 0);
+  assert.deepEqual(ids.map(scheduleOf), before);
+});
+
+test("ACC-publish-at-12: a failing receipt write rolls back time, order and revision together", async (t) => {
+  await connectRelay();
+  const now = Date.parse("2027-02-01T12:00:00Z");
+  t.mock.method(Date, "now", () => now);
+  const doc = multiCutDelivery("test/atomic-schedule-receipt", "主号组", ["原子排期"]);
+  doc.cuts[0].platforms = ["bilibili"];
+  const source = "e".repeat(32);
+  doc.deliveryOrder = { source, sequence: 1 };
+  doc.cuts[0].publish_at = { bilibili: new Date(now + 3600e3).toISOString() };
+  const first = await deliver(doc);
+  const [{ publishId }] = first.summary.drafts;
+  as(PUBLISHER);
+  const before = store.getPublish(publishId);
+  const seen = store.confirmChoice({ publishId }).seen;
+  doc.deliveryOrder.sequence = 2;
+  doc.cuts[0].publish_at.bilibili = new Date(now + 7200e3).toISOString();
+  const files = deliveryFiles(doc).map((file) => ({ ...file, path: join(ROOT, "src", file.name) }));
+  const { id } = await pushDelivery({ url, token: PUSH, group: doc.target.group, manifest: doc, files });
+  core.open().exec(`
+    CREATE TEMP TRIGGER reject_schedule_receipt BEFORE INSERT ON meta
+    WHEN NEW.key = 'relay.delivery.${id}' AND json_extract(NEW.value, '$.state') = 'ingested'
+    BEGIN SELECT RAISE(ABORT, 'test: receipt write failed'); END
+  `);
+  try {
+    const result = await publisher["relay.pull"]();
+    assert.equal(result.ingested.includes(id), false);
+    assert.notEqual(store.getRelayDelivery(id)?.state, "ingested");
+    assert.deepEqual(store.getPublish(publishId), before);
+    assert.deepEqual(store.confirmChoice({ publishId }).seen, seen);
+  } finally {
+    core.open().exec("DROP TRIGGER reject_schedule_receipt");
+  }
 });

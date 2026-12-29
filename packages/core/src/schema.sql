@@ -113,6 +113,8 @@ CREATE TABLE IF NOT EXISTS publish (
   state           TEXT NOT NULL DEFAULT 'queued',
   scheduled_at    INTEGER,
   requested_at    INTEGER,
+  delivery_time_source TEXT CHECK (length(delivery_time_source) = 32 AND delivery_time_source NOT GLOB '*[^0-9a-f]*'),
+  delivery_time_sequence INTEGER CHECK (delivery_time_sequence IS NULL OR (typeof(delivery_time_sequence) = 'integer' AND delivery_time_sequence BETWEEN 1 AND 9007199254740991)),
   time_source     TEXT,              -- 时间是谁定的：system 系统排的 / delivery 交片时指定 / user 人选的；旧版程序写入的行为空
   overrides_json  TEXT,
   external_id     TEXT,

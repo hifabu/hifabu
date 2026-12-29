@@ -1016,3 +1016,52 @@ test("ACC-acctrm-01：制作机复交已有作品，只为在用账号处理平�
   assert.ok(second.summary.drafts.length);
   assert.ok(second.summary.drafts.every((p) => p.accountId === kept.id));
 });
+
+test("ACC-publish-at-13: a newer delivery without a time records order only where it creates a draft", async (t) => {
+  t.mock.method(Date, "now", () => Date.parse("2027-01-08T12:00:00Z"));
+  as(PUBLISHER);
+  await publisher["relay.pull"]();
+  const source = "c".repeat(32);
+  const requested = "2027-01-08T20:00:00Z";
+
+  for (const preexisting of [true, false]) {
+    const doc = multiCutDelivery(`test/no-time-intent-${preexisting}`, "主号组", ["同一支成片"]);
+    doc.cuts[0].platforms = ["bilibili"];
+    const draftOf = (receipt) => receipt.summary.drafts[0].publishId;
+    let prior;
+    if (preexisting) {
+      doc.deliveryOrder = { source, sequence: 1 };
+      const id = draftOf(await deliver(doc));
+      as(PUBLISHER);
+      prior = store.getPublish(id);
+    }
+
+    // The later-queued B reaches the publisher before A.
+    doc.deliveryOrder = { source, sequence: 3 };
+    const id = draftOf(await deliver(doc));
+    as(PUBLISHER);
+    const afterB = store.getPublish(id);
+    assert.equal(afterB.delivery_time_sequence, prior?.delivery_time_sequence ?? 3);
+    assert.equal(afterB.time_source, "system");
+    if (prior) assert.equal(afterB.scheduled_at, prior.scheduled_at);
+
+    doc.deliveryOrder.sequence = 2;
+    doc.cuts[0].publish_at = { bilibili: requested };
+    const a = await deliver(doc);
+    assert.equal(a.summary.created.length, 0);
+    assert.equal(draftOf(a), id);
+    const [schedule] = a.summary.schedule;
+    as(PUBLISHER);
+    const afterA = store.getPublish(id);
+    if (preexisting) {
+      assert.equal(schedule.result, "on_time");
+      assert.equal(afterA.scheduled_at, Date.parse(requested));
+      assert.equal(afterA.delivery_time_sequence, 2);
+    } else {
+      assert.equal(schedule.result, "kept");
+      assert.match(schedule.reason, /这次交付更早/);
+      assert.equal(afterA.scheduled_at, afterB.scheduled_at);
+      assert.equal(afterA.delivery_time_sequence, 3);
+    }
+  }
+});

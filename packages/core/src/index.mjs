@@ -108,6 +108,9 @@ export function migrate() {
   conn.exec(schema); // 幂等：补齐第一遍因缺列而没建成的索引
   backfillCuts(conn);
   dropLegacyPublishUnique(conn);
+  // An interrupted legacy rebuild must still be readable by publishers whose
+  // rebuild code copies every existing column into its own older table shape.
+  addMissingColumns(conn, DELIVERY_TIME_COLUMNS);
   backfillApprovedNow(conn);
   backfillTimeSource(conn);
   unsnapshotGenericCopy(conn);
@@ -175,8 +178,15 @@ const COLUMNS = {
   command_audit: { idempotency_key: "TEXT" },
 };
 
-function addMissingColumns(conn) {
-  for (const [table, cols] of Object.entries(COLUMNS)) {
+const DELIVERY_TIME_COLUMNS = {
+  publish: {
+    delivery_time_source: "TEXT CHECK (length(delivery_time_source) = 32 AND delivery_time_source NOT GLOB '*[^0-9a-f]*')",
+    delivery_time_sequence: "INTEGER CHECK (delivery_time_sequence IS NULL OR (typeof(delivery_time_sequence) = 'integer' AND delivery_time_sequence BETWEEN 1 AND 9007199254740991))",
+  },
+};
+
+function addMissingColumns(conn, columns = COLUMNS) {
+  for (const [table, cols] of Object.entries(columns)) {
     const have = new Set(conn.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name));
     // 表还不存在：第一遍 exec 在某个引用新列的索引处中断，后面的表没建出来。
     // 交给第二遍 exec 按 schema.sql 原样建（自带全部列），这里不能 ALTER 一张不存在的表。

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import { accessSync, constants, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { delimiter, dirname, join } from "node:path";
 import { text } from "node:stream/consumers";
@@ -16,6 +16,7 @@ import { callFeedback } from "../../cloud/src/feedback-client.mjs";
 import { tokenHash } from "../../cloud/src/google.mjs";
 import { createCloudServer, sessionCookieName } from "../../cloud/src/server.mjs";
 import { close, fakeGoogle } from "../../cloud/test/fake-google.mjs";
+import { PUBLISH_TIMES, REDELIVERY_TIMES } from "../../relay/src/delivery-v1.mjs";
 import { demoPng } from "../../cloud/test/feedback-image-fixture.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
@@ -432,6 +433,44 @@ test("ACC-plugin-fb-11 / ACC-outdated-01: only the outdated relay blocks new fie
   const delivery = await until(`receive delivery ${id}`, () => transport.deliveries.get(id));
   assert.deepEqual(delivery.manifest.cuts, JSON.parse(readFileSync(path, "utf8")).cuts);
   assert.equal(transport.blobs.get(sha(bytes)).complete, true);
+});
+
+test("ACC-publish-at-14: the standalone plugin loads delivery order offline and falls back when missing or broken", async (t) => {
+  const { exec, listen, temp, until } = offlineCase(t);
+  const dir = temp();
+  const installed = join(dir, "installed");
+  const entry = join(installed, "lib/hifabu.mjs");
+  const module = join(installed, "lib/delivery-order.mjs");
+  if (process.platform === "win32") cpSync(plugin, installed, { recursive: true });
+  else {
+    const output = join(dir, "release");
+    await exec(process.execPath, [join(root, "deploy/hifabu/publish-plugin.mjs"), "--dry-run", "--output-dir", output], {
+      env: { ...process.env, HOME: dir, GIT_ALLOW_PROTOCOL: "" },
+    });
+    await exec("unzip", ["-q", join(output, `hifabu-${version}.zip`), "-d", installed]);
+  }
+  assert.deepEqual(readFileSync(module), readFileSync(join(plugin, "lib/delivery-order.mjs")));
+  const transport = await localFixture(dir, {
+    maker: entry, listen, runCommand: (_, args, options) => exec(process.execPath, [entry, ...args], options),
+  });
+  transport.publisherFeatures = [PUBLISH_TIMES, REDELIVERY_TIMES];
+  const bytes = "本机离线测试素材";
+  const manifest = join(dir, "delivery.json");
+  writeFileSync(join(dir, "cut.mp4"), bytes);
+  writeFileSync(manifest, pretty({
+    schema: "hifabu.delivery/1", work: { key: "local/sequence", title: "离线交付" }, target: { group: "主号组" },
+    cuts: [{ video: { name: "cut.mp4", size: Buffer.byteLength(bytes), sha256: sha(bytes) } }],
+  }));
+  for (const mode of ["available", "missing", "broken"]) {
+    if (mode === "missing") rmSync(module);
+    if (mode === "broken") writeFileSync(module, "export function {");
+    const { id } = await transport.run("work", "push", manifest);
+    const delivered = await until(`receive ${mode} delivery`, () => !existsSync(transport.lock) && transport.deliveries.get(id));
+    if (mode === "available") {
+      assert.match(delivered.manifest.deliveryOrder.source, /^[0-9a-f]{32}$/);
+      assert.equal(delivered.manifest.deliveryOrder.sequence, 1);
+    } else assert.equal(delivered.manifest.deliveryOrder, undefined);
+  }
 });
 
 test("ACC-outdated-05: plugin copy describes automatic receipt after updating", { timeout: 30_000 }, () => {

@@ -84,3 +84,17 @@ test("ACC-publish-at-01: publish_at accepts valid zoned times only for recognize
       { code: "invalid_publish_at", message: new RegExp(`时间校验片.*${platform}`) });
   }
 });
+
+test("ACC-publish-at-13: delivery order is optional, complete and bounded", () => {
+  const source = "a".repeat(32);
+  for (const sequence of [1, Number.MAX_SAFE_INTEGER]) {
+    assert.doesNotThrow(() => validateDeliveryV1({ ...examples[1], deliveryOrder: { source, sequence } }));
+  }
+  for (const deliveryOrder of [null, {}, { source }, { sequence: 1 },
+    { source: "", sequence: 1 }, { source: source.toUpperCase(), sequence: 1 },
+    ...[0, -1, 1.5, "1", Number.MAX_SAFE_INTEGER + 1].map((sequence) => ({ source, sequence }))]) {
+    assert.throws(() => validateDeliveryV1({ ...examples[1], deliveryOrder }), {
+      code: "invalid_manifest", message: /deliveryOrder/,
+    });
+  }
+});

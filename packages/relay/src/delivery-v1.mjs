@@ -13,10 +13,12 @@ export const CUT_TARGETS = "cut-targets";
 export const CUT_COVERS = "cut-covers";
 export const COPY_OVERLIMIT = "copy-overlimit";
 export const PUBLISH_TIMES = "publish-times";
+export const REDELIVERY_TIMES = "redelivery-publish-times";
 export const TIKTOK_API_VIDEO = "tiktok-api-video";
-export const DELIVERY_FEATURES = Object.freeze([CUT_TARGETS, CUT_COVERS, COPY_OVERLIMIT, PUBLISH_TIMES, TIKTOK_API_VIDEO]);
+export const DELIVERY_FEATURES = Object.freeze([CUT_TARGETS, CUT_COVERS, COPY_OVERLIMIT, PUBLISH_TIMES, TIKTOK_API_VIDEO, REDELIVERY_TIMES]);
 export const supportedDeliveryFeatures = (features) => DELIVERY_FEATURES.filter((key) => Array.isArray(features) && features.includes(key));
 export const COVER_RATIOS = Object.freeze(["3:4", "4:3", "9:16", "16:9", "1:1"]);
+export const DELIVERY_SOURCE_PATTERN = "^[0-9a-f]{32}$";
 const platformKeys = ["bilibili", "douyin", "shipinhao", "tiktok", "xiaohongshu", "youtube"];
 const publishAtPattern = "^(\\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])T(?:[01]\\d|2[0-3]):[0-5]\\d(?::[0-5]\\d(?:\\.\\d+)?)?(?:Z|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)$";
 export const deliverySchema = {
@@ -54,6 +56,10 @@ export const deliverySchema = {
         copy: object([], { default: copy, bilibili: copy, douyin: copy, shipinhao: copy, tiktok: copy, xiaohongshu: copy, youtube: copy }),
       }),
     },
+    deliveryOrder: object(["source", "sequence"], {
+      source: { type: "string", pattern: DELIVERY_SOURCE_PATTERN },
+      sequence: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+    }),
     target: object(["group"], { group: label(64) }),
     from: object(["client"], { client: label(128), device: label(128) }),
   }),

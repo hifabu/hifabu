@@ -9,6 +9,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { hashFile } from "../../relay/src/client.mjs";
+import { PUBLISH_TIMES, REDELIVERY_TIMES } from "../../relay/src/delivery-v1.mjs";
 import { localFixture } from "../../../test/plugin/transport-fixture.mjs";
 import { processCommand, stopFixtureUploader } from "../../../scripts/ci/test-cleanup.mjs";
 
@@ -213,6 +214,66 @@ if (process.argv[2] === "--interactive-fixture") {
   const queuedWith = async (fixture, id, code) => eventually(() => {
     const row = recordOf(fixture, id);
     return row.job?.errorCode === code && row;
+  });
+
+  test("ACC-publish-at-13/14: queued orders survive retry and only go to a supporting publisher", async (t) => {
+    for (const supported of [true, false]) {
+      await t.test(supported ? "new publisher" : "old publisher", async (t) => {
+        const { directory, fixture } = await setup(t);
+        const { manifest, doc } = await versionedAsset(directory, "已有组");
+        doc.cuts[0].publish_at = { bilibili: "2027-01-04T20:00:00+08:00" };
+        doc.deliveryOrder = { source: "/user-supplied/path", sequence: -1 };
+        writeFileSync(manifest, JSON.stringify(doc));
+        fixture.publisherFeatures = [PUBLISH_TIMES, ...(supported ? [REDELIVERY_TIMES] : [])];
+        const preview = await fixture.run("work", "push", manifest, "--dry-run");
+        const hint = preview.warnings.find(({ code }) => code.startsWith("redelivery_publish_times_"));
+        assert.match(hint.message, supported ? /尚未确认.*以交付回报为准/ : /不会改已有稿的时间.*发布机/);
+        assert.equal(existsSync(join(fixture.dataDir, "delivery-order.json")), false);
+
+        fixture.response = (url) => url.pathname === "/v1/ping" ? "disconnect" : undefined;
+        const other = join(directory, "other.json");
+        writeFileSync(other, JSON.stringify({ ...doc, work: { ...doc.work, key: "offline/18" } }));
+        const [a, same, b] = await Promise.all([
+          fixture.run("work", "push", manifest),
+          fixture.run("work", "push", manifest),
+          fixture.run("work", "push", other),
+        ]);
+        assert.equal(a.id, same.id);
+        assert.notEqual(a.id, b.id);
+        const orderOf = (id) => recordOf(fixture, id).job.manifest.deliveryOrder;
+        const first = orderOf(a.id);
+        const second = orderOf(b.id);
+        assert.match(first.source, /^[0-9a-f]{32}$/);
+        assert.equal(second.source, first.source);
+        assert.deepEqual([first.sequence, second.sequence].sort(), [1, 2]);
+        await queuedWith(fixture, a.id, "unreachable");
+        await queuedWith(fixture, b.id, "unreachable");
+        assert.equal(stopFixtureUploader(fixture.lock, "SIGKILL"), true);
+        for (const { id } of [a, b]) {
+          const record = recordOf(fixture, id);
+          record.job.retryAt = Date.now() - 1;
+          writeFileSync(join(fixture.dataDir, "queue", id + ".json"), JSON.stringify(record));
+        }
+        fixture.response = null;
+        await fixture.run("delivery", "show", a.id);
+        await eventually(() => fixture.deliveries.size === 2 && !existsSync(fixture.lock));
+        assert.deepEqual(fixture.deliveries.get(a.id).manifest.deliveryOrder, supported ? first : undefined);
+        assert.deepEqual(fixture.deliveries.get(b.id).manifest.deliveryOrder, supported ? second : undefined);
+
+        const path = join(fixture.dataDir, "delivery-order.json");
+        for (const damaged of [JSON.stringify({ ...first, sequence: 1 }), "{", null]) {
+          if (damaged === null) rmSync(path);
+          else writeFileSync(path, damaged);
+          const { id } = await fixture.run("work", "push", manifest);
+          const shipment = await eventually(() => fixture.deliveries.get(id));
+          await eventually(() => !existsSync(fixture.lock));
+          const order = JSON.parse(readFileSync(path, "utf8"));
+          assert.equal(order.sequence, 1);
+          assert.notEqual(order.source, first.source);
+          assert.deepEqual(shipment.manifest.deliveryOrder, supported ? order : undefined);
+        }
+      });
+    }
   });
 
   test("ACC-plugin-flow-03: missing group is replaced or chosen on the original delivery", { timeout: 15_000 }, async (t) => {

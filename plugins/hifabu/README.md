@@ -2,6 +2,8 @@
 
 在 Claude Code 里说「把第 17 期交给发布机」，或运行 `/hifabu:handoff 17`。插件会找这一期的成片、封面和发布文案，先预览，再交到你选的 Hifabu 账号组。新会话里问「Hifabu 到了吗」，可查最近 7 天的交付状态。平台稿在发布机的「今天」页或飞书等待你确认。
 
+重新交付时可以指定新时间。支持的发布机会对仍待确认且没在发布机改过时间的平台稿重新排期，投递详情会说明各条结果。
+
 请在电脑上使用 Claude Code 2.1.292 或更新版本。你需要一台装了 Hifabu 的发布机，制作机和发布机登录同一个 Hifabu 账号。两台电脑能连上时会直接交付；制作机和发布机在同一台电脑上时，断网也能交。暂时交不了的作品留在制作机排队，连上后自动交过去。
 
 在终端安装市场上的版本：
@@ -55,12 +57,13 @@ claude plugin install hifabu --marketplace https://hifabu.com/plugin/marketplace
 
 ### 源码与校验
 
-交付与登录由 `lib/hifabu.mjs` 处理；查看作品数据时加载 `lib/maker-stats.mjs`，提交或查询产品问题时加载 `lib/user-feedback.mjs`；为 TikTok 官方接口处理首帧封面时加载 `lib/first-frame.mjs`。这些文件随插件一起安装。
+交付与登录由 `lib/hifabu.mjs` 处理，首次入队时加载 `lib/delivery-order.mjs` 记录交付顺序；查看作品数据时加载 `lib/maker-stats.mjs`，提交或查询产品问题时加载 `lib/user-feedback.mjs`；为 TikTok 官方接口处理首帧封面时加载 `lib/first-frame.mjs`。这些文件随插件一起安装。
 
-此版本对应源码标签 [hifabu--v0.3.52](https://github.com/hifabu/hifabu/tree/hifabu--v0.3.52)，发布时建立。检出该标签，在仓库根目录运行：
+此版本对应源码标签 [hifabu--v0.3.53](https://github.com/hifabu/hifabu/tree/hifabu--v0.3.53)，发布时建立。检出该标签，在仓库根目录运行：
 
 ```sh
 node scripts/build-maker-client.mjs --out-dir ./rebuild
+shasum -a 256 ./rebuild/lib/delivery-order.mjs ./plugins/hifabu/lib/delivery-order.mjs
 shasum -a 256 ./rebuild/lib/first-frame.mjs ./plugins/hifabu/lib/first-frame.mjs
 shasum -a 256 ./rebuild/lib/hifabu.mjs ./plugins/hifabu/lib/hifabu.mjs
 shasum -a 256 ./rebuild/lib/maker-stats.mjs ./plugins/hifabu/lib/maker-stats.mjs

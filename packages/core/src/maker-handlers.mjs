@@ -293,8 +293,8 @@ export function formatDelivery({ id, title, label, message, summary, publishTime
     for (const item of scheduled) {
       const time = item.suggestedAt == null ? "没定时间" : zonedTime(item.suggestedAt);
       const result = {
-        on_time: `收到时按指定时间排在 ${time}`,
-        shifted: `收到时排在 ${time}，原定 ${item.requestedAt}，已顺延`,
+        on_time: `收到时${item.rescheduled ? "改排在" : "按指定时间排在"} ${time}`,
+        shifted: `收到时${item.rescheduled ? "改排在" : "排在"} ${time}，原定 ${item.requestedAt}，已顺延`,
         kept: `收到时保留原时间（${time}），本次指定 ${item.requestedAt}`,
         not_created: `没生成平台稿，指定 ${item.requestedAt}`,
       };

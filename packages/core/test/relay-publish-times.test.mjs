@@ -372,6 +372,7 @@ test("ACC-publish-at-07/12/13: a newer delivery reschedules in place and invalid
   as(PUBLISHER);
   assert.equal(next.summary.created.length, 0);
   assert.ok(next.summary.updated.some(({ publishId }) => publishId === timed));
+  assert.match(formatDelivery(next, { showCuts: true }).join("\n"), /收到时改排在 .*原定 .*已顺延/);
   assert.deepEqual(next.summary.schedule.map(({ result, suggestedAt, rescheduled }) => [result, suggestedAt, rescheduled]), [
     ["shifted", now + 60e3, true],
   ]);

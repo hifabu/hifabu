@@ -492,7 +492,10 @@ exec "${which("ffmpeg")}" "$@"
   interruption = false;
   await client.run("delivery", "list");
   const received = await eventually(() => client.deliveries.get(id));
-  assert.deepEqual(received.manifest, frozen.manifest);
+  // This publisher does not advertise redelivery times, so the order stays in the local job only.
+  const { deliveryOrder, ...sent } = frozen.manifest;
+  assert.equal(deliveryOrder.sequence, 1);
+  assert.deepEqual(received.manifest, sent);
   assert.deepEqual(received.blobs, frozen.files.map(({ name, sha256, size }) => ({ name, sha256, size })));
   await eventually(() => !existsSync(client.lock));
   assert.equal(readFileSync(uses, "utf8"), "encode\n");

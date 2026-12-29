@@ -120,7 +120,7 @@ function requireCoordinatorWorktree() {
     return response.result;
   };
   try {
-    const run = orca("orchestration", "run-show", "--id", readFileSync(runFile, "utf8").trim()).run;
+    const run = orca("orchestration", "run-show", "--id", readFileSync(runFile, "utf8").trim(), "--full").run;
     const terminal = orca("terminal", "show", "--terminal", run.coordinator_handle).terminal;
     const path = realpathSync(terminal.worktreePath);
     if (realpathSync(ROOT) === path && realpathSync(process.cwd()) === path) return;

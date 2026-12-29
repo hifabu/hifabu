@@ -499,6 +499,12 @@ function fakeOrca() {
   const [, , object, command, ...args] = process.argv;
   const arg = (name) => args[args.indexOf(name) + 1];
   const save = () => fs.writeFileSync(path, JSON.stringify(state));
+  // 真实 Orca 1.4.322：不带 --full 时只给精简字段，没有协调器句柄、task_title 等。
+  if (object === "orchestration" && !args.includes("--full")) {
+    if (command !== "run-show") throw new Error(`orchestration ${command} 没带 --full，拿不到完整字段`);
+    console.log(JSON.stringify({ ok: true, result: { runId: arg("--id"), objective: "fixture" } }));
+    return;
+  }
   let result;
   switch (`${object} ${command}`) {
     case "orchestration run-show": result = { run: { coordinator_handle: "term_coordinator" } }; break;

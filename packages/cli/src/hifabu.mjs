@@ -404,11 +404,7 @@ async function bindXhsIdentity(accountId, tab, log = () => {}, active = () => tr
   return r;
 }
 
-function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox, offline, publisherStatsAccess }) {
-  const makerData = join(paths().root, ".local", "state", "hifabu", "maker");
-  const makerInbox = createMakerInbox({
-    dataDir: makerData, pointerPath: join(paths().state, "inbox.json"), offline, remember: false, pidAlive,
-  });
+function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox, rescheduleDelivery, offline, publisherStatsAccess }) {
   const core = createCoreHandlers({
     adapters,
     log,
@@ -418,7 +414,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
     uploadQueue,
     machineRelay,
     inbox,
-    rescheduleDelivery: createMakerReschedule({ inbox: makerInbox, dataDir: makerData, connection: machineRelay, acquireLock, log }),
+    rescheduleDelivery,
     offline,
     samples: { access: publisherStatsAccess },
   });
@@ -1255,7 +1251,14 @@ async function cmdServe() {
       emit({ type: "delivery.failed", severity: "warn", payload: { id, errorCode, message: reason, nextStep }, dedupeKey: `delivery:${id}:failed` });
     },
   });
-  const handlers = daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox: () => inbox, offline, publisherStatsAccess });
+  const makerData = join(paths().root, ".local", "state", "hifabu", "maker");
+  const makerInbox = createMakerInbox({
+    dataDir: makerData, pointerPath: join(paths().state, "inbox.json"), offline, remember: false, pidAlive,
+  });
+  const rescheduleDelivery = createMakerReschedule({ inbox: makerInbox, dataDir: makerData, connection: machineRelay, acquireLock, log });
+  const handlers = daemonHandlers(adapters, log, {
+    cloud, machineRelay, uploadQueue, inbox: () => inbox, rescheduleDelivery, offline, publisherStatsAccess,
+  });
   if (!offline) {
     inbox = createPublisherInbox({
       stateDir: paths().state, identity: publisherIdentity, refresh: refreshPublisherInbox,

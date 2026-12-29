@@ -11,7 +11,7 @@ import { readEnv } from "../../core/src/env.mjs";
 import { cloudCommands, cloudRoute, isLoopback } from "../../cloud/src/transport.mjs";
 import { createDeliveryHandlers, directDelivered, directDeliveryStatus, directPublisherInfo, firstFrameCuts, getDeliveryTargetGroup, formatDelivery, formatWorkPush, DIRECT_QUEUE_MESSAGE, DIRECT_TRANSFER_SETUP, OFFLINE_QUEUE_MESSAGE, relayQueueBlockMessage, relayInterrupted, supportsFirstFrame } from "../../core/src/maker-handlers.mjs";
 import { checkCutTargets, getDeliveryStatus, getGroupSnapshot, hashFile, listDeliveryStatus, ping, pushDelivery, relayConnectionKey, RelayError, uniqueBlobs } from "../../relay/src/client.mjs";
-import { COPY_OVERLIMIT, COVER_RATIOS, DELIVERY_V1, isVersionedDelivery, looksLikeLocalPath, usesCutTargets, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
+import { COPY_OVERLIMIT, COVER_RATIOS, DELIVERY_SOURCE_PATTERN, DELIVERY_V1, REDELIVERY_TIMES, isVersionedDelivery, looksLikeLocalPath, usesCutTargets, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
 import { projectGroupSnapshot } from "../../relay/src/group-snapshot.mjs";
 import { RETENTION_MS } from "../../relay/src/status.mjs";
 import { parseArgv } from "./argv.mjs";
@@ -538,22 +538,31 @@ function makerDirectDelivery({ inbox, state, offline, onDeliveryRead }) {
   };
 }
 
-const uploadIdentity = ({ manifest, files }) =>
-  createHash("sha256").update(JSON.stringify([manifest, files])).digest("hex");
+const uploadIdentity = ({ manifest, files }) => {
+  const { deliveryOrder, ...original } = manifest;
+  return createHash("sha256").update(JSON.stringify([original, files])).digest("hex");
+};
 
-function makerUploadQueue(state, lockPath) {
+function makerUploadQueue(state, lockPath, dataDir, log) {
   const matching = (cfg, scan) => state.jobs(scan).filter((row) => makerOwnsDelivery(row, cfg));
   return {
     background: true,
     matching,
-    register(job) {
-      const identity = uploadIdentity(job);
-      const existing = matching({ url: job.url, accountId: job.connectionKey, origin: job.origin }).find((row) =>
-        row.group === job.group && (row.originalUploadIdentity ?? uploadIdentity(row)) === identity);
-      if (existing) return existing;
-      const stored = { ...job, routingVersion: 1, attempts: 0, retryAt: 0 };
-      state.putJob(stored);
-      return stored;
+    async register(job) {
+      const register = (nextOrder) => {
+        const identity = uploadIdentity(job);
+        const existing = matching({ url: job.url, accountId: job.connectionKey, origin: job.origin }).find((row) =>
+          row.group === job.group && (row.originalUploadIdentity ?? uploadIdentity(row)) === identity);
+        if (existing) return existing;
+        const manifest = nextOrder ? { ...job.manifest, deliveryOrder: nextOrder() } : job.manifest;
+        const stored = { ...job, manifest, routingVersion: 1, attempts: 0, retryAt: 0 };
+        state.putJob(stored);
+        return stored;
+      };
+      const ordered = isVersionedDelivery(job.manifest) && await import("./maker-delivery-order.mjs")
+        .then(({ createDeliveryOrder }) => createDeliveryOrder({ dataDir, readJson, saveJson, acquireLock, sourcePattern: DELIVERY_SOURCE_PATTERN }))
+        .catch(() => log("[upload] delivery_order_unavailable 本次保留已有排期。"));
+      return ordered ? ordered(register) : register();
     },
     list(cfg) {
       const { live, pid } = readLock(lockPath);
@@ -702,8 +711,10 @@ async function uploadJob(job, cfg, { state, persist, signal, checkOwnership, pro
       }
       if (!pin(prepared)) return null;
     }
+    const manifest = { ...job.manifest };
+    if (!publisherInfo?.features?.includes(REDELIVERY_TIMES)) delete manifest.deliveryOrder;
     return pushDelivery({
-      ...connection, id: job.id, group: job.group, manifest: job.manifest, files: job.files, retries: 0, signal, publisherInfo,
+      ...connection, id: job.id, group: job.group, manifest, files: job.files, retries: 0, signal, publisherInfo,
       onProgress: ({ deliverySent }) => { progress.sent = deliverySent; },
     });
   };
@@ -1158,7 +1169,7 @@ async function main() {
     },
   });
   const state = fileUploadState(join(dataDir, "queue"));
-  const uploadQueue = makerUploadQueue(state, lockPath);
+  const uploadQueue = makerUploadQueue(state, lockPath, dataDir, log);
   let networkDeliveryRead = false;
   const onDeliveryRead = () => { networkDeliveryRead = true; };
   const directDelivery = makerDirectDelivery({ inbox, state, offline, onDeliveryRead });

@@ -2,7 +2,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, resolve as resolvePath } from "node:path";
 import { hashFile, uniqueBlobs, newDeliveryId, ping, pushDelivery, listDeliveryStatus, getDeliveryStatus, relayConnectionKey, assertPublisherAccepts, getBlobStatus, getGroupSnapshot, deliveryTargetGroup, checkCutTargets, checkDeliveryFeatures } from "../../relay/src/client.mjs";
 import { BASELINE_TRANSFER, deliveryProgress, deliveryStatusView, formatBytes, formatDuration, transferSeconds, MIN_FREE_BYTES, RETENTION_MS } from "../../relay/src/status.mjs";
-import { COPY_OVERLIMIT, COVER_RATIOS, DELIVERY_V1, PUBLISH_TIMES, TIKTOK_API_VIDEO, assertCutPlatforms, deliveryCopy, deliveryFiles, deliverySchema, isVersionedDelivery, usesCutCovers, usesCutTargets, usesPublishTimes, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
+import { COPY_OVERLIMIT, COVER_RATIOS, DELIVERY_V1, PUBLISH_TIMES, REDELIVERY_TIMES, TIKTOK_API_VIDEO, assertCutPlatforms, deliveryCopy, deliveryFiles, deliverySchema, isVersionedDelivery, usesCutCovers, usesCutTargets, usesPublishTimes, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
 import { BUILTIN_COVER_SLOTS, COVER_SPECS, changedPublishedFields, checkWorkPlan, confirmBlockMessage, COPY_LIMITS, copyFallbackWarning, copyFieldLabel, copyFor, copyLabel, copyPlatformOf, copyViolations, effectiveCopy } from "./plan-rules.mjs";
 import { copyBlockers } from "./blockers.mjs";
 import { selectCovers } from "./cover-selection.mjs";
@@ -17,6 +17,7 @@ const isObject = (value) => value !== null && typeof value === "object" && !Arra
 
 function validateManifestForPush(manifest, clientName) {
   if (manifest.schema === DELIVERY_V1) {
+    delete manifest.deliveryOrder;
     if (!Object.hasOwn(manifest, "from")) manifest.from = {};
     if (isObject(manifest.from) && !Object.hasOwn(manifest.from, "client")) manifest.from.client = clientName();
 
@@ -532,6 +533,11 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, di
             ? { code: "publish_times_unsupported", message: "发布机版本旧，不会按你定的时间排。到发布机的系统页点「现在更新」" }
             : { code: "publish_times_unknown", message: "暂时无法确认发布机是否支持指定时间" });
         }
+        warnings.push(details?.features?.includes(REDELIVERY_TIMES)
+          ? { code: "redelivery_publish_times_supported", message: "尚未确认且没在发布机改过时间的稿可改用新时间，其余保持原样。以交付回报为准。" }
+          : { code: "redelivery_publish_times_unavailable", message: known
+            ? "这次不会改已有稿的时间。要改请到发布机。"
+            : "暂时查不到复交改时间的支持情况，以交付回报为准。" });
         if (target) {
           const available = new Set(target.accounts.map(({ platform }) => platform));
           for (const cut of raw.cuts) {
@@ -656,7 +662,7 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, di
         ...(warnings.length ? { warning: warnings[0] } : {}),
       });
       if (uploadQueue) {
-        const job = uploadQueue.register({ ...upload, manifest: wire, files: unique, ...(publisherName && { publisherName }),
+        const job = await uploadQueue.register({ ...upload, manifest: wire, files: unique, ...(publisherName && { publisherName }),
           ...(directDelivery && { origin: cfg.origin }),
           ...(deferredCopyCheck && explicitOverages.length ? { copyOverlimit: true } : {}) });
         const sent = await uploadQueue.flush?.(cfg, job.id);

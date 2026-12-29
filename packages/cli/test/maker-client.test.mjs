@@ -29,7 +29,7 @@ const full = join(root, "packages/cli/src/hifabu.mjs");
 const buildScript = "scripts/build-maker-client.mjs";
 const build = join(root, buildScript);
 const registry = "packages/core/src/commands.mjs";
-const bundles = ["lib/hifabu.mjs", "lib/first-frame.mjs", "lib/user-feedback.mjs", "lib/maker-stats.mjs", "lib/plugin-update.mjs"];
+const bundles = ["lib/hifabu.mjs", "lib/first-frame.mjs", "lib/user-feedback.mjs", "lib/maker-stats.mjs", "lib/plugin-update.mjs", "lib/delivery-order.mjs"];
 const artifactFiles = ["bin/hifabu", "bin/hifabu-runtime", ...bundles];
 const exec = promisify(execFile);
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -94,6 +94,7 @@ test("ACC-maker-01/03: maker --help parity, reproducible standalone bundle and e
       .map(([, path]) => path);
     assert.equal(modulePaths.includes("packages/cli/src/maker.mjs"), main);
     assert.equal(modulePaths.includes("packages/cli/src/first-frame.mjs"), filename === "lib/first-frame.mjs");
+    assert.equal(modulePaths.includes("packages/cli/src/maker-delivery-order.mjs"), filename === "lib/delivery-order.mjs");
     assert.equal(modulePaths.includes(registry), main);
     assert.equal(modulePaths.includes("packages/cloud/src/transport.mjs"), main);
     assert.equal(modulePaths.includes("packages/core/src/atomic-file.mjs"), main);

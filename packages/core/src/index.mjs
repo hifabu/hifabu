@@ -160,6 +160,8 @@ const COLUMNS = {
     skipped_individually: "INTEGER NOT NULL DEFAULT 0 CHECK (skipped_individually IN (0, 1))",
     requested_at: "INTEGER",
     time_source: "TEXT",
+    delivery_time_source: "TEXT CHECK (length(delivery_time_source) = 32 AND delivery_time_source NOT GLOB '*[^0-9a-f]*')",
+    delivery_time_sequence: "INTEGER CHECK (delivery_time_sequence IS NULL OR (typeof(delivery_time_sequence) = 'integer' AND delivery_time_sequence BETWEEN 1 AND 9007199254740991))",
   },
   work: { source: "TEXT" },
   cut: { rev: "INTEGER NOT NULL DEFAULT 0 CHECK (rev >= 0)" },

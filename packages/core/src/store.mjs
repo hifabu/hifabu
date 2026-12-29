@@ -2027,6 +2027,7 @@ export function createPublish({
   scheduledAt = null,
   requestedAt = null,
   timeSource = requestedAt != null ? "delivery" : "system",
+  deliveryOrder,
   overrides = null,
   fromRelay = false,
 }) {
@@ -2058,10 +2059,10 @@ export function createPublish({
   try {
     const inserted = open()
       .prepare(
-        `INSERT INTO publish (id, work_id, cut_id, version_id, account_id, mode, visibility, state, scheduled_at, requested_at, time_source, overrides_json, created_at, updated_at)
-         SELECT ?,?,?,?, id, ?,?, 'pending_confirm', ?,?,?,?,?,? FROM account WHERE id = ? AND removed_at IS NULL`,
+        `INSERT INTO publish (id, work_id, cut_id, version_id, account_id, mode, visibility, state, scheduled_at, requested_at, time_source, delivery_time_source, delivery_time_sequence, overrides_json, created_at, updated_at)
+         SELECT ?,?,?,?, id, ?,?, 'pending_confirm', ?,?,?,?,?,?,?,? FROM account WHERE id = ? AND removed_at IS NULL`,
       )
-      .run(id, workId, cut, version, mode, visibility, scheduledAt, requestedAt, timeSource, overrides ? JSON.stringify(overrides) : null, now, now, accountId);
+      .run(id, workId, cut, version, mode, visibility, scheduledAt, requestedAt, timeSource, deliveryOrder?.source ?? null, deliveryOrder?.sequence ?? null, overrides ? JSON.stringify(overrides) : null, now, now, accountId);
     if (!inserted.changes) fail(`没有这个账号：${accountId}`);
   } catch (err) {
     if (String(err.message).includes("UNIQUE")) {
@@ -3281,6 +3282,19 @@ export function suggestedSchedule(row, now = Date.now()) {
   return requested != null && schedule.at !== requested && CONFIRMABLE_STATES.includes(row.state)
     ? { ...schedule, originalAt: requested, shifted: true }
     : schedule;
+}
+
+/** Apply a newer delivery's time inside the ingest transaction. The cut revision is bumped by upsertWork. */
+export function updateDeliveredPublishTime(id, { scheduledAt, requestedAt, deliveryOrder, now }) {
+  const saved = open().prepare(`UPDATE publish
+    SET scheduled_at = ?, requested_at = ?, time_source = 'delivery',
+        delivery_time_sequence = ?, updated_at = ?
+    WHERE id = ? AND state = 'pending_confirm' AND time_source IN ('system', 'delivery')
+      AND delivery_time_source = ? AND delivery_time_sequence < ?`)
+    .run(scheduledAt, requestedAt, deliveryOrder.sequence, now, id, deliveryOrder.source, deliveryOrder.sequence);
+  if (saved.changes !== 1) {
+    throw Object.assign(new Error("平台稿的状态或时间已经变化，请重试交付。"), { code: "delivery_schedule_changed" });
+  }
 }
 
 /** 人定了发布时间：来源记成人选的，制作机给的时间不再有效。在改时间的同一事务内调用。 */

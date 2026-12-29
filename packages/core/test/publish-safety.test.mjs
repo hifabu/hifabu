@@ -7,7 +7,7 @@
 
 import { test, before, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { attachVersion } from "./fixtures/attach-version.mjs";
@@ -20,7 +20,7 @@ const { buildHandlers } = await import("../src/adapters.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { publishBlockers } = await import("../src/store.mjs");
 const { createRunner } = await import("../src/runner.mjs");
-const { applyTerminalFailure, sweepStuckPublishes, getPublishRow } = await import("../src/publish-flow.mjs");
+const { applyTerminalFailure, sweepStuckPublishes, getPublishRow, publishClickLedger } = await import("../src/publish-flow.mjs");
 const { validateAdapter } = await import("../src/contract.mjs");
 const { publishTimeoutMs, publishMaxMs, DEFAULT_PUBLISH_TIMEOUT_MS, writeConfig, readConfig } = await import("../src/config.mjs");
 
@@ -470,6 +470,35 @@ test("assetTypes：合法声明可加载；空数组和未知值直接报错，�
 
   assert.throws(() => validateAdapter({ ...base, capabilities: { publish: "web", collect: "none", assetTypes: [] } }), /空数组/);
   assert.throws(() => validateAdapter({ ...base, capabilities: { publish: "web", collect: "none", assetTypes: ["audio"] } }), /未知值/);
+});
+
+test("ACC-pubowner-04 小红书有点击记录时须人工核对才能重发，也不能删除或修改待确认稿", async () => {
+  const { publishId } = seed({ state: "pending_confirm" });
+  const ledger = publishClickLedger("xiaohongshu");
+  const commands = createCoreHandlers({ offline: true });
+  const retry = commands["publish.retry"];
+  assert.equal(ledger.recordPublishClick(publishId, 123), true);
+  assert.equal(commands["publish.delete"]({ publishId }).blocked[0].code, "submitted");
+  assert.throws(() => commands["publish.edit"]({ publishId, title: "新标题" }), { code: "publish_started" });
+  core.transitionPublish(publishId, "queued");
+  core.transitionPublish(publishId, "failed");
+  assert.equal((await retry({ publishId, again: true })).requiresConfirmation, true);
+  assert.equal(getPublishRow(publishId).state, "failed");
+  assert.equal(ledger.readPublishClick(publishId), "123");
+
+  const file = join(core.paths().credentials, "xiaohongshu", "_state.json");
+  const saved = readFileSync(file);
+  try {
+    writeFileSync(file, "corrupt");
+    await assert.rejects(retry({ publishId, again: true }), { code: "evidence_unreadable" });
+    assert.equal(commands["publish.delete"]({ publishId }).blocked[0].code, "evidence_unreadable");
+    assert.equal(getPublishRow(publishId).state, "failed");
+  } finally {
+    writeFileSync(file, saved);
+  }
+  assert.equal((await retry({ publishId, again: true })).requiresConfirmation, true, "记录修复后需要重新核对");
+  assert.equal((await retry({ publishId, again: true })).state, "queued");
+  assert.equal(ledger.readPublishClick(publishId), null);
 });
 
 for (const platform of ["douyin", "xiaohongshu", "shipinhao"]) {

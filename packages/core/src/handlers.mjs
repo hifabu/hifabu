@@ -5,7 +5,7 @@
 // cannot diverge. Adapter work is queued, never awaited here: an HTTP request that waits 20
 // minutes for an upload is a timeout, not a feature.
 
-import { INTERNATIONAL_SUBMISSION_PLATFORMS, publishSubmissionLedger } from "./publish-flow.mjs";
+import { INTERNATIONAL_SUBMISSION_PLATFORMS, publishClickLedger, publishSubmissionLedger } from "./publish-flow.mjs";
 import { buildFeedback, feedbackOptions } from "./stats-feedback.mjs";
 import { createSampleHandlers } from "./samples.mjs";
 import { chmodSync, existsSync, statSync } from "node:fs";
@@ -468,10 +468,14 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       }
       // 核对时仍能手动确认或撤回。只处理刚才核对的这一轮发布。
       const current = store.getPublish(publishId);
-      if (!current || !store.resultUnconfirmed(current) || current.updated_at !== row.updated_at) {
+      if (!current || current.state !== row.state || current.error_code !== row.error_code || current.updated_at !== row.updated_at ||
+          (row.platform !== "xiaohongshu" && !store.resultUnconfirmed(current))) {
         throw Object.assign(new Error("这条稿的状态已经变了，请刷新后查看"), { code: "publish_changed" });
       }
       if (match) {
+        if (!PUBLISH_TRANSITIONS[current.state].includes("published")) {
+          throw new AdapterError("result_unconfirmed", "已在平台核对到这条作品，当前状态不能记为已发布，没有重发");
+        }
         return { ...recordConfirmed(current, { url: publishLink(match.url), externalId: match.id, reason: "verified_before_retry" }),
           message: "核对到了，已经发出去，没有重发" };
       }
@@ -480,7 +484,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     if (!evidence.readable) throw store.evidenceUnreadable(row);
     retryReady.set(publishId, evidence);
     const platform = platformLabel(row.platform);
-    const destination = row.platform === "shipinhao" ? store.publishReviewDestination(row.platform, platform) : platform;
+    const destination = ["shipinhao", "xiaohongshu"].includes(row.platform) ? store.publishReviewDestination(row.platform, platform) : platform;
     const prompt = check === "not_found" ? `在${platform}上没找到这一条` : `请先到${destination}核对`;
     const message = `${check === "failed" ? "没能自动核对。" : ""}${prompt}。确定没发出去的话，点重发`;
     return { publishId, state: row.state, requiresConfirmation: true, check, message,
@@ -508,7 +512,10 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     }
     const guarded = INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform);
     const ledger = guarded ? publishSubmissionLedger(row.platform) : null;
-    const unconfirmed = store.resultUnconfirmed(row) || Boolean(ledger &&
+    const clickLedger = row.platform === "xiaohongshu" ? publishClickLedger(row.platform) : null;
+    const clickEvidence = clickLedger && store.submissionEvidence(row);
+    const unconfirmed = store.resultUnconfirmed(row) || Boolean(clickEvidence &&
+      (!clickEvidence.readable || clickEvidence.records[0] !== null)) || Boolean(ledger &&
       (row.error_code === "result_unconfirmed" || ledger.hasPublishClick(publishId)));
     const checked = unconfirmed && again ? retryReady.get(publishId) : null;
     if (unconfirmed && (!checked || checked.mark !== store.submissionEvidence(row).mark)) {
@@ -525,7 +532,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const message = `这个作品在${platformLabel(row.platform)}已经用「${coveredBy.cutTitle}」${timing}；真要再发一条，加 --again`;
       throw Object.assign(new Error(message), { code: "already_covered" });
     }
-    if (!guarded && adapters === byPlatform && offline && !adapters.has(row.platform) && row.error_code === "result_unconfirmed") {
+    if (!guarded && !clickEvidence && adapters === byPlatform && offline && !adapters.has(row.platform) && row.error_code === "result_unconfirmed") {
       return loadAdapters({ only: [row.platform] }).then(({ adapters: installed }) =>
         retryPublish({ publishId, again }, new Map(installed.map((adapter) => [adapter.platform, adapter]))));
     }
@@ -536,9 +543,11 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     };
     // 旧草稿的状态迁移仍由 transitionPublish 拦截，不能清理本机点击记录。
     const adapter = adapters.get(row.platform)?.adapter;
-    const clearSubmission = guarded
-      ? (unconfirmed ? () => ledger.clearPublishClick(publishId) : undefined)
-      : (records) => adapter?.clearPublishClick?.(publishId, records?.[0]);
+    const clearSubmission = clickLedger
+      ? (checked ? (records) => clickLedger.clearPublishClick(publishId, records[0]) : undefined)
+      : guarded
+        ? (unconfirmed ? () => ledger.clearPublishClick(publishId) : undefined)
+        : (records) => adapter?.clearPublishClick?.(publishId, records?.[0]);
     retryReady.delete(publishId); // 一次核对只用一次，被拒绝了就要重新核对
     const changed = store.requeuePublish(row, patch, { clearSubmission, checked });
     if (!changed) return { publishId, already: true, state: "queued" };

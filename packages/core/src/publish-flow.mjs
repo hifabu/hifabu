@@ -26,8 +26,10 @@ import { currentPageNetworkError } from "../../driver-browser/src/index.mjs";
 // 适配器取文案的入口：标题、正文、话题由 core 按平台稿解析（ACC-v2-copy-03），适配器不 JOIN work 表。
 export { resolvePublishCopy, copyRowFields, bilibiliLoginEvidence };
 
+export const CLICK_LEDGERS = Object.freeze({ douyin: "抖音", shipinhao: "视频号", xiaohongshu: "小红书" });
+
 /** 本机发布机账本。原子替换文件，并保留旧版写入的账号数据。 */
-export function publishClickLedger(platform, label) {
+export function publishClickLedger(platform, label = CLICK_LEDGERS[platform]) {
   const file = () => join(paths().credentials, platform, "_state.json");
 
   function readAll() {

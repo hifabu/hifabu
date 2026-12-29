@@ -17,7 +17,7 @@ import { basename, join, resolve } from "node:path";
 import { emit, newId, open } from "../../core/src/index.mjs";
 import { BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
-import { resolvePublishAsset, resolvePublishCopy, copyRowFields, waitForVideoUpload } from "../../core/src/publish-flow.mjs";
+import { publishClickLedger, resolvePublishAsset, resolvePublishCopy, copyRowFields, waitForVideoUpload } from "../../core/src/publish-flow.mjs";
 import { assetSetOf } from "../../core/src/asset-kind.mjs";
 import { planImageNote, publishImageNote, noteIdFromPublishResponse } from "./image-note.mjs";
 
@@ -519,8 +519,18 @@ const unconfirmed = (reason) => new AdapterError(
   `已点击发布、未确认结果，请到笔记管理核对（${NOTE_MANAGER}）：${reason}`,
 );
 
+const ledger = publishClickLedger("xiaohongshu");
+const clickRecorded = () => unconfirmed("这条已有发布点击记录");
+function publishClickError(publishId) {
+  try {
+    return ledger.hasPublishClick(publishId) ? clickRecorded() : null;
+  } catch (cause) {
+    return new AdapterError("result_unconfirmed", `${cause.message}。平台可能已收到发布请求，请到笔记管理核对`, { cause });
+  }
+}
+
 /** Guard the editor and listen on the same tab throughout the human handoff. */
-async function watchPublish(tab, { signal, onVerificationWait, step, verify, onClicked, note, beforeSubmit }) {
+async function watchPublish(tab, { publishId, signal, onVerificationWait, step, verify, onClicked, note, beforeSubmit, withPublishOwnership }) {
   const responses = await tab.observeJson(PUBLISH_API, { includeStatus: true });
   let waitedMs = 0;
   let verified = 0;
@@ -599,7 +609,15 @@ async function watchPublish(tab, { signal, onVerificationWait, step, verify, onC
           }
           signal?.throwIfAborted();
           beforeSubmit?.();
-          firstClickAt ??= Date.now();
+          const prepareClick = () => {
+            const at = Date.now();
+            if (!retry && !ledger.recordPublishClick(publishId, at)) throw clickRecorded();
+            return at;
+          };
+          // The write lock checks ownership again and commits before returning to the driver.
+          const at = withPublishOwnership ? withPublishOwnership(prepareClick) : prepareClick();
+          if (at === undefined) throw new AdapterError("timeout", "发布任务已被收回");
+          firstClickAt ??= at;
           responseUntil ??= now() + RESPONSE_BUDGET;
           onClicked();
           return true;
@@ -790,6 +808,8 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
   try {
     const row = load(publishId, givenCopy ?? undefined);
     accountId = row.account_id;
+    const recorded = !dryRun && publishClickError(publishId);
+    if (recorded) throw recorded;
     const note = planNote(row);
     // 素材路径由 core 按平台稿的语言版本解析后传入（ACC-v2-confirm-07）；直接调用（dry-run、测试）时
     // 也问 core，不自己读作品表的素材列——那一列只是第一支成片的第一个版本。
@@ -860,7 +880,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       }
     };
     watch = await watchPublish(tab, {
-      signal, onVerificationWait, step, verify, note: reportNote, beforeSubmit,
+      publishId, signal, onVerificationWait, step, verify, note: reportNote, beforeSubmit, withPublishOwnership,
       onClicked: () => {
         clicked = true;
         onPublishSubmitted?.();
@@ -1305,6 +1325,8 @@ export default {
   },
   check,
   publish,
+  publishClickError,
+  clearPublishClick: ledger.clearPublishClick,
   verifyPublish,
   collect,
   list: createXiaohongshuList(),

@@ -3289,8 +3289,12 @@ export function markPublishTimeChosen(conn, publishId) {
 }
 
 /** 没人定过时间的稿现在建议排在哪；本来就没有时间的，给最近能用的。 */
-const suggestedAtOf = (row, now) => suggestedSchedule(row, now).at ??
-  nearestAvailable(now + 60e3, takenTimes(row.account_id, row.id), planRules(row.platform, undefined, { suggested: true }), now);
+const suggestedAtOf = (row, now) => suggestedSchedule(row, now).at ?? nearestSuggestedSlot(row, now);
+
+function nearestSuggestedSlot(row, now, { confirmedOnly = false } = {}) {
+  const rules = planRules(row.platform, undefined, { suggested: true });
+  return nearestAvailable(now + 60e3, takenTimes(row.account_id, row.id, { confirmedOnly }), rules, now);
+}
 
 /** 给人看的发布时间，过期的是顺延后的；还没人定过的不给，页面不显示它，确认时由 at 核对。 */
 const shownAtOf = (row, now) => (timeUnset(row) ? null : suggestedSchedule(row, now).at);
@@ -3356,8 +3360,7 @@ function approvalSlot(row, now, immediate, { nextAvailable = false } = {}) {
     return { block: { code: "account_unusable", reason: accountUnusableReason({ platform: row.platform, display_name: row.display_name, handle: row.handle, state: row.account_state }), nextAt: null } };
   }
   if (nextAvailable) {
-    const taken = takenTimes(row.account_id, row.id, { confirmedOnly: true });
-    const at = nearestAvailable(now + 60e3, taken, planRules(row.platform), now);
+    const at = nearestSuggestedSlot(row, now, { confirmedOnly: true });
     if (at == null) return { block: { code: "plan_slot_unavailable", reason: `这个${platformName(row.platform)}账号近期没有可用时间`, nextAt: null } };
     return { schedule: { at, shifted: at !== row.scheduled_at, originalAt: row.scheduled_at ?? null } };
   }
@@ -4741,7 +4744,10 @@ function admitOneIn(publishId, givenNow, { immediate, nextAvailable, acceptQueue
       const missing = missingPlatformSettings(row);
       if (missing) fail(missing); // 先把必填设置补上，再谈时间
       // 没人定过时间的，「按这个时间发」也先给出具体时间，由人看着再确认；定过的照旧重算后直接排上（ACC-flowfix-03）。
-      if (timeUnset(row)) return admitAtChosenTime([row], { seen, at, missingClock, now, shown, from: nextAvailable ? now + 60e3 : null })[0];
+      if (timeUnset(row)) {
+        const from = nextAvailable ? nearestSuggestedSlot(row, now) : null;
+        return admitAtChosenTime([row], { seen, at, missingClock, now, shown, from })[0];
+      }
     }
     const { schedule, block } = immediate || nextAvailable ? approvalSlot(row, now, immediate, { nextAvailable }) : seenSlot(row, shown, now);
     if (block) {

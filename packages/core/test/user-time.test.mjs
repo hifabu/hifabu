@@ -264,6 +264,21 @@ test("ACC-user-time-05 已过期的人定时间顺延、重登补发，都允许
   assert.deepEqual(h["publish.approve"]({ seen: seen(f, [2, 3]) }).approved.map((p) => p.scheduledAt), [now + MIN, now + MIN]);
 });
 
+test("ACC-user-time-05 按最近时间发默认仍给系统的错开建议，人可确认更近的时间", (t) => {
+  const now = new Date(2027, 0, 4, 12).getTime();
+  t.mock.method(Date, "now", () => now);
+  const f = fixture("手选比建议近", [
+    { platform: "bilibili", source: "user", at: now + MIN, cut: 0 },
+    { platform: "bilibili", source: "system", at: now + DAY, cut: 1 },
+  ], ["占位", "选时间"]);
+  h["publish.approve"]({ publishId: f.ids[0] });
+  const err = caught(() => h["publish.approve"]({ publishId: f.ids[1], when: "next_available" }));
+  assert.equal(err.code, "time_not_chosen");
+  assert.equal(err.choice.at, now + 11 * MIN);
+  const { approved } = h["publish.approve"]({ publishId: f.ids[1], seen: err.choice.seen, at: now + MIN });
+  assert.equal(approved[0].scheduledAt, now + MIN);
+});
+
 for (const ending of ["published", "failed", "notify_pending", "long_upload"]) {
   test(`ACC-user-time-06 同账号接续，前一条结果：${ending}`, async (t) => {
     const at = later(10 * MIN);

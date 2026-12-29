@@ -1633,6 +1633,12 @@ const REQUIRED_GATES = [
   "design / 任务书 · 导航 · 死链 · 检测器 · 触控",
 ];
 
+/** Windows 分片检查名（与 ci.yml 分片 job name 逐字一致）；必过名单里仍只写汇总任务。 */
+const WINDOWS_SHARD_GATES = [
+  "test / npm test (Windows 1/2)",
+  "test / npm test (Windows 2/2)",
+];
+
 /** 解析判定块中 acceptance 下的列表和映射，重复条目以 fail 为准。 */
 function parseVerdictAcceptance(text) {
   const lines = text.split(/\r?\n/);
@@ -1860,16 +1866,49 @@ async function listComments(repo, number) {
   return out.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || Number(b.id) - Number(a.id));
 }
 
+function isNewerCheckRun(a, b) {
+  const time = (run) => {
+    for (const key of ["started_at", "completed_at", "created_at"]) {
+      const parsed = Date.parse(run?.[key] ?? "");
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return null;
+  };
+  const ta = time(a), tb = time(b);
+  if (ta !== null && tb !== null && ta !== tb) return ta > tb;
+  const ia = Number(a?.id), ib = Number(b?.id);
+  if (Number.isFinite(ia) && Number.isFinite(ib) && ia !== ib) return ia > ib;
+  if (ta !== null && tb === null) return true;
+  if (ta === null && tb !== null) return false;
+  return Number.isFinite(ia) && !Number.isFinite(ib);
+}
+
+function latestCheckRun(runs) {
+  let latest = null;
+  for (const run of runs) if (!latest || isNewerCheckRun(run, latest)) latest = run;
+  return latest;
+}
+
 async function gateStatus(repo, sha) {
   const { data } = await api(`/repos/${repo.owner}/${repo.repo}/commits/${sha}/check-runs`, {
     params: { per_page: "100" },
   });
-  const byName = new Map();
-  for (const run of data.check_runs ?? []) if (!byName.has(run.name)) byName.set(run.name, run);
-  const results = REQUIRED_GATES.map((name) => {
-    const run = byName.get(name);
+  const runsByName = new Map();
+  for (const run of data.check_runs ?? []) {
+    const runs = runsByName.get(run.name);
+    if (runs) runs.push(run);
+    else runsByName.set(run.name, [run]);
+  }
+  // 同一检查名可能出现多次（重跑会产生新记录），按检查自己的时间/编号取最新，不依赖接口返回顺序。
+  const gate = (name) => {
+    const run = latestCheckRun(runsByName.get(name) ?? []);
     return { name, status: run?.status ?? null, conclusion: run?.conclusion ?? null, run };
-  });
+  };
+  const results = REQUIRED_GATES.map(gate);
+  // 没有分片检查的旧分支照原规则；同一提交上出现任一分片检查时，两份都要在且最新结果成功。
+  if (WINDOWS_SHARD_GATES.some((name) => runsByName.has(name))) {
+    results.push(...WINDOWS_SHARD_GATES.map(gate));
+  }
   return { ok: results.every((r) => r.status === "completed" && r.conclusion === "success"), results };
 }
 

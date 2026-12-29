@@ -548,6 +548,96 @@ for (const conclusion of [null, "failure"]) {
   });
 }
 
+const windowsShardGateNames = [
+  "test / npm test (Windows 1/2)",
+  "test / npm test (Windows 2/2)",
+];
+const checkRun = (name, conclusion = "success", extra = {}) => ({ name, status: "completed", conclusion, ...extra });
+const shardedChecks = ({ shard1, shard2, aggregate } = {}) => {
+  const base = greenChecks.check_runs.filter(({ name }) => name !== windowsGateName);
+  const runs = [...base];
+  for (const entry of [shard1, shard2, aggregate]) {
+    if (!entry) continue;
+    runs.push(...(Array.isArray(entry) ? entry : [entry]));
+  }
+  return { check_runs: runs };
+};
+
+test("ACC-ci-windows-01：没有分片检查的旧分支照原规则判断", async (t) => {
+  const { run } = await mergeFixture(t, { mergeable: true, checks: greenChecks });
+  const { results } = await run("merge", "--pending");
+  assert.deepEqual(results, [{ issue: 1, merged: true, pull: 101, head: verdictHead, mergeSha: "1234567" }]);
+});
+
+const blockedWindowsCases = [
+  ["一份分片失败", () => shardedChecks({
+    shard1: checkRun(windowsShardGateNames[0], "failure"),
+    shard2: checkRun(windowsShardGateNames[1]),
+    aggregate: checkRun(windowsGateName),
+  }), `${windowsShardGateNames[0]}=failure`],
+  ["一份分片被取消", () => shardedChecks({
+    shard1: checkRun(windowsShardGateNames[0]),
+    shard2: checkRun(windowsShardGateNames[1], "cancelled"),
+    aggregate: checkRun(windowsGateName),
+  }), `${windowsShardGateNames[1]}=cancelled`],
+  ["一份分片被跳过", () => shardedChecks({
+    shard1: checkRun(windowsShardGateNames[0]),
+    shard2: checkRun(windowsShardGateNames[1], "skipped"),
+    aggregate: checkRun(windowsGateName),
+  }), `${windowsShardGateNames[1]}=skipped`],
+  ["只出现一份分片", () => shardedChecks({
+    shard1: checkRun(windowsShardGateNames[0]),
+    aggregate: checkRun(windowsGateName),
+  }), `${windowsShardGateNames[1]}=缺失`],
+  ["汇总没运行", () => shardedChecks({
+    shard1: checkRun(windowsShardGateNames[0]),
+    shard2: checkRun(windowsShardGateNames[1]),
+  }), `${windowsGateName}=缺失`],
+  ["重跑进行中但汇总还留着上一轮的成功（按时间取最新）", () => shardedChecks({
+    shard1: [
+      { name: windowsShardGateNames[0], status: "in_progress", conclusion: null, id: 22, started_at: "2026-12-28T02:00:00Z" },
+      checkRun(windowsShardGateNames[0], "failure", { id: 12, started_at: "2026-12-28T01:00:00Z" }),
+    ],
+    shard2: checkRun(windowsShardGateNames[1]),
+    aggregate: checkRun(windowsGateName, "success", { id: 15, started_at: "2026-12-28T01:30:00Z" }),
+  }), `${windowsShardGateNames[0]}=in_progress`],
+  ["重跑进行中但汇总还留着上一轮的成功（只有编号）", () => shardedChecks({
+    shard1: [
+      { name: windowsShardGateNames[0], status: "in_progress", conclusion: null, id: 23 },
+      checkRun(windowsShardGateNames[0], "success", { id: 13 }),
+    ],
+    shard2: checkRun(windowsShardGateNames[1], "success", { id: 14 }),
+    aggregate: checkRun(windowsGateName, "success", { id: 16 }),
+  }), `${windowsShardGateNames[0]}=in_progress`],
+];
+
+for (const [reason, checks, expected] of blockedWindowsCases) {
+  test(`ACC-ci-windows-01：${reason}时不放行`, async (t) => {
+    const { run, issue, writes } = await mergeFixture(t, { mergeable: true, checks: checks() });
+    const { results } = await run("merge", "--pending");
+    assert.equal(results[0].merged, false);
+    assert.match(results[0].problems[0], /门禁未全绿/);
+    assert.ok(results[0].problems[0].includes(expected), results[0].problems[0]);
+    assert.deepEqual(writes, []);
+    assert.equal(issue.state, "open");
+  });
+}
+
+test("ACC-ci-windows-01：只重跑失败的分片，两份和汇总最新结果都成功后才放行", async (t) => {
+  const checks = shardedChecks({
+    shard1: [
+      checkRun(windowsShardGateNames[0], "success", { id: 30, started_at: "2026-12-28T03:00:00Z" }),
+      checkRun(windowsShardGateNames[0], "failure", { id: 20, started_at: "2026-12-28T01:00:00Z" }),
+    ],
+    shard2: checkRun(windowsShardGateNames[1], "success", { id: 21, started_at: "2026-12-28T01:05:00Z" }),
+    aggregate: checkRun(windowsGateName, "success", { id: 25, started_at: "2026-12-28T03:05:00Z" }),
+  });
+  const { run, writes } = await mergeFixture(t, { mergeable: true, checks });
+  const { results } = await run("merge", "--pending");
+  assert.deepEqual(results, [{ issue: 1, merged: true, pull: 101, head: verdictHead, mergeSha: "1234567" }]);
+  assert.equal(writes[0].action, "merge");
+});
+
 const coreIssue = (path, acceptance = "- [ACC-arch-09]") =>
   `## 验收口径\n- [ACC-account-01]\n${acceptance}\n\n## 涉及与不可动\n- 改：\`${path}\``;
 

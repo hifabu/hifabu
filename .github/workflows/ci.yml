@@ -68,8 +68,10 @@ jobs:
       - name: npm test（Node 26）
         run: npm test
 
-  test-windows:
-    name: test / npm test (Windows)
+  # Windows 全量测试拆成两份并行，由 Node 自带的 --test-shard 分配，不另写分配逻辑。
+  # 两份各自独立运行：一份失败不影响另一份跑完；并发、单测超时、任务时限都保持原值。
+  test-windows-1:
+    name: test / npm test (Windows 1/2)
     runs-on: windows-latest
     timeout-minutes: 15
     env:
@@ -82,8 +84,47 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: npm test（Windows，含离线启动和 Chrome）
-        run: npm test -- --test-concurrency=3 --test-timeout=120000 --test-force-exit
+      - name: npm test（Windows 1/2，含离线启动和 Chrome）
+        run: npm test -- --test-shard=1/2 --test-concurrency=3 --test-timeout=120000 --test-force-exit
+
+  test-windows-2:
+    name: test / npm test (Windows 2/2)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      # Source and generated executable fixtures are expected to retain their checked-in bytes.
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: npm test（Windows 2/2，含离线启动和 Chrome）
+        run: npm test -- --test-shard=2/2 --test-concurrency=3 --test-timeout=120000 --test-force-exit
+
+  # 汇总任务名字保持「test / npm test (Windows)」，仍是必过名单里的那一项。
+  # if: always() 让它即使分片失败/取消/跳过也照样运行并明确判失败（不会变成 skipped），由步骤逐个核对结果。
+  test-windows:
+    name: test / npm test (Windows)
+    needs: [test-windows-1, test-windows-2]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 两份分片都 success 才通过
+        shell: bash
+        env:
+          SHARD_1: ${{ needs['test-windows-1'].result }}
+          SHARD_2: ${{ needs['test-windows-2'].result }}
+        run: |
+          echo "Windows 分片 1/2：${SHARD_1}"
+          echo "Windows 分片 2/2：${SHARD_2}"
+          if [ "${SHARD_1}" != "success" ] || [ "${SHARD_2}" != "success" ]; then
+            echo "Windows 分片未全部成功，汇总任务失败" >&2
+            exit 1
+          fi
 
   service-windows:
     name: service / Windows 计划任务

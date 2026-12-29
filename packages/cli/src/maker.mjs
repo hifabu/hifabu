@@ -9,7 +9,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { MAKER_COMMANDS, parseArgs } from "../../core/src/commands.mjs";
 import { readEnv } from "../../core/src/env.mjs";
 import { cloudCommands, cloudRoute, isLoopback } from "../../cloud/src/transport.mjs";
-import { createDeliveryHandlers, directDelivered, directDeliveryStatus, directPublisherInfo, firstFrameCuts, getDeliveryTargetGroup, formatDelivery, formatDeliveryReschedule, formatWorkPush, DIRECT_QUEUE_MESSAGE, DIRECT_TRANSFER_SETUP, OFFLINE_QUEUE_MESSAGE, relayQueueBlockMessage, relayInterrupted, supportsFirstFrame } from "../../core/src/maker-handlers.mjs";
+import { acquireLock, pidAlive, readLock, statIfPresent, createDeliveryHandlers, directDelivered, directDeliveryStatus, directPublisherInfo, firstFrameCuts, getDeliveryTargetGroup, formatDelivery, formatDeliveryReschedule, formatWorkPush, DIRECT_QUEUE_MESSAGE, DIRECT_TRANSFER_SETUP, OFFLINE_QUEUE_MESSAGE, relayQueueBlockMessage, relayInterrupted, supportsFirstFrame } from "../../core/src/maker-handlers.mjs";
 import { checkCutTargets, getDeliveryStatus, getGroupSnapshot, hashFile, listDeliveryStatus, ping, pushDelivery, relayConnectionKey, RelayError, uniqueBlobs } from "../../relay/src/client.mjs";
 import { COPY_OVERLIMIT, COVER_RATIOS, DELIVERY_SOURCE_PATTERN, DELIVERY_V1, REDELIVERY_TIMES, isVersionedDelivery, looksLikeLocalPath, usesCutTargets, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
 import { projectGroupSnapshot } from "../../relay/src/group-snapshot.mjs";
@@ -19,7 +19,7 @@ import { confirmBlockMessage, copyFieldLabel, copyLabel, copyPlatformOf } from "
 import { createCloudHandlers } from "./cloud.mjs";
 import { scanProject } from "./maker-scan.mjs";
 
-let acquireLock, readLock, pidAlive, statIfPresent, directRetryDelay, publisherUnreachable;
+let directRetryDelay, publisherUnreachable;
 for (const flag of ["--publisher", "--request-id", "--items"]) VALUE_FLAGS.add(flag);
 
 const options = new Map([["--publisher", "publisher"], ["--request-id", "requestId"], ["--items", "items"], ["--name", "name"], ["--role", "role"], ["--group", "group"], ["--dry-run", "dryRun"], ["--details", "details"],
@@ -1014,17 +1014,6 @@ const out = (data) => console.log(JSON.stringify(data, null, 2));
 
 async function main() {
   if (Object.hasOwn(flags, "--data") && !flags["--data"]) throw new Error("--data 需要目录路径。");
-  const inboxFile = new URL("./maker-inbox.mjs", import.meta.url);
-  let inboxModule;
-  try {
-    inboxModule = await import(inboxFile.href);
-  } catch (err) {
-    if (err.code !== "ERR_MODULE_NOT_FOUND" || err.url !== inboxFile.href) throw err;
-    if (!pos.length || flags["--help"]) return usage();
-    throw Object.assign(new Error("缺少发布机连接文件 maker-inbox.mjs，请重新安装 Hifabu 插件。"), { code: "inbox_module_missing" });
-  }
-  const { createMakerInbox, createMakerReschedule } = inboxModule;
-  ({ acquireLock, readLock, pidAlive, statIfPresent, directRetryDelay, publisherUnreachable } = inboxModule);
   const dataDir = resolve(flags["--data"] ?? join(homedir(), ".local", "state", "hifabu", "maker"));
   const offline = Boolean(flags["--offline"]);
   const log = (message) => console.error(message);
@@ -1041,6 +1030,17 @@ async function main() {
     else out({ ...data, ok: true });
     return;
   }
+  const inboxFile = new URL("./maker-inbox.mjs", import.meta.url);
+  let inboxModule;
+  try {
+    inboxModule = await import(inboxFile.href);
+  } catch (err) {
+    if (err.code !== "ERR_MODULE_NOT_FOUND" || err.url !== inboxFile.href) throw err;
+    if (!pos.length || flags["--help"]) return usage();
+    throw Object.assign(new Error("缺少发布机连接文件 maker-inbox.mjs，请重新安装 Hifabu 插件。"), { code: "inbox_module_missing" });
+  }
+  const { createMakerInbox, createMakerReschedule } = inboxModule;
+  ({ directRetryDelay, publisherUnreachable } = inboxModule);
   const statsCacheDir = join(dataDir, "stats");
   const lockPath = join(dataDir, "uploader.lock");
   const makeCloud = () => createCloudHandlers({
@@ -1182,7 +1182,7 @@ async function main() {
           { dataDir, cloud: feedbackCloud, readJson, saveJson, acquireLock, pluginClientName, log }, { cloudCommands, cloudRoute })),
         ...createDeliveryHandlers({
           makerConnection, state, uploadQueue, directDelivery,
-          rescheduleDelivery: createMakerReschedule({ inbox, dataDir, connection: makerConnection, log }),
+          rescheduleDelivery: createMakerReschedule({ inbox, dataDir, connection: makerConnection, acquireLock, log }),
           copyAdvisories: copyLinkAdvisories,
           defaultGroupOf: (manifest) => projectGroup(dataDir, manifest), clientName: pluginClientName, log,
           ...(!offline && { onRelayDeliveryRead: onDeliveryRead }),

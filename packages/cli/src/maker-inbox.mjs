@@ -1,132 +1,12 @@
 import { atomicWriteSync, isWindowsFileBusy, readStateFileSync, retryFileSync } from "../../core/src/atomic-file.mjs";
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { closeSync, constants, fstatSync, futimesSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import { isIP } from "node:net";
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { DIRECT_RESCHEDULE, getGroupSnapshot, ping, requestDeliverySchedule } from "../../relay/src/client.mjs";
 import { projectGroupSnapshot } from "../../relay/src/group-snapshot.mjs";
-
-const leaseMs = 60_000;
-
-export function statIfPresent(path) {
-  return statSync(path, { throwIfNoEntry: false });
-}
-
-function sameFile(a, b) {
-  return !!a && !!b && a.dev === b.dev && a.ino === b.ino;
-}
-
-export function pidAlive(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    if (err.code === "ESRCH") return false;
-    if (err.code === "EPERM") return true;
-    throw err;
-  }
-}
-
-export function readLock(path) {
-  return retryFileSync(() => readLockOnce(path));
-}
-
-function readLockOnce(path) {
-  let fd;
-  try {
-    fd = openSync(path, "r");
-    const stat = fstatSync(fd);
-    const pid = Number(readFileSync(fd, "utf8").trim());
-    return { stat, pid, live: Date.now() - stat.mtimeMs < (pid ? leaseMs : 500) && (!pid || pidAlive(pid)) };
-  } catch (err) {
-    if (err.code !== "ENOENT") throw err;
-    return {};
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-  }
-}
-
-function removeLock(path, expected, { stale = false } = {}) {
-  // Serialize removals so a second reaper cannot unlink a replacement lock.
-  // Publish a nonempty guard directory atomically. Only its unique marker can
-  // be removed on recovery, and rmdir cannot remove a replacement guard.
-  const guard = path + ".remove";
-  const marker = process.pid + "-" + randomUUID();
-  const candidate = guard + "." + marker;
-  mkdirSync(candidate, { mode: 0o700 });
-  function clearGuard(owner) {
-    rmSync(join(guard, owner), { force: true });
-    try {
-      rmdirSync(guard);
-    } catch (err) {
-      if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(err.code)) throw err;
-    }
-  }
-  try {
-    writeFileSync(join(candidate, marker), "", { mode: 0o600, flag: "wx" });
-    try {
-      renameSync(candidate, guard);
-    } catch (err) {
-      if (!["ENOTEMPTY", "EEXIST"].includes(err.code) &&
-          !(isWindowsFileBusy(err) && statIfPresent(guard)?.isDirectory())) throw err;
-      try {
-        for (const owner of readdirSync(guard)) {
-          if (!pidAlive(Number(owner.split("-")[0]))) clearGuard(owner);
-        }
-      } catch (scanError) {
-        if (scanError.code !== "ENOENT") throw scanError;
-      }
-      return false;
-    }
-    try {
-      const current = readLock(path);
-      if (sameFile(expected, current.stat) && (!stale || !current.live)) rmSync(path);
-      return true;
-    } finally {
-      clearGuard(marker);
-    }
-  } finally {
-    rmSync(candidate, { recursive: true, force: true });
-  }
-}
-
-export async function acquireLock(path) {
-  for (;;) {
-    try {
-      const fd = openSync(path, "wx", 0o600);
-      try {
-        writeFileSync(fd, String(process.pid) + "\n");
-        const identity = fstatSync(fd);
-        const owns = () => sameFile(identity, statIfPresent(path));
-        return {
-          owns,
-          beat() {
-            const now = new Date();
-            futimesSync(fd, now, now);
-          },
-          async release() {
-            try {
-              while (owns() && !removeLock(path, identity)) await wait(25);
-            } finally {
-              closeSync(fd);
-            }
-          },
-        };
-      } catch (err) {
-        closeSync(fd);
-        throw err;
-      }
-    } catch (err) {
-      if (err.code !== "EEXIST") throw err;
-      const observed = readLock(path);
-      if (observed.live && observed.pid) return null;
-      if (observed.live || (observed.stat && !removeLock(path, observed.stat, { stale: true }))) await wait(25);
-    }
-  }
-}
 
 const hour = 3600_000;
 const identifier = /^[A-Za-z0-9_-]{1,128}$/;
@@ -516,7 +396,7 @@ function readPending(path) {
 }
 
 /** A saved intent is only used by an explicit retry. Nothing scans or sends it in the background. */
-export function createMakerReschedule({ inbox, dataDir, connection, log = () => {} }) {
+export function createMakerReschedule({ inbox, dataDir, connection, acquireLock, log = () => {} }) {
   const fail = (code, message, detail) => {
     log(`[delivery.reschedule] ${code} ${message}`);
     throw scheduleError(code, message, detail);

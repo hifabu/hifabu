@@ -19,8 +19,8 @@ import { COMMANDS, findCommand, parseArgs } from "../../core/src/commands.mjs";
 import { loadAdapters, buildHandlers, checkAccount, notifyLogin } from "../../core/src/adapters.mjs";
 import { createCoreHandlers, isLocalRelay, qrLoginCapability } from "../../core/src/handlers.mjs";
 import { createPublisherInbox } from "../../core/src/publisher-inbox.mjs";
-import { DIRECT_TRANSFER_SETUP, formatDelivery, formatDeliveryReschedule, formatWorkPush } from "../../core/src/maker-handlers.mjs";
-import { createMakerInbox, createMakerReschedule, pidAlive } from "./maker-inbox.mjs";
+import { acquireLock, pidAlive, DIRECT_TRANSFER_SETUP, formatDelivery, formatDeliveryReschedule, formatWorkPush } from "../../core/src/maker-handlers.mjs";
+import { createMakerInbox, createMakerReschedule } from "./maker-inbox.mjs";
 import { formatFeedback } from "../../core/src/stats-feedback.mjs";
 import { daemonSocketAddress, offlineError, probeDaemonSocket, readDaemonReady, startDaemon } from "../../core/src/daemon.mjs";
 import { platformLabel as rescheduleLabel } from "../../core/src/reschedule.mjs";
@@ -418,7 +418,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
     uploadQueue,
     machineRelay,
     inbox,
-    rescheduleDelivery: createMakerReschedule({ inbox: makerInbox, dataDir: makerData, connection: machineRelay, log }),
+    rescheduleDelivery: createMakerReschedule({ inbox: makerInbox, dataDir: makerData, connection: machineRelay, acquireLock, log }),
     offline,
     samples: { access: publisherStatsAccess },
   });

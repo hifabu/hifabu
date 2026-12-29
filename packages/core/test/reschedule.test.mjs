@@ -956,6 +956,11 @@ test("ACC-publish-at-15/16: receipt bounds, pending-only states and atomic confl
   const taken = at + 10 * HOUR;
   occupy(g, "bilibili", taken);
   assert.throws(() => write([item(pending, taken + MIN)]), (err) => err.code === "plan_min_gap" && err.suggestion?.length === 1);
+  const full = new Date(at + 4 * DAY);
+  full.setHours(6, 0, 0, 0);
+  for (let i = 0; i < 10; i++) occupy(g, "bilibili", full.getTime() + i * HOUR);
+  assert.throws(() => write([item(pending, full.getTime() + 12 * HOUR)]),
+    (err) => err.code === "plan_daily_cap" && err.suggestion?.length === 1);
   assert.equal(store.getPublish(pending).scheduled_at, at);
   const initial = item(pending);
   const saved = write([initial]);

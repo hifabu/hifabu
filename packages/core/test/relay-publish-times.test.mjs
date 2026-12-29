@@ -19,7 +19,11 @@ test("ACC-publish-at-01/03/05/06/07/09/10 交片按账号排、过期顺延、�
   as(MAKER);
   updateConfig({ relay: { url, push_token: PUSH } });
   as(PUBLISHER);
-  updateConfig({ relay: { url, pull_token: PULL } });
+  updateConfig({ relay: { url, pull_token: PULL }, plan: { rules: { platforms: { tiktok: { min_gap_minutes: 10 } } } } });
+  t.after(() => {
+    as(PUBLISHER);
+    updateConfig({ plan: { rules: { platforms: { tiktok: null } } } });
+  });
   const group = store.addGroup({ name: "指定时间组" });
   const b1 = store.addAccount({ platform: "tiktok", handle: "@times-one", groupId: group.id });
   const secondary = store.addGroup({ name: "旧账号组" });

@@ -28,8 +28,14 @@ const { createDispatcher, startDaemon } = await import("../src/daemon.mjs");
 const { validateAdapter } = await import("../src/contract.mjs");
 const { createRunner } = await import("../src/runner.mjs");
 const { buildHandlers } = await import("../src/adapters.mjs");
+const { AdapterError } = await import("../src/errors.mjs");
 const { deliverPending, handleCardEvent, NEW_WORK_DELAY_MS } = await import("../src/notify.mjs");
 const { formatDelivery } = await import("../src/maker-handlers.mjs");
+const { updateConfig } = await import("../src/config.mjs");
+const enforceTenMinuteGap = (t) => {
+  updateConfig({ plan: { rules: { default: { min_gap_minutes: 10 } } } });
+  t.after(() => updateConfig({ plan: { rules: { default: { min_gap_minutes: null } } } }));
+};
 
 const MIN = 60e3, HOUR = 60 * MIN, DAY = 24 * HOUR;
 const calls = [];
@@ -181,6 +187,156 @@ async function arrival(ch) {
   return ch.sent.at(-1);
 }
 const clearEvents = () => db().exec("DELETE FROM delivery; DELETE FROM event");
+
+// ================================================================== ACC-user-time-05 / 06
+
+for (const prefilled of [false, true]) {
+  test(`ACC-user-time-05 同账号两支 YouTube 成片与 B 站共用${prefilled ? "预填" : "手选"}时间`, async () => {
+    const at = later(DAY);
+    const f = fixture("横竖屏同发", [
+      { platform: "youtube", source: "system", at, cut: 0 },
+      { platform: "youtube", source: "system", at: at + 10 * MIN, cut: 1 },
+      { platform: "bilibili", source: "system", at, cut: 0 },
+    ], ["横屏", "竖屏"]);
+    const page = await openPage("work", f);
+    await page.schedule();
+    assert.ok(page.pop());
+    assert.equal(page.posts.length, 0);
+    const expected = prefilled ? at + 10 * MIN : at + HOUR;
+    await page.submit(...(prefilled ? [] : clock(expected).split(" ")));
+    assert.equal(page.pop(), null, page.error());
+    assert.equal(page.posts.length, 1);
+    assert.deepEqual(state(f.ids), f.ids.map(() => ["queued", expected, "user"]));
+    assert.deepEqual(f.ids.map((id) => runs(id)[0].run_after), f.ids.map(() => expected));
+  });
+}
+
+test("ACC-user-time-05 同刻的稿逐条计入每日上限，选时间和确认已定时间都整批拒绝", (t) => {
+  updateConfig({ plan: { rules: { default: { daily_cap: 2 } } } });
+  t.after(() => updateConfig({ plan: { rules: { default: { daily_cap: null } } } }));
+  const at = later(2 * DAY);
+  for (const source of ["system", "user"]) {
+    const f = fixture("每日三选二", [0, 1, 2].map((cut) => ({ platform: "bilibili", source, at, cut })), ["一", "二", "三"]);
+    const before = state(f.ids);
+    const marks = seen(f);
+    assert.equal(caught(() => h["publish.approve"]({ seen: marks, ...(source === "system" && { at }) })).code, "plan_daily_cap");
+    assert.deepEqual(state(f.ids), before);
+    assert.deepEqual(f.ids.flatMap(runs), []);
+    h["publish.skip"]({ publishId: f.ids[2] });
+    assert.equal(h["publish.approve"]({ seen: marks.slice(0, 2), ...(source === "system" && { at }) }).approved.length, 2);
+    const work = store.createWork({ title: "同账号第三条", assetPath: asset });
+    const third = store.createPublish({ workId: work.id, accountId: f.accounts.bilibili, scheduledAt: at, timeSource: "user" });
+    assert.throws(() => h["publish.approve"]({ publishId: third.id }), { code: "plan_daily_cap" });
+  }
+});
+
+test("ACC-user-time-05 交片指定时间可以重合，系统建议默认错开，显式 0 时也可重合", (t) => {
+  const now = new Date(2027, 0, 4, 12).getTime();
+  t.mock.method(Date, "now", () => now);
+  t.after(() => updateConfig({ plan: { rules: { default: { min_gap_minutes: null } } } }));
+  const planned = (group, cutId, extra = {}) => h["plan.apply"]({ group: group.id, cutId, accounts: ["bilibili"], ...extra }).created[0];
+  for (const gap of [null, 0]) {
+    updateConfig({ plan: { rules: { default: { min_gap_minutes: gap } } } });
+    const f = fixture("交片和建议", [{ platform: "bilibili", source: "system", at: null }], ["未定", "建议一", "建议二", "定时一", "定时二"]);
+    const one = planned(f.group, f.cuts[1]), two = planned(f.group, f.cuts[2]);
+    assert.equal(one.suggestedAt, now + MIN);
+    assert.equal(two.suggestedAt, one.suggestedAt + (gap ?? 10) * MIN);
+    assert.equal(view(f, 0).suggestedAt, two.suggestedAt + (gap ?? 10) * MIN);
+    const at = now + HOUR;
+    for (const cutId of f.cuts.slice(3)) {
+      const draft = planned(f.group, cutId, { publishTimes: { bilibili: new Date(at).toISOString() } });
+      assert.equal(draft.suggestedAt, at);
+      assert.equal(row(draft.publishId).requested_at, at);
+    }
+  }
+});
+
+test("ACC-user-time-05 已过期的人定时间顺延、重登补发，都允许同账号同刻", (t) => {
+  const at = later(DAY);
+  t.mock.timers.enable({ apis: ["Date"], now: at - HOUR });
+  const f = fixture("两支人定时间", [0, 1, 2, 3].map((cut) => ({ platform: "bilibili", source: "user", at, cut })), ["一", "二", "三", "四"]);
+  h["publish.approve"]({ seen: seen(f, [0, 1]) });
+  store.setAccountState(f.accounts.bilibili, "expired");
+  const now = at + HOUR;
+  t.mock.timers.setTime(now);
+  store.setAccountState(f.accounts.bilibili, "ok");
+  assert.deepEqual(f.ids.slice(0, 2).map((id) => runs(id)[0].run_after), [now, now]);
+  assert.deepEqual(h["publish.approve"]({ seen: seen(f, [2, 3]) }).approved.map((p) => p.scheduledAt), [now + MIN, now + MIN]);
+});
+
+for (const ending of ["published", "failed", "notify_pending", "long_upload"]) {
+  test(`ACC-user-time-06 同账号接续，前一条结果：${ending}`, async (t) => {
+    const at = later(10 * MIN);
+    t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: at - MIN });
+    const f = fixture("同刻队列", [0, 1].map((cut) => ({ platform: "bilibili", source: "user", at, cut })), ["横屏", "竖屏"]);
+    const other = fixture("另一个账号", [{ platform: "bilibili", source: "user", at }]);
+    h["publish.approve"]({ seen: seen(f) });
+    h["publish.approve"]({ publishId: other.ids[0] });
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const started = [];
+    const adapter = validateAdapter({
+      platform: "bilibili", capabilities: { publish: "web", collect: "none" }, ready: () => null,
+      async publish(input) {
+        const { publishId } = input;
+        if (f.ids.includes(publishId) && !started.some((id) => f.ids.includes(id))) {
+          started.push(publishId);
+          if (ending === "long_upload") input.onUploadStage(true);
+          entered.resolve(input);
+          await release.promise;
+          if (ending === "failed") throw new AdapterError("asset_invalid", "测试素材拒绝");
+          if (ending === "notify_pending") throw new AdapterError("platform_reject", "测试转人工");
+        } else started.push(publishId);
+        return { id: publishId, url: "https://stub.test/x", visibility: "public", state: "published" };
+      },
+    }, "adapter-bilibili");
+    const q = createRunner({ handlers: buildHandlers([adapter]), log: () => {} });
+    assert.equal(await q.tick(), 0);
+    t.mock.timers.tick(MIN);
+    const running = q.tick();
+    try {
+      const first = await Promise.race([entered.promise, running.then(() => assert.fail("没有进入适配器"))]);
+      const second = f.ids.find((id) => id !== first.publishId);
+      await new Promise(setImmediate);
+      assert.equal(row(first.publishId).state, "auto_running");
+      assert.equal(runs(first.publishId)[0].state, "running");
+      assert.equal(row(second).state, "queued");
+      assert.deepEqual([runs(second)[0].state, runs(second)[0].attempts, runs(second)[0].lease_until], ["queued", 0, null]);
+
+      if (ending === "long_upload") {
+        // 上传超过普通发布的总时限，每四分钟仍然收到真实适配器进度回调。
+        for (let i = 0; i < 16; i++) {
+          t.mock.timers.tick(4 * MIN);
+          first.onUploadProgress();
+        }
+      }
+      assert.equal(await q.tick(), 0);
+      assert.equal(row(other.ids[0]).state, "published", "不同账号可以先完成");
+      assert.equal(row(first.publishId).state, "auto_running");
+      assert.equal(row(second).state, "queued");
+      assert.deepEqual([runs(second)[0].state, runs(second)[0].attempts, runs(second)[0].run_after], ["queued", 0, at]);
+      assert.deepEqual(started.filter((id) => f.ids.includes(id)), [first.publishId]);
+      release.resolve();
+      assert.equal(await running, 2);
+      assert.equal(row(first.publishId).state, ending === "long_upload" ? "published" : ending);
+      assert.equal(await q.tick(), 1);
+      assert.equal(row(second).state, "published");
+      assert.equal(runs(second)[0].state, "done");
+      assert.deepEqual(started.filter((id) => f.ids.includes(id)), [first.publishId, second]);
+      if (ending === "published") {
+        const work = store.createWork({ title: "刚发完再发", assetPath: asset });
+        const next = store.createPublish({ workId: work.id, accountId: f.accounts.bilibili, mode: "auto" });
+        assert.equal(h["publish.now"]({ publishId: next.id }).state, "queued");
+        assert.equal(await q.tick(), 1);
+        assert.equal(row(next.id).state, "published");
+      }
+    } finally {
+      release.resolve();
+      await running;
+      q.stop();
+    }
+  });
+}
 
 // ================================================================== ACC-user-time-01
 
@@ -428,7 +584,8 @@ for (const file of ["work", "today"]) {
   });
 }
 
-test("ACC-user-time-02 小窗里选的时间有冲突：一条都不排上，给建议，重新选后排上", async () => {
+test("ACC-user-time-02 小窗里选的时间有冲突：一条都不排上，给建议，重新选后排上", async (t) => {
+  enforceTenMinuteGap(t);
   const taken = later(3 * DAY);
   const f = fixture("冲突", [{ platform: "bilibili", source: "system", at: later(DAY) }, { platform: "douyin", source: "user", at: later(2 * DAY) }]);
   const other = store.createWork({ title: "占位", assetPath: asset });
@@ -511,7 +668,8 @@ test("ACC-user-time-02 版本、状态、来源、时间任何一项和看过的
   }
 });
 
-test("ACC-user-time-02 两支成片用同一个账号：整次不确认，提示分开选时间，不错开；分开确认都能排上", () => {
+test("ACC-user-time-02 两支成片用同一个账号：整次不确认，提示分开选时间，不错开；分开确认都能排上", (t) => {
+  enforceTenMinuteGap(t);
   const at = later(DAY);
   const f = fixture("同账号", [
     { platform: "bilibili", source: "system", at, cut: 0 }, { platform: "bilibili", source: "system", at: at + HOUR, cut: 1 },
@@ -555,7 +713,8 @@ test("ACC-user-time-02 飞书按钮写出具体时间，按看见的时间排上
   assert.deepEqual(state(f.ids), [["queued", at, "user"], ["queued", own, "user"]]);
 });
 
-test("ACC-user-time-02 飞书：看过之后时间不能用了或稿子变了，都不排上，卡片换成新的时间，再点一次才确认", async () => {
+test("ACC-user-time-02 飞书：看过之后时间不能用了或稿子变了，都不排上，卡片换成新的时间，再点一次才确认", async (t) => {
+  enforceTenMinuteGap(t);
   clearEvents();
   const at = later(DAY);
   const f = fixture("飞书变了", [{ platform: "bilibili", source: "system", at }]);
@@ -644,7 +803,8 @@ test("ACC-user-time-02 按最近时间发：没人定过时间的先给具体时
 });
 
 for (const file of ["work", "today"]) {
-  test(`ACC-user-time-02 ${file === "work" ? "作品页" : "今天页"}点「按这个时间发」：没定过时间的打开同一个小窗，确认才排上`, async () => {
+  test(`ACC-user-time-02 ${file === "work" ? "作品页" : "今天页"}点「按这个时间发」：没定过时间的打开同一个小窗，确认才排上`, async (t) => {
+    enforceTenMinuteGap(t);
     const f = fixture(`按这个时间发 ${file}`, [
       { platform: "bilibili", source: "user", at: later(DAY), cut: 0 }, { platform: "bilibili", source: "system", at: later(DAY + HOUR), cut: 1 },
     ], ["长片", "短片"]);
@@ -710,6 +870,7 @@ test("ACC-user-time-02 看过的全都不能确认了，也按变了处理；读
 });
 
 test("ACC-user-time-02 混合确认：过期稿按看到的顺延时间发；那个时间过去或被占了，整批不确认并给新时间", (t) => {
+  enforceTenMinuteGap(t);
   const start = later(0) + 5e3;
   t.mock.timers.enable({ apis: ["Date"], now: start });
   const make = () => fixture("混合", [
@@ -1019,6 +1180,7 @@ for (const mode of ["整批", "单条"]) {
   });
 
   test(`ACC-user-time-02 ${mode}确认时 seen 里的顺延时间被改成过期、撞规则或已被占用的：都不排期`, (t) => {
+    enforceTenMinuteGap(t);
     const noon = new Date(later(3 * DAY)).setHours(12, 0, 0, 0);
     t.mock.timers.enable({ apis: ["Date"], now: noon });
     const f = fixture(`改标记 ${mode}`, [
@@ -1059,7 +1221,8 @@ const occupy = (accountId, at) => {
 const TRIO = ["bilibili", "douyin", "xiaohongshu"];
 const trio = (title, sources = {}) => fixture(title, TRIO.map((platform) => ({ platform, source: sources[platform] ?? "user", at: later(DAY) })));
 
-test("ACC-user-time-02 看过后任一条的时段被别的作品占了：不论第几条，整批都不排，给最新读数；再看一次就按新的样子处理", () => {
+test("ACC-user-time-02 看过后任一条的时段被别的作品占了：不论第几条，整批都不排，给最新读数；再看一次就按新的样子处理", (t) => {
+  enforceTenMinuteGap(t);
   for (const [i, platform] of TRIO.entries()) {
     for (const byCut of [true, false]) {
       const f = trio(`被占 ${platform} ${byCut}`);
@@ -1084,7 +1247,8 @@ test("ACC-user-time-02 看过后任一条的时段被别的作品占了：不论
   }
 });
 
-test("ACC-user-time-02 看的时候就排不进去的，后来空出来了：不算变得不能确认，照常确认", () => {
+test("ACC-user-time-02 看的时候就排不进去的，后来空出来了：不算变得不能确认，照常确认", (t) => {
+  enforceTenMinuteGap(t);
   const f = trio("空出来了");
   occupy(f.accounts.douyin, later(DAY));
   const marks = seen(f);
@@ -1092,7 +1256,8 @@ test("ACC-user-time-02 看的时候就排不进去的，后来空出来了：不
   assert.equal(h["publish.approve"]({ cutId: f.cuts[0], seen: marks }).approved.length, 3);
 });
 
-test("ACC-user-time-02 不带标记的旧入口和「现在发」：排不进去的照旧单独留下", () => {
+test("ACC-user-time-02 不带标记的旧入口和「现在发」：排不进去的照旧单独留下", (t) => {
+  enforceTenMinuteGap(t);
   for (const when of ["scheduled", "now"]) {
     const f = trio(`旧入口 ${when}`);
     occupy(f.accounts.bilibili, when === "now" ? Date.now() + MIN : later(DAY));
@@ -1101,7 +1266,8 @@ test("ACC-user-time-02 不带标记的旧入口和「现在发」：排不进去
   }
 });
 
-test("ACC-user-time-02 混着没定过时间的：定过的那条看过后被占，整批不排", () => {
+test("ACC-user-time-02 混着没定过时间的：定过的那条看过后被占，整批不排", (t) => {
+  enforceTenMinuteGap(t);
   const f = trio("混合被占", { bilibili: "system", xiaohongshu: "system" });
   const marks = seen(f);
   occupy(f.accounts.douyin, later(DAY));
@@ -1111,7 +1277,8 @@ test("ACC-user-time-02 混着没定过时间的：定过的那条看过后被占
   assert.deepEqual(f.ids.flatMap(runs), []);
 });
 
-test("ACC-user-time-02 先全部核对完再写：任何一条过不了，事务里一次状态写入都没有", () => {
+test("ACC-user-time-02 先全部核对完再写：任何一条过不了，事务里一次状态写入都没有", (t) => {
+  enforceTenMinuteGap(t);
   const wrote = [];
   db().function("spy_write", (id) => { wrote.push(id); return 0; });
   db().exec("CREATE TEMP TRIGGER spy AFTER UPDATE OF state ON publish BEGIN SELECT spy_write(new.id); END");
@@ -1129,7 +1296,8 @@ test("ACC-user-time-02 先全部核对完再写：任何一条过不了，事务
   }
 });
 
-test("ACC-user-time-02 几支成片里定过的时间互相撞：整批不排，提示分开选", () => {
+test("ACC-user-time-02 几支成片里定过的时间互相撞：整批不排，提示分开选", (t) => {
+  enforceTenMinuteGap(t);
   const at = later(DAY);
   const f = fixture("自己撞自己", [{ platform: "bilibili", source: "user", at, cut: 0 }, { platform: "bilibili", source: "user", at: at + 3 * MIN, cut: 1 }], ["长片", "短片"]);
   assert.equal(caught(() => h["publish.approve"]({ seen: seen(f) })).code, "confirm_split");
@@ -1147,7 +1315,8 @@ test("ACC-user-time-02 只交标记的多支成片：看的时候就被挡住的
 });
 
 for (const file of ["work", "today"]) {
-  test(`ACC-user-time-02 ${file === "work" ? "作品页" : "今天页"}：看过后被占，一支或几支成片都整批不排，页面说明原因`, async () => {
+  test(`ACC-user-time-02 ${file === "work" ? "作品页" : "今天页"}：看过后被占，一支或几支成片都整批不排，页面说明原因`, async (t) => {
+    enforceTenMinuteGap(t);
     for (const cuts of [["一支"], ["长片", "短片"]]) {
       const f = fixture(`页面被占 ${file} ${cuts.length}`, [
         { platform: "bilibili", source: "user", at: later(DAY), cut: 0 }, { platform: "douyin", source: "user", at: later(DAY), cut: cuts.length - 1 },
@@ -1166,7 +1335,8 @@ for (const file of ["work", "today"]) {
   });
 }
 
-test("ACC-user-time-02 飞书：发卡后时段被占，点按时间发整批不排，原卡换成最新的样子", async () => {
+test("ACC-user-time-02 飞书：发卡后时段被占，点按时间发整批不排，原卡换成最新的样子", async (t) => {
+  enforceTenMinuteGap(t);
   clearEvents();
   const f = trio("飞书被占");
   const ch = channel();
@@ -1181,7 +1351,8 @@ test("ACC-user-time-02 飞书：发卡后时段被占，点按时间发整批不
   assert.deepEqual(state(f.ids).map(([s]) => s), ["queued", "queued", "pending_confirm"]);
 });
 
-test("ACC-user-time-02 命令行带 --seen：看过后被占，整批不排并给最新读数", async () => {
+test("ACC-user-time-02 命令行带 --seen：看过后被占，整批不排并给最新读数", async (t) => {
+  enforceTenMinuteGap(t);
   const f = trio("命令行被占"), marks = seen(f);
   occupy(f.accounts.bilibili, later(DAY));
   const daemon = await startDaemon({ offline: true, port: 0, handlers: h });
@@ -1244,7 +1415,8 @@ test("ACC-user-time-03 撤销逐条恢复精确时间、来源、交片指定时
   assert.equal(view(f, 1).originalAt, at);
 });
 
-test("ACC-user-time-03 撤销的原值以服务端记录为准，请求里改了就拒绝；版本变了、原时间被占照旧拒绝", () => {
+test("ACC-user-time-03 撤销的原值以服务端记录为准，请求里改了就拒绝；版本变了、原时间被占照旧拒绝", (t) => {
+  enforceTenMinuteGap(t);
   const at = later(14 * DAY), to = later(15 * DAY);
   const f = fixture("伪造", [{ platform: "bilibili", source: "delivery", at, requestedAt: at - HOUR }]);
   const { undo } = reschedule([item(f.ids[0], to)]);

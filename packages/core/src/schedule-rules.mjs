@@ -1,10 +1,10 @@
 // 平台排期规则：每个账号每日上限、两条之间的最小间隔（ACC-v2-confirm-06）。
 //
-// 默认值由所有者定（2026-11-15）：每个平台、每个账号每日 10 条，最小间隔 10 分钟，所有平台同一组。
+// 默认每个账号每日 10 条。建议时间默认错开 10 分钟，人定的时间只执行配置里的间隔（ACC-user-time-05）。
 // 数字只在 DEFAULT_PLAN_RULES 里出现一次；要改写进 config.json，可按平台覆盖：
 //   { "plan": { "rules": { "default": { "daily_cap": 10, "min_gap_minutes": 10 },
 //                          "platforms": { "xiaohongshu": { "daily_cap": 3, "min_gap_minutes": 60 } } } } }
-// 配错的值（非正整数）退回默认，不会变成「不限制」。
+// 每日上限须为正整数；间隔允许写 0，表示连建议时间也不限。
 //
 // 「一天」按本机时区的自然日算。建议时间包含同账号的待确认稿，好让建议错开。
 // 确认时只计入已排期、正在发和已发出的平台稿（ACC-confirm-fb-11）。
@@ -25,16 +25,19 @@ export const PUBLISH_EFFECTIVE_AT = "COALESCE(p.published_at, p.scheduled_at)";
 const ALIAS_OF = { "tiktok-api": "tiktok" };
 
 const posInt = (v) => (Number.isInteger(v) && v > 0 ? v : null);
+const gapInt = (v) => (v === 0 ? 0 : posInt(v));
 
-/** 某平台生效的规则：平台覆盖 > 配置里的 default > 内置默认。返回 { dailyCap, minGapMs, minGapMinutes }。 */
-export function planRules(platform, config = readConfig()) {
-  const rules = config?.plan?.rules ?? {};
-  // 同一个对人展示的平台的另一个后端沿用它的覆盖：tiktok-api（官方接口）与 tiktok 用同一套每日上限、最小间隔。
-  const pick = (key) =>
-    posInt(rules.platforms?.[platform]?.[key])
-    ?? posInt(rules.platforms?.[ALIAS_OF[platform]]?.[key]) ?? posInt(rules.default?.[key]) ?? DEFAULT_PLAN_RULES[key];
-  const dailyCap = pick("daily_cap");
-  const minGapMinutes = pick("min_gap_minutes");
+function configuredRule(config, platform, key, parse) {
+  const rules = config?.plan?.rules;
+  return parse(rules?.platforms?.[platform]?.[key])
+    ?? parse(rules?.platforms?.[ALIAS_OF[platform]]?.[key]) ?? parse(rules?.default?.[key]);
+}
+
+/** 平台覆盖 > 同平台别名 > 配置里的 default。只有系统排建议时间才传 suggested。 */
+export function planRules(platform, config = readConfig(), { suggested = false } = {}) {
+  const dailyCap = configuredRule(config, platform, "daily_cap", posInt) ?? DEFAULT_PLAN_RULES.daily_cap;
+  const minGapMinutes = configuredRule(config, platform, "min_gap_minutes", gapInt)
+    ?? (suggested ? DEFAULT_PLAN_RULES.min_gap_minutes : 0);
   return { dailyCap, minGapMinutes, minGapMs: minGapMinutes * 60e3 };
 }
 
@@ -190,15 +193,16 @@ export function assertPlanSlot(row, at, { now = Date.now(), config } = {}) {
 /** 给页面和 `hifabu plan show` 看的：某平台生效的规则，以及它是不是还是内置默认值（没被 config 改过）。 */
 export function describeRules(platform, config = readConfig()) {
   const r = planRules(platform, config);
+  const capIsDefault = r.dailyCap === DEFAULT_PLAN_RULES.daily_cap;
+  const gapIsDefault = configuredRule(config, platform, "min_gap_minutes", gapInt) == null;
   return {
     platform,
     dailyCap: r.dailyCap,
     minGapMinutes: r.minGapMinutes,
-    // 「还是内置默认」对这个平台而言：有平台内置默认的（抖音 3 条）按它比，不是和全局 10 条比。
-    capIsDefault: r.dailyCap === DEFAULT_PLAN_RULES.daily_cap,
-    gapIsDefault: r.minGapMinutes === DEFAULT_PLAN_RULES.min_gap_minutes,
-    isDefault:
-      r.dailyCap === DEFAULT_PLAN_RULES.daily_cap && r.minGapMinutes === DEFAULT_PLAN_RULES.min_gap_minutes,
+    suggestedGapMinutes: gapIsDefault ? DEFAULT_PLAN_RULES.min_gap_minutes : r.minGapMinutes,
+    capIsDefault,
+    gapIsDefault,
+    isDefault: capIsDefault && gapIsDefault,
   };
 }
 

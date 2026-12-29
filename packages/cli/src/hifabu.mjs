@@ -2187,7 +2187,11 @@ async function cmdPlan() {
     console.log(`发布方案 · ${data.group?.name ?? "（没有账号组）"}${data.isDefault ? "（默认方案）" : ""}`);
     for (const r of data.rows) console.log(`  ${r.label.padEnd(14)}→ ${r.platforms.map((p) => p.name).join("、") || "（还没有接入平台）"}  ${r.rhythm}`);
     console.log("平台规则（每个账号）：");
-    for (const r of data.rules) console.log(`  ${r.name.padEnd(10)}每天最多 ${r.dailyCap} 条，两条至少隔 ${r.minGapMinutes} 分钟${r.isDefault ? "（默认值）" : ""}`);
+    for (const r of data.rules) {
+      const gap = r.minGapMinutes > 0 ? `两条至少隔 ${r.minGapMinutes} 分钟` : "间隔不限";
+      const suggestion = r.gapIsDefault ? `，系统排建议时间会错开 ${r.suggestedGapMinutes} 分钟` : "";
+      console.log(`  ${r.name.padEnd(10)}每天最多 ${r.dailyCap} 条，${gap}${suggestion}${r.isDefault ? "（默认值）" : ""}`);
+    }
   };
   if (sub === "show" || sub === "set" || sub === "reset") {
     let data;

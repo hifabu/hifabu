@@ -39,8 +39,8 @@ const DEFAULT_PLAN = () => ({
     { platform: "youtube", name: "YouTube" },
   ],
   rules: [
-    { platform: "xiaohongshu", name: "小红书", dailyCap: 10, capIsDefault: true, minGapMinutes: 10, gapIsDefault: true },
-    { platform: "bilibili", name: "B站", dailyCap: 10, capIsDefault: true, minGapMinutes: 10, gapIsDefault: true },
+    { platform: "xiaohongshu", name: "小红书", dailyCap: 10, capIsDefault: true, minGapMinutes: 0, gapIsDefault: true, suggestedGapMinutes: 10 },
+    { platform: "bilibili", name: "B站", dailyCap: 10, capIsDefault: true, minGapMinutes: 0, gapIsDefault: true, suggestedGapMinutes: 10 },
   ],
 });
 
@@ -208,7 +208,7 @@ test("ACC-layout-14：一行一种成片，没有表头和表格；默认收起�
   assert.match(ui.html, /<dt>确认<\/dt><dd>每一条都要你确认后才会发<\/dd>/);
   assert.match(ui.html, /<dt>TikTok 官方接口<\/dt><dd>单独确认，由你选择隐私级别<\/dd>/);
   assert.match(ui.html, /<dt>每天最多<\/dt><dd><div>每个账号 10 条 <span class="sub">默认值<\/span><\/div><\/dd>/);
-  assert.match(ui.html, /<dt>间隔<\/dt><dd><div>同一个账号两条之间至少隔 10 分钟 <span class="sub">默认值<\/span><\/div><\/dd>/);
+  assert.match(ui.html, /<dt>间隔<\/dt><dd><div>不限（系统排建议时间会错开 10 分钟） <span class="sub">默认值<\/span><\/div><\/dd>/);
   assert.match(ui.html, /<dt>AI 标注<\/dt><dd>每个平台按它的要求标注<\/dd>/);
   assert.match(ui.html, /你改的时间碰到规则时，会当场告诉你并给出最近的可用时间。/);
 

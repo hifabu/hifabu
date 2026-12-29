@@ -3262,10 +3262,11 @@ export function publishStateMessage(row) {
  * 顺延到最近的可用时间，并带上原定时间；没过期的原样。不写库——确认时（admit）才把顺延后的时间存下来，
  * 所以确认按钮不会因为时间过期而失败。row 要有 id、state、scheduled_at、account_id、platform。
  */
-export function effectiveSchedule(row, now = Date.now(), { confirmedOnly = false } = {}) {
+export function effectiveSchedule(row, now = Date.now(), { confirmedOnly = false, suggested = false } = {}) {
   const at = row.scheduled_at ?? null;
   if (at == null || at > now || !CONFIRMABLE_STATES.includes(row.state)) return { at, originalAt: null, shifted: false };
-  const next = nearestAvailable(now + 60e3, takenTimes(row.account_id, row.id, { confirmedOnly }), planRules(row.platform), now);
+  const rules = planRules(row.platform, undefined, { suggested });
+  const next = nearestAvailable(now + 60e3, takenTimes(row.account_id, row.id, { confirmedOnly }), rules, now);
   return next == null ? { at, originalAt: null, shifted: false } : { at: next, originalAt: at, shifted: true };
 }
 
@@ -3275,7 +3276,7 @@ export function effectiveSchedule(row, now = Date.now(), { confirmedOnly = false
  */
 export function suggestedSchedule(row, now = Date.now()) {
   const requested = row.requested_at;
-  const schedule = effectiveSchedule(row, now, { confirmedOnly: requested != null });
+  const schedule = effectiveSchedule(row, now, { confirmedOnly: requested != null, suggested: timeUnset(row) });
   if (timeUnset(row)) return { at: schedule.at, originalAt: null, shifted: false };
   return requested != null && schedule.at !== requested && CONFIRMABLE_STATES.includes(row.state)
     ? { ...schedule, originalAt: requested, shifted: true }
@@ -3289,7 +3290,7 @@ export function markPublishTimeChosen(conn, publishId) {
 
 /** 没人定过时间的稿现在建议排在哪；本来就没有时间的，给最近能用的。 */
 const suggestedAtOf = (row, now) => suggestedSchedule(row, now).at ??
-  nearestAvailable(now + 60e3, takenTimes(row.account_id, row.id), planRules(row.platform), now);
+  nearestAvailable(now + 60e3, takenTimes(row.account_id, row.id), planRules(row.platform, undefined, { suggested: true }), now);
 
 /** 给人看的发布时间，过期的是顺延后的；还没人定过的不给，页面不显示它，确认时由 at 核对。 */
 const shownAtOf = (row, now) => (timeUnset(row) ? null : suggestedSchedule(row, now).at);
@@ -4780,7 +4781,7 @@ function timeChoice(rows, now, from = null, planned = null) {
   const unset = rows.filter(timeUnset);
   const target = !unset.length ? null : Math.max(from ?? Math.max(...unset.map((r) => suggestedAtOf(r, now) ?? 0)), now + 60e3);
   const entries = target == null ? [] : sharedEntries(unset, target, planned ?? rows.filter((r) => !timeUnset(r)).map((r) => ({ ...r, at: shownAtOf(r, now) })));
-  const clashes = groupViolations(entries.map((e) => ({ ...e, taken: [] })), now);
+  const clashes = groupViolations(entries.map((e) => ({ ...e, taken: [] })), now).filter((v) => v.code === "plan_min_gap");
   const split = clashes.map((v) => unset[v.index]);
   const at = split.length || target == null ? null : groupViolations(entries, now).length ? suggestGroup(entries, now + 60e3)?.[0] ?? null : target;
   const item = (r) => ({ publishId: r.id, platform: r.platform, cutId: r.cut_id });
@@ -4872,11 +4873,18 @@ function seenSlot(row, shown, now) {
 function planFixed(rows, shown, now) {
   const planned = rows.map((row) => ({ row, ...seenSlot(row, shown, now) }));
   const placed = planned.filter((p) => !p.block && p.schedule.at != null);
-  const clash = placed.filter(({ row, schedule }, i) => {
+  const conflicts = placed.flatMap(({ row, schedule }, i) => {
     const beside = placed.slice(0, i).filter((p) => p.row.account_id === row.account_id).map((p) => p.schedule.at);
-    return beside.length && violationAt(schedule.at, [...takenTimes(row.account_id, row.id, { confirmedOnly: true }), ...beside], planRules(row.platform));
+    if (!beside.length) return [];
+    const rules = planRules(row.platform);
+    const violation = violationAt(schedule.at, [...takenTimes(row.account_id, row.id, { confirmedOnly: true }), ...beside], rules);
+    if (!violation) return [];
+    const code = violation.reason === "daily_cap" ? "plan_daily_cap" : "plan_min_gap";
+    return [{ row, code, reason: violationText({ ...violation, code }, { at: schedule.at, rules }, now) }];
   });
-  if (clash.length) throw choiceError("confirm_split", splitText(clash.map((p) => p.row)), null);
+  const cap = conflicts.find((c) => c.code === "plan_daily_cap");
+  if (cap) throw coded(cap.code, `${platformName(cap.row.platform)}：${cap.reason}。这次一条都没确认`);
+  if (conflicts.length) throw choiceError("confirm_split", splitText(conflicts.map((c) => c.row)), null);
   return planned;
 }
 
@@ -4905,7 +4913,7 @@ function admitAtChosenTime(rows, { seen, at, missingClock = false, now, shown, f
   const entries = sharedEntries(unset, at, fixed);
   const violations = missingClock ? unset.map((_, index) => ({ index, code: "E_TIME_NONEXISTENT" })) : groupViolations(entries, now);
   if (violations.length) {
-    const inside = groupViolations(entries.map((e) => ({ ...e, taken: [] })), Math.min(now, at - 1));
+    const inside = groupViolations(entries.map((e) => ({ ...e, taken: [] })), Math.min(now, at - 1)).filter((v) => v.code === "plan_min_gap");
     if (inside.length) throw choiceError("confirm_split", splitText(inside.map((v) => unset[v.index])), timeChoice(rows, now, at, fixed), { target });
     const conflicts = violations.map((v) => ({
       publishId: unset[v.index].id, platform: unset[v.index].platform, code: v.code, at,

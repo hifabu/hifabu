@@ -18,6 +18,11 @@ const { reschedulePublishes, describeReschedule } = await import("../src/resched
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { findCommand, parseArgs } = await import("../src/commands.mjs");
 const { createDispatcher } = await import("../src/daemon.mjs");
+const { updateConfig } = await import("../src/config.mjs");
+const enforceTenMinuteGap = (t) => {
+  updateConfig({ plan: { rules: { default: { min_gap_minutes: 10 } } } });
+  t.after(() => updateConfig({ plan: { rules: { default: { min_gap_minutes: null } } } }));
+};
 
 const PLATFORMS = ["bilibili", "douyin", "xiaohongshu", "youtube"];
 let onNativeSchedule = null;
@@ -656,11 +661,22 @@ test("ACC-reschedule-03：改期后重新登录触发补排，只补错过的稿
 });
 
 // ------------------------------------------------------------------ ACC-reschedule-04
-// 默认规则：每日 10 条、间隔 10 分钟。2027-01-04 是周一。
+// 每日默认 10 条。需要间隔的用例显式设为 10 分钟。2027-01-04 是周一。
 
 const MON = (hh, mi = 0) => wall(2027, 1, 4, hh, mi);
 const TUE = (hh, mi = 0) => wall(2027, 1, 5, hh, mi);
 const NOW = wall(2027, 1, 1);
+
+test("ACC-user-time-05 日历可把同账号的两支成片改到同一时刻", () => {
+  const g = newGroup();
+  const work = newWork(["横屏", "竖屏"]);
+  const first = draft(g, work, "bilibili", MON(10), { approve: false });
+  const second = draft(g, work, "bilibili", MON(11), { cut: 1, approve: false });
+  const at = TUE(10);
+  assert.equal(run(moveTo([[first, at], [second, at]]), { now: NOW }).saved, true);
+  assert.deepEqual([first, second].map((id) => row(id).scheduled_at), [at, at]);
+});
+
 const fill = (g, platform, day, count = 10) => {
   for (let i = 0; i < count; i++) occupy(g, platform, wall(2027, 1, day, 6 + i));
 };
@@ -675,7 +691,8 @@ function suggestion(ids, targets, now = NOW) {
   return { err, at: err.suggestion ? ids.map((id) => clock(err.suggestion.find((s) => s.publishId === id).to)) : null };
 }
 
-test("ACC-reschedule-04：当天已满 → 次日同一钟点；次日被占再按间隔往后", () => {
+test("ACC-reschedule-04：当天已满 → 次日同一钟点；次日被占再按间隔往后", (t) => {
+  enforceTenMinuteGap(t);
   const f = lone();
   fill(f.g, "bilibili", 4);
   const first = suggestion(f.ids, [MON(20)]);
@@ -686,7 +703,8 @@ test("ACC-reschedule-04：当天已满 → 次日同一钟点；次日被占再�
   assert.deepEqual(suggestion(f.ids, [MON(20)]).at, ["2027-01-05 20:15"]);
 });
 
-test("ACC-reschedule-04：当天没满只撞间隔 → 前后最近；一样近取晚的", () => {
+test("ACC-reschedule-04：当天没满只撞间隔 → 前后最近；一样近取晚的", (t) => {
+  enforceTenMinuteGap(t);
   const f = lone();
   occupy(f.g, "bilibili", MON(19, 55));
   const near = suggestion(f.ids, [MON(20)]);
@@ -703,7 +721,8 @@ test("ACC-reschedule-04：一组里只有一条当天已满 → 整组都挪到�
   assert.deepEqual(suggestion(f.ids, [MON(20), MON(21, 30)]).at, ["2027-01-05 20:00", "2027-01-05 21:30"]);
 });
 
-test("ACC-reschedule-04：间隔和每日上限同时违反，按每日上限处理", () => {
+test("ACC-reschedule-04：间隔和每日上限同时违反，按每日上限处理", (t) => {
+  enforceTenMinuteGap(t);
   const f = lone();
   fill(f.g, "bilibili", 4);
   occupy(f.g, "bilibili", MON(20, 5));
@@ -712,7 +731,8 @@ test("ACC-reschedule-04：间隔和每日上限同时违反，按每日上限处
   assert.deepEqual(out.at, ["2027-01-05 20:00"]);
 });
 
-test("ACC-reschedule-04：这个日期组合里往后找不到 → 看下一个组合，不跨到零点", () => {
+test("ACC-reschedule-04：这个日期组合里往后找不到 → 看下一个组合，不跨到零点", (t) => {
+  enforceTenMinuteGap(t);
   const f = lone();
   fill(f.g, "bilibili", 4);
   occupy(f.g, "bilibili", TUE(23, 55));
@@ -728,7 +748,8 @@ test("ACC-reschedule-04：搜索跨夏令时仍保留钟点，跳过没有这个
   assert.deepEqual(suggestion([a, b], [wall(2027, 3, 13, 20), wall(2027, 3, 13, 2, 30)]).at, ["2027-03-15 20:00", "2027-03-15 02:30"]);
 }));
 
-test("ACC-reschedule-04：先排除移动稿原来的时段；批内间隔也要查，挪整组解不开就不给建议", () => {
+test("ACC-reschedule-04：先排除移动稿原来的时段；批内间隔也要查，挪整组解不开就不给建议", (t) => {
+  enforceTenMinuteGap(t);
   const f = lone(["bilibili"]);
   const [a] = f.ids;
   db().prepare("UPDATE publish SET scheduled_at = ? WHERE id = ?").run(MON(20), a);
@@ -786,7 +807,8 @@ test("ACC-reschedule-04：当天只剩不到一秒、之后 14 天已满，仍�
   }
 });
 
-test("ACC-reschedule-04：建议不自动保存；接受时用新编号重新校验", () => {
+test("ACC-reschedule-04：建议不自动保存；接受时用新编号重新校验", (t) => {
+  enforceTenMinuteGap(t);
   const f = lone();
   fill(f.g, "bilibili", 4);
   const { err } = suggestion(f.ids, [MON(20)]);
@@ -831,7 +853,8 @@ test("ACC-reschedule-05：撤销用同一个命令，恢复精确原时间（含
   for (const id of f.ids) assert.equal(runsOf(id)[0].run_after, row(id).scheduled_at);
 });
 
-test("ACC-reschedule-05：原时间已过、被占，或后来又改过 → 整次拒绝，不覆盖后来的修改", () => {
+test("ACC-reschedule-05：原时间已过、被占，或后来又改过 → 整次拒绝，不覆盖后来的修改", (t) => {
+  enforceTenMinuteGap(t);
   const past = card();
   const moved = run(shift(past.ids));
   const err = rejected(() => run({ requestId: nextId(), items: moved.undo }, { now: past.base + 3 * HOUR }), "E_TIME_PAST");

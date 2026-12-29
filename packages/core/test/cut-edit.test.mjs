@@ -297,7 +297,9 @@ test("ACC-v3-time-03：过期的建议时间读出来时顺延并带原定时间
   assert.equal(store.getPublish(f.pub.bilibili).state, "queued");
 });
 
-test("ACC-v3-time-03：顺延守平台规则（最小间隔）", () => {
+test("ACC-v3-time-03：顺延守平台规则（最小间隔）", (t) => {
+  updateConfig({ plan: { rules: { default: { min_gap_minutes: 10 } } } });
+  t.after(() => updateConfig({ plan: { rules: { default: { min_gap_minutes: null } } } }));
   const f = fixture();
   const taken = Date.now() + 60e3;
   // 同账号另一条已占着「一分钟后」，顺延不能落在它的最小间隔内。
@@ -308,7 +310,9 @@ test("ACC-v3-time-03：顺延守平台规则（最小间隔）", () => {
   assert.ok(Math.abs(shown.scheduledAt - taken) >= 10 * 60e3, `顺延后的时间离已排的至少 10 分钟：${shown.scheduledAt - taken}`);
 });
 
-test("ACC-v3-time-04：预约的时间选到过去或碰到平台规则，说原因和最近能排的时间", () => {
+test("ACC-v3-time-04：预约的时间选到过去或碰到平台规则，说原因和最近能排的时间", (t) => {
+  updateConfig({ plan: { rules: { default: { min_gap_minutes: 10 } } } });
+  t.after(() => updateConfig({ plan: { rules: { default: { min_gap_minutes: null } } } }));
   const f = fixture();
   const err = (() => {
     try {

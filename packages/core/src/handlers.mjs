@@ -484,7 +484,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     if (!evidence.readable) throw store.evidenceUnreadable(row);
     retryReady.set(publishId, evidence);
     const platform = platformLabel(row.platform);
-    const destination = ["shipinhao", "xiaohongshu"].includes(row.platform) ? store.publishReviewDestination(row.platform, platform) : platform;
+    const destination = row.platform === "shipinhao" ? store.publishReviewDestination(row.platform, platform) : platform;
     const prompt = check === "not_found" ? `在${platform}上没找到这一条` : `请先到${destination}核对`;
     const message = `${check === "failed" ? "没能自动核对。" : ""}${prompt}。确定没发出去的话，点重发`;
     return { publishId, state: row.state, requiresConfirmation: true, check, message,

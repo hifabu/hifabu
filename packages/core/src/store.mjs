@@ -1041,7 +1041,6 @@ export const legacyDirectPublishDraft = (row) => isDirectPublishPlatform(row.pla
 export const publishReviewDestination = (platform, fallback) => ({
   douyin: "抖音「内容管理 → 作品」",
   shipinhao: "视频号助手「内容管理 → 视频」",
-  xiaohongshu: "小红书「笔记管理」",
 })[platform] ?? fallback;
 export const resultUnconfirmed = (row) => row.state === "notify_pending" && row.error_code === "result_unconfirmed";
 

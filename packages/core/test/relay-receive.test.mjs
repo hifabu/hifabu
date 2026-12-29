@@ -345,7 +345,7 @@ test("ACC-iface-06 发布机账号组快照字段白名单，账号 ID、Cookie 
   assert.deepEqual(first, {
     device: { id: first.device.id, name: "测试发布机" },
     reportedAt: first.reportedAt,
-    features: ["cut-targets", "cut-covers", "copy-overlimit", "publish-times", "tiktok-api-video"],
+    features: ["cut-targets", "cut-covers", "copy-overlimit", "publish-times", "tiktok-api-video", "redelivery-publish-times"],
     groups: [
       { name: "主号组", default: true, accounts: [{ platform: "bilibili", name: "测试显示名", state: "ok" }, { platform: "xiaohongshu", name: "小红书", state: "ok" }] },
       { name: "空组", accounts: [] },

@@ -12,6 +12,10 @@ const store = await import("../src/store.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { planRules, DEFAULT_PLAN_RULES, violationAt, nearestAvailable } = await import("../src/schedule-rules.mjs");
 const { updateConfig } = await import("../src/config.mjs");
+const enforceTenMinuteGap = (t) => {
+  updateConfig({ plan: { rules: { default: { min_gap_minutes: 10 } } } });
+  t.after(() => updateConfig({ plan: { rules: { default: { min_gap_minutes: null } } } }));
+};
 
 const h = createCoreHandlers({ adapters: [{ platform: "tiktok" }, { platform: "bilibili" }], log: () => {} });
 const MIN = 60e3;
@@ -37,16 +41,35 @@ const tomorrow = () => {
 const rulesOf = (platform) => planRules(platform);
 const edit = (publishId, at) => h["publish.edit"]({ publishId, at });
 
-test("默认值是所有者定的：每日 10 条、间隔 10 分钟，所有平台一样", () => {
+test("ACC-user-time-05 默认每日 10 条、强制间隔不限、系统建议错开 10 分钟", () => {
   assert.deepEqual({ ...DEFAULT_PLAN_RULES }, { daily_cap: 10, min_gap_minutes: 10 });
   for (const p of ["tiktok", "bilibili", "xiaohongshu"]) {
     const r = rulesOf(p);
     assert.equal(r.dailyCap, 10);
-    assert.equal(r.minGapMs, 10 * MIN);
+    assert.equal(r.minGapMs, 0);
+    assert.equal(planRules(p, undefined, { suggested: true }).minGapMs, 10 * MIN);
   }
 });
 
+test("ACC-user-time-05 间隔按平台、别名、默认依次读取，显式 0 生效，每日上限仍拒绝 0", () => {
+  const rules = { default: { daily_cap: 4, min_gap_minutes: 10 }, platforms: {
+    tiktok: { daily_cap: 3, min_gap_minutes: 20 },
+    "tiktok-api": { daily_cap: 0, min_gap_minutes: 0 },
+  } };
+  const config = { plan: { rules } };
+  for (const suggested of [false, true]) {
+    assert.deepEqual(planRules("tiktok-api", config, { suggested }), { dailyCap: 3, minGapMinutes: 0, minGapMs: 0 });
+    assert.equal(planRules("tiktok", config, { suggested }).minGapMinutes, 20);
+    assert.equal(planRules("bilibili", config, { suggested }).minGapMinutes, 10);
+  }
+  rules.platforms["tiktok-api"].min_gap_minutes = -1;
+  assert.equal(planRules("tiktok-api", config).minGapMinutes, 20);
+  rules.platforms.tiktok.min_gap_minutes = "20";
+  assert.equal(planRules("tiktok-api", config).minGapMinutes, 10);
+});
+
 test("ACC-confirm-fb-11：现在发和预约发都忽略待确认稿，确认后才占最小间隔", (t) => {
+  enforceTenMinuteGap(t);
   const now = new Date(2026, 10, 29, 12).getTime();
   t.mock.timers.enable({ apis: ["Date"], now });
   for (const [when, at] of [["now", now], ["scheduled", now + H]]) {
@@ -100,7 +123,8 @@ test("ACC-confirm-fb-11：现在发和预约发的每日上限只统计已确认
   }
 });
 
-test("间隔不足被拒，建议时间满足两条规则", () => {
+test("间隔不足被拒，建议时间满足两条规则", (t) => {
+  enforceTenMinuteGap(t);
   const { accountId } = account();
   const base = tomorrow() + 12 * H;
   pub(accountId, base);
@@ -163,7 +187,8 @@ test("自己不占名额：已满的一天里，把自己挪到同一天合规�
   assert.equal(edit(ids[0], dayStart + 20 * H).scheduledAt, dayStart + 20 * H);
 });
 
-test("先不发、已取消的不占名额；不同账号互不影响", () => {
+test("先不发、已取消的不占名额；不同账号互不影响", (t) => {
+  enforceTenMinuteGap(t);
   const a = account();
   const b = account();
   const base = tomorrow() + 14 * H;
@@ -196,9 +221,10 @@ test("按平台覆盖：config 里改了就用改后的数，没改的平台仍�
       err = e;
     }
     assert.equal(err.suggestedAt, base + 60 * MIN);
-    // 配错的值（0、负数、字符串）退回默认，不会变成「不限制」。
+    // 间隔的 0 生效；每日上限的非法值仍回退。
     updateConfig({ plan: { rules: { platforms: { bilibili: { min_gap_minutes: 0, daily_cap: "x" } } } } });
-    assert.equal(rulesOf("bilibili").minGapMs, 10 * MIN);
+    assert.equal(rulesOf("bilibili").minGapMs, 0);
+    assert.equal(planRules("bilibili", undefined, { suggested: true }).minGapMs, 0);
     assert.equal(rulesOf("bilibili").dailyCap, 10);
   } finally {
     updateConfig({ plan: { rules: { platforms: { bilibili: null } } } });
@@ -214,7 +240,8 @@ test("只改标题、过去的时间、已确认的平台稿：原有行为不�
   assert.throws(() => edit(id, tomorrow() + 11 * H), /不在等确认/);
 });
 
-test("nearestAvailable：纯函数在多条夹击下找到合规点", () => {
+test("nearestAvailable：纯函数在多条夹击下找到合规点", (t) => {
+  enforceTenMinuteGap(t);
   const rules = rulesOf("tiktok");
   const base = tomorrow() + 12 * H;
   const taken = [base, base + 15 * MIN, base + 30 * MIN]; // 每 15 分钟一条，中间只剩 5 分钟缝，放不下

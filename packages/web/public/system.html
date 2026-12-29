@@ -961,13 +961,16 @@
       by.set(key, [...(by.get(key) ?? []), r]);
     }
     const single = by.size === 1;
-    return [...by.values()].map((g) => `<div>${single ? "" : `<span class="sub">${g.map((r) => esc(r.name)).join("、")}　</span>`}${text(g[0][field])}${g[0][flag] ? ' <span class="sub">默认值</span>' : ""}</div>`).join("");
+    return [...by.values()].map((g) => `<div>${single ? "" : `<span class="sub">${g.map((r) => esc(r.name)).join("、")}　</span>`}${text(g[0][field], g[0])}${g[0][flag] ? ' <span class="sub">默认值</span>' : ""}</div>`).join("");
   }
 
   function rulesBlock() {
     const rules = ui.plan?.rules ?? [];
     const rows = rules.length
-      ? `<dt>每天最多</dt><dd>${ruleLines(rules, "dailyCap", "capIsDefault", (n) => `每个账号 ${n} 条`)}</dd><dt>间隔</dt><dd>${ruleLines(rules, "minGapMinutes", "gapIsDefault", (n) => `同一个账号两条之间至少隔 ${n} 分钟`)}</dd>`
+      ? `<dt>每天最多</dt><dd>${ruleLines(rules, "dailyCap", "capIsDefault", (n) => `每个账号 ${n} 条`)}</dd><dt>间隔</dt><dd>${ruleLines(rules, "minGapMinutes", "gapIsDefault", (n, r) => {
+        if (n > 0) return `同一个账号两条之间至少隔 ${n} 分钟`;
+        return r.gapIsDefault ? `不限（系统排建议时间会错开 ${r.suggestedGapMinutes} 分钟）` : "不限";
+      })}</dd>`
       : "";
     return `<details class="panel plan-rules"${ui.planRulesOpen ? " open" : ""}><summary id="plan-rules" data-planrules>平台规则</summary>` +
       `<dl class="kv"><dt>确认</dt><dd>每一条都要你确认后才会发</dd><dt>TikTok 官方接口</dt><dd>单独确认，由你选择隐私级别</dd>${rows}<dt>AI 标注</dt><dd>每个平台按它的要求标注</dd></dl>` +

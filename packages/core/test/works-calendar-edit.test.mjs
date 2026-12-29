@@ -14,6 +14,11 @@ process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-cal-edit-"));
 const core = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
+const { updateConfig } = await import("../src/config.mjs");
+const enforceTenMinuteGap = (t) => {
+  updateConfig({ plan: { rules: { platforms: { bilibili: { min_gap_minutes: 10 } } } } });
+  t.after(() => updateConfig({ plan: { rules: { platforms: { bilibili: null } } } }));
+};
 const { createDispatcher } = await import("../src/daemon.mjs");
 
 const WEB = new URL("../../web/public/", import.meta.url);
@@ -517,7 +522,8 @@ for (const pointerType of ["mouse", "pen"]) {
   });
 }
 
-test("ACC-layout-18 拖到小月历上撞了或请求没送到：选中的日子和时间不动，照旧给建议和核实", async () => {
+test("ACC-layout-18 拖到小月历上撞了或请求没送到：选中的日子和时间不动，照旧给建议和核实", async (t) => {
+  enforceTenMinuteGap(t);
   const f = pair("小月历撞");
   occupy(f.g, wall(2031, 3, 12, 20, 25));
   const page = await narrow(f.g, wall(2031, 3, 4));
@@ -602,7 +608,8 @@ test("ACC-cal-edit-06 撤销被拒绝时说明原因，不覆盖后来的修改"
 /** 在目标时间旁边放一条别的稿，撞最小间隔。 */
 const occupy = (g, at) => draft(g, newWork("占位"), "bilibili", at, { approve: false });
 
-test("ACC-cal-edit-07 ACC-cal-edit-08 冲突：一条不改、错误在输入框下、已填的保留；建议点了才提交且各条同一时刻", async () => {
+test("ACC-cal-edit-07 ACC-cal-edit-08 冲突：一条不改、错误在输入框下、已填的保留；建议点了才提交且各条同一时刻", async (t) => {
+  enforceTenMinuteGap(t);
   const f = pair("撞了");
   occupy(f.g, wall(2031, 3, 6, 12));
   const page = await openPage(f.g, weekHash(wall(2031, 3, 4)));
@@ -617,7 +624,8 @@ test("ACC-cal-edit-07 ACC-cal-edit-08 冲突：一条不改、错误在输入框
   assert.notEqual(page.net.sent[1].requestId, page.net.sent[0].requestId);
 });
 
-test("ACC-cal-edit-07 拖动撞上：卡留在原位，结果条给建议按钮；时间已过没有建议就不显示按钮", async () => {
+test("ACC-cal-edit-07 拖动撞上：卡留在原位，结果条给建议按钮；时间已过没有建议就不显示按钮", async (t) => {
+  enforceTenMinuteGap(t);
   const f = pair("拖了撞");
   occupy(f.g, wall(2031, 3, 6, 9, 25));
   const page = await openPage(f.g, weekHash(wall(2031, 3, 4)));
@@ -905,7 +913,8 @@ test("ACC-cal-edit-07 另一页没收到通知：拖动和小窗保存发送前�
   assert.equal(second.b.error(), "");
 });
 
-test("ACC-cal-edit-07 另一页手上的撤销和建议时间按钮也发不出新请求", async () => {
+test("ACC-cal-edit-07 另一页手上的撤销和建议时间按钮也发不出新请求", async (t) => {
+  enforceTenMinuteGap(t);
   const undo = await twoPages("撤销拦住");
   await undo.b.drag(undo.b.card("撤销拦住"), { date: "2031-03-06", hour: "9" });
   await undo.a.visible();

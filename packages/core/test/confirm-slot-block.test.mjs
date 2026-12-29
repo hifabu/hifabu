@@ -18,7 +18,11 @@ const { startDaemon } = await import("../src/daemon.mjs");
 const h = createCoreHandlers({ adapters: [{ platform: "bilibili" }], log: () => {} });
 const MIN = 60e3;
 let seq = 0;
-before(() => core.migrate());
+const { updateConfig } = await import("../src/config.mjs");
+before(() => {
+  core.migrate();
+  updateConfig({ plan: { rules: { platforms: { bilibili: { min_gap_minutes: 10 } } } } });
+});
 
 function setup() {
   const k = ++seq;

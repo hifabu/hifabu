@@ -639,14 +639,15 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     if (kind && Array.isArray(adapter.assetTypes) && !adapter.assetTypes.includes(kind)) {
       return { reject: `${platformLabel(account.platform)}目前只能发${adapter.assetTypes.map((t) => ASSET_KIND_LABEL[t]).join("、")}，这支成片是${ASSET_KIND_LABEL[kind]}`, code: "unsupported_kind" };
     }
-    const rules = planRules(account.platform);
+    const rules = planRules(account.platform, undefined, { suggested: requestedAt == null });
     const taken = takenTimes(account.id, "");
     const placed = requestedAt == null
       ? { suggestedAt: nearestAvailable(wanted, taken, rules, now) }
       : placeRequestedTime(requestedAt, taken, rules, now);
     const { suggestedAt } = placed;
     if (suggestedAt == null) {
-      return { reject: `近期排不进去：${account.platform} 这个账号已排满（每日上限 ${rules.dailyCap} 条，最小间隔 ${rules.minGapMinutes} 分钟）`, code: "full" };
+      const gap = rules.minGapMinutes ? `，最小间隔 ${rules.minGapMinutes} 分钟` : "";
+      return { reject: `近期排不进去：${account.platform} 这个账号已排满（每日上限 ${rules.dailyCap} 条${gap}）`, code: "full" };
     }
     return placed;
   }

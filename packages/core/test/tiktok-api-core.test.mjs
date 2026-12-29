@@ -241,14 +241,16 @@ test("CLI 与 HTTP 对部分编辑使用同一份保存值，拒绝同一组合�
   }));
 });
 
-test("排期规则对官方接口后端生效，并沿用 tiktok 的平台覆盖（按账号算）", () => {
+test("排期规则对官方接口后端生效，并沿用 tiktok 的平台覆盖（按账号算）", (t) => {
+  updateConfig({ plan: { rules: { default: { min_gap_minutes: 10 } } } });
+  t.after(() => updateConfig({ plan: { rules: { default: { min_gap_minutes: null } } } }));
   const acc = account("tiktok-api", "@plan");
   const day = new Date(); day.setDate(day.getDate() + 3); day.setHours(12, 0, 0, 0);
   const t0 = day.getTime();
   const first = pub(acc.id, { scheduledAt: t0 });
   const second = pub(acc.id, { scheduledAt: t0 + 3600e3 });
   const row = store.getPublish(second);
-  // 默认最小间隔 10 分钟：5 分钟后太近
+  // 显式配置最小间隔 10 分钟：5 分钟后太近
   assert.throws(() => assertPlanSlot(row, t0 + 5 * 60e3), (e) => e.code === "plan_min_gap");
   assert.ok(first);
   // 配置里给 tiktok 设了更严的间隔，tiktok-api 同样适用

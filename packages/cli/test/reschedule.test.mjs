@@ -17,6 +17,8 @@ const store = await import("../../core/src/store.mjs");
 const { createCoreHandlers } = await import("../../core/src/handlers.mjs");
 const { daemonSocketAddress, startDaemon } = await import("../../core/src/daemon.mjs");
 
+const { updateConfig } = await import("../../core/src/config.mjs");
+
 const exec = promisify(execFile);
 const cli = fileURLToPath(new URL("../src/hifabu.mjs", import.meta.url));
 const DAY = 24 * 3600e3;
@@ -27,6 +29,7 @@ let base;
 
 before(async () => {
   socket = core.migrate().socket;
+  updateConfig({ plan: { rules: { platforms: { bilibili: { min_gap_minutes: 10 } } } } });
   const asset = join(process.env.HIFABU_HOME, "v.mp4");
   writeFileSync(asset, "fixture");
   const group = store.addGroup({ name: "改期组" });

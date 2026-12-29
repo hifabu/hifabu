@@ -13,6 +13,7 @@ const store = await import("../src/store.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { COMMANDS, parseArgs } = await import("../src/commands.mjs");
 const { matchRoute } = await import("../src/routes.mjs");
+const { updateConfig } = await import("../src/config.mjs");
 
 const adapters = ["bilibili", "xiaohongshu", "tiktok"].map((platform) => ({ platform }));
 const h = createCoreHandlers({ adapters, log: () => {} });
@@ -62,7 +63,17 @@ test("ACC-v2-sys-08：没改过就是默认方案，列出组里已接入的平�
   assert.equal(view.rows.length, 1);
   assert.deepEqual(view.rows[0].platforms.map((p) => p.platform).sort(), ["bilibili", "xiaohongshu"]);
   assert.equal(view.rows[0].label, "成片 · 所有语言");
-  assert.ok(view.rules.every((r) => r.isDefault === true && r.dailyCap === 10 && r.minGapMinutes === 10));
+  assert.ok(view.rules.every((r) => r.isDefault === true && r.dailyCap === 10 && r.minGapMinutes === 0 && r.gapIsDefault && r.suggestedGapMinutes === 10));
+});
+
+test("ACC-user-time-05 平台规则区分默认不限、显式不限和显式 10 分钟", (t) => {
+  setup();
+  updateConfig({ plan: { rules: { default: { min_gap_minutes: 10 }, platforms: { bilibili: { min_gap_minutes: 0 } } } } });
+  t.after(() => updateConfig({ plan: { rules: null } }));
+  const { rules } = h["plan.show"]({});
+  assert.deepEqual(rules.map((r) => [r.platform, r.minGapMinutes, r.suggestedGapMinutes, r.gapIsDefault, r.isDefault]).sort(), [
+    ["bilibili", 0, 0, false, false], ["xiaohongshu", 10, 10, false, false],
+  ]);
 });
 
 test("ACC-v2-sys-08：改方案后新作品按新方案生成平台稿，已生成的平台稿不变", () => {

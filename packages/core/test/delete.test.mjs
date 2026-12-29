@@ -27,6 +27,7 @@ const { cardCallbackValue, findCommand } = await import("../src/commands.mjs");
 const { handleCardEvent } = await import("../src/notify.mjs");
 const { ROUTES } = await import("../src/routes.mjs");
 const { applyApproval, signApproval } = await import("../src/approval.mjs");
+const { updateConfig } = await import("../src/config.mjs");
 const { AdapterError } = await import("../src/errors.mjs");
 const { applyPublishError, publishClickLedger, publishSubmissionLedger } = await import("../src/publish-flow.mjs");
 
@@ -1197,6 +1198,8 @@ test("ACC-delete-01/02 CLI、HTTP 结果一致：先看清单，带版本才删�
 });
 
 test("ACC-delete-05 成片确认和先不发的各出口保留原结果，只附加本成片的删除清单", async (t) => {
+  updateConfig({ plan: { rules: { default: { min_gap_minutes: 10 } } } });
+  t.after(() => updateConfig({ plan: { rules: { default: { min_gap_minutes: null } } } }));
   const now = Date.now();
   const at = now + 5 * 3600e3;
   const approve = ({ cutId }, args) => store.approvePublishes({ cutId, now, ...args });

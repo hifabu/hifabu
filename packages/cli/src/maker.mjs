@@ -1,7 +1,7 @@
 import { atomicWrite, atomicWriteSync, isWindowsFileBusy, readStateFile, readStateFileSync, retryFileSync } from "../../core/src/atomic-file.mjs";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, constants, copyFileSync, createReadStream, fstatSync, futimesSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, constants, copyFileSync, createReadStream, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -9,18 +9,20 @@ import { setTimeout as wait } from "node:timers/promises";
 import { MAKER_COMMANDS, parseArgs } from "../../core/src/commands.mjs";
 import { readEnv } from "../../core/src/env.mjs";
 import { cloudCommands, cloudRoute, isLoopback } from "../../cloud/src/transport.mjs";
-import { createDeliveryHandlers, directDelivered, directDeliveryStatus, directPublisherInfo, firstFrameCuts, getDeliveryTargetGroup, formatDelivery, formatWorkPush, DIRECT_QUEUE_MESSAGE, DIRECT_TRANSFER_SETUP, OFFLINE_QUEUE_MESSAGE, relayQueueBlockMessage, relayInterrupted, supportsFirstFrame } from "../../core/src/maker-handlers.mjs";
+import { createDeliveryHandlers, directDelivered, directDeliveryStatus, directPublisherInfo, firstFrameCuts, getDeliveryTargetGroup, formatDelivery, formatDeliveryReschedule, formatWorkPush, DIRECT_QUEUE_MESSAGE, DIRECT_TRANSFER_SETUP, OFFLINE_QUEUE_MESSAGE, relayQueueBlockMessage, relayInterrupted, supportsFirstFrame } from "../../core/src/maker-handlers.mjs";
 import { checkCutTargets, getDeliveryStatus, getGroupSnapshot, hashFile, listDeliveryStatus, ping, pushDelivery, relayConnectionKey, RelayError, uniqueBlobs } from "../../relay/src/client.mjs";
 import { COPY_OVERLIMIT, COVER_RATIOS, DELIVERY_SOURCE_PATTERN, DELIVERY_V1, REDELIVERY_TIMES, isVersionedDelivery, looksLikeLocalPath, usesCutTargets, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
 import { projectGroupSnapshot } from "../../relay/src/group-snapshot.mjs";
 import { RETENTION_MS } from "../../relay/src/status.mjs";
-import { parseArgv } from "./argv.mjs";
+import { parseArgv, VALUE_FLAGS } from "./argv.mjs";
 import { confirmBlockMessage, copyFieldLabel, copyLabel, copyPlatformOf } from "../../core/src/plan-rules.mjs";
 import { createCloudHandlers } from "./cloud.mjs";
-import { createMakerInbox, directRetryDelay, publisherUnreachable } from "./maker-inbox.mjs";
 import { scanProject } from "./maker-scan.mjs";
 
-const options = new Map([["--name", "name"], ["--role", "role"], ["--group", "group"], ["--dry-run", "dryRun"], ["--details", "details"],
+let acquireLock, readLock, pidAlive, statIfPresent, directRetryDelay, publisherUnreachable;
+for (const flag of ["--publisher", "--request-id", "--items"]) VALUE_FLAGS.add(flag);
+
+const options = new Map([["--publisher", "publisher"], ["--request-id", "requestId"], ["--items", "items"], ["--name", "name"], ["--role", "role"], ["--group", "group"], ["--dry-run", "dryRun"], ["--details", "details"],
   ...["by", "sort", "top", "bottom", "days", "platform", "detail", "comments", "limit", "offset"].map((name) => [`--${name}`, name])]);
 const globalOptions = new Set(["--data", "--json", "--human", "--offline", "--help"]);
 
@@ -30,7 +32,6 @@ const queueFilename = /^dl_[0-9a-f]{12,32}\.json$/;
 const projectIdPattern = /^[A-Za-z0-9_-]{1,100}$/;
 const isRecord = (value) => value != null && typeof value === "object" && !Array.isArray(value);
 const heartbeatMs = 2000;
-const leaseMs = 60_000;
 
 const LINK_PREFIX = /^(?:https?:\/\/|www\.)/i;
 const LINK_TEXT = /(?:https?:\/\/|www\.)[^\s<>"'`()[\]{}，。！？；：、（）【】《》“”‘’]*|(?<![a-z\d-])(?:[a-z\d](?:[a-z\d-]*[a-z\d])?\.)+(?:com|net|org|ai|io|cn|co|app|dev|me|tv|ly|gg|xyz|info)(?![a-z\d-]|\.[a-z\d-])/gi;
@@ -55,124 +56,6 @@ function copyLinkAdvisories(platform, { title, body, tags }) {
     });
   }
   return advisories;
-}
-
-function statIfPresent(path) {
-  return statSync(path, { throwIfNoEntry: false });
-}
-
-function sameFile(a, b) {
-  return !!a && !!b && a.dev === b.dev && a.ino === b.ino;
-}
-
-function pidAlive(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    if (err.code === "ESRCH") return false;
-    if (err.code === "EPERM") return true;
-    throw err;
-  }
-}
-
-function readLock(path) {
-  return retryFileSync(() => readLockOnce(path));
-}
-
-function readLockOnce(path) {
-  let fd;
-  try {
-    fd = openSync(path, "r");
-    const stat = fstatSync(fd);
-    const pid = Number(readFileSync(fd, "utf8").trim());
-    return { stat, pid, live: Date.now() - stat.mtimeMs < (pid ? leaseMs : 500) && (!pid || pidAlive(pid)) };
-  } catch (err) {
-    if (err.code !== "ENOENT") throw err;
-    return {};
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-  }
-}
-
-function removeLock(path, expected, { stale = false } = {}) {
-  // Serialize removals so a second reaper cannot unlink a replacement lock.
-  // Publish a nonempty guard directory atomically. Only its unique marker can
-  // be removed on recovery, and rmdir cannot remove a replacement guard.
-  const guard = path + ".remove";
-  const marker = process.pid + "-" + randomUUID();
-  const candidate = guard + "." + marker;
-  mkdirSync(candidate, { mode: 0o700 });
-  function clearGuard(owner) {
-    rmSync(join(guard, owner), { force: true });
-    try {
-      rmdirSync(guard);
-    } catch (err) {
-      if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(err.code)) throw err;
-    }
-  }
-  try {
-    writeFileSync(join(candidate, marker), "", { mode: 0o600, flag: "wx" });
-    try {
-      renameSync(candidate, guard);
-    } catch (err) {
-      if (!["ENOTEMPTY", "EEXIST"].includes(err.code) &&
-          !(isWindowsFileBusy(err) && statIfPresent(guard)?.isDirectory())) throw err;
-      try {
-        for (const owner of readdirSync(guard)) {
-          if (!pidAlive(Number(owner.split("-")[0]))) clearGuard(owner);
-        }
-      } catch (scanError) {
-        if (scanError.code !== "ENOENT") throw scanError;
-      }
-      return false;
-    }
-    try {
-      const current = readLock(path);
-      if (sameFile(expected, current.stat) && (!stale || !current.live)) rmSync(path);
-      return true;
-    } finally {
-      clearGuard(marker);
-    }
-  } finally {
-    rmSync(candidate, { recursive: true, force: true });
-  }
-}
-
-async function acquireLock(path) {
-  for (;;) {
-    try {
-      const fd = openSync(path, "wx", 0o600);
-      try {
-        writeFileSync(fd, String(process.pid) + "\n");
-        const identity = fstatSync(fd);
-        const owns = () => sameFile(identity, statIfPresent(path));
-        return {
-          owns,
-          beat() {
-            const now = new Date();
-            futimesSync(fd, now, now);
-          },
-          async release() {
-            try {
-              while (owns() && !removeLock(path, identity)) await wait(25);
-            } finally {
-              closeSync(fd);
-            }
-          },
-        };
-      } catch (err) {
-        closeSync(fd);
-        throw err;
-      }
-    } catch (err) {
-      if (err.code !== "EEXIST") throw err;
-      const observed = readLock(path);
-      if (observed.live && observed.pid) return null;
-      if (observed.live || (observed.stat && !removeLock(path, observed.stat, { stale: true }))) await wait(25);
-    }
-  }
 }
 
 function readJson(filename) {
@@ -1057,7 +940,8 @@ function commandArgs(command, target, flags) {
     if (globalOptions.has(flag)) continue;
     const field = options.get(flag);
     if (!field || !Object.hasOwn(command.args, field) || value === undefined) throw new Error(command.cli.usage);
-    args[field] = command.args[field] === "number?" ? Number(value) : value;
+    args[field] = field === "items" ? JSON.parse(existsSync(value) ? readFileSync(value, "utf8") : value)
+      : command.args[field] === "number?" ? Number(value) : value;
   }
   return parseArgs(command, args);
 }
@@ -1084,6 +968,8 @@ function printHuman(name, data) {
     console.log(formatWorkPush(data).join("\n"));
   } else if (name === "project.prepare") {
     console.log(data.manifest);
+  } else if (name === "delivery.reschedule") {
+    console.log(formatDeliveryReschedule(data));
   } else if (name === "delivery.retarget") {
     console.log(data.message);
   } else if (name === "status") {
@@ -1128,6 +1014,17 @@ const out = (data) => console.log(JSON.stringify(data, null, 2));
 
 async function main() {
   if (Object.hasOwn(flags, "--data") && !flags["--data"]) throw new Error("--data 需要目录路径。");
+  const inboxFile = new URL("./maker-inbox.mjs", import.meta.url);
+  let inboxModule;
+  try {
+    inboxModule = await import(inboxFile.href);
+  } catch (err) {
+    if (err.code !== "ERR_MODULE_NOT_FOUND" || err.url !== inboxFile.href) throw err;
+    if (!pos.length || flags["--help"]) return usage();
+    throw Object.assign(new Error("缺少发布机连接文件 maker-inbox.mjs，请重新安装 Hifabu 插件。"), { code: "inbox_module_missing" });
+  }
+  const { createMakerInbox, createMakerReschedule } = inboxModule;
+  ({ acquireLock, readLock, pidAlive, statIfPresent, directRetryDelay, publisherUnreachable } = inboxModule);
   const dataDir = resolve(flags["--data"] ?? join(homedir(), ".local", "state", "hifabu", "maker"));
   const offline = Boolean(flags["--offline"]);
   const log = (message) => console.error(message);
@@ -1259,10 +1156,11 @@ async function main() {
       if (!command || pos.length > (singleWord ? 2 : 3)) throw new Error("未知制作机命令，运行 hifabu --help 查看。");
       const args = commandArgs(command, singleWord ? action : target, flags);
       const userFeedback = command.name.startsWith("user-feedback.");
-      if (command.name !== "scan" && !userFeedback && !(command.name === "cloud.logout" && process.env.HIFABU_DEVICE_TOKEN !== undefined)) {
+      if (!["scan", "delivery.reschedule"].includes(command.name) && !userFeedback &&
+          !(command.name === "cloud.logout" && process.env.HIFABU_DEVICE_TOKEN !== undefined)) {
         await kickUploader();
       }
-      if (["work.push", "delivery.list", "delivery.show", "delivery.retarget", "group.list", "status"].includes(command.name)) {
+      if (["work.push", "delivery.list", "delivery.show", "delivery.reschedule", "delivery.retarget", "group.list", "status"].includes(command.name)) {
         await cloud.prepareEnvironmentCredential();
       }
       const stats = command.name === "stats.feedback" ? await loadMakerStats({
@@ -1283,7 +1181,9 @@ async function main() {
         ...(userFeedback && (await import("./maker-feedback.mjs")).createUserFeedback(
           { dataDir, cloud: feedbackCloud, readJson, saveJson, acquireLock, pluginClientName, log }, { cloudCommands, cloudRoute })),
         ...createDeliveryHandlers({
-          makerConnection, state, uploadQueue, directDelivery, copyAdvisories: copyLinkAdvisories,
+          makerConnection, state, uploadQueue, directDelivery,
+          rescheduleDelivery: createMakerReschedule({ inbox, dataDir, connection: makerConnection, log }),
+          copyAdvisories: copyLinkAdvisories,
           defaultGroupOf: (manifest) => projectGroup(dataDir, manifest), clientName: pluginClientName, log,
           ...(!offline && { onRelayDeliveryRead: onDeliveryRead }),
         }),
@@ -1367,9 +1267,11 @@ try {
   const { code = "error", hint } = error;
   if (pos[0] === "user-feedback") console.error(`[user-feedback] ${code}`);
   if (pos[0] === "_plugin-update") console.error(`[plugin.update_operation_failed] ${code}`);
-  const message = code === "unauthorized" ? "请重新登录 Hifabu，已排队的投递会接着传。"
+  const reschedule = pos[0] === "delivery" && pos[1] === "reschedule";
+  const message = reschedule ? error.message : code === "unauthorized" ? "请重新登录 Hifabu，已排队的投递会接着传。"
     : relayInterrupted(code) || code === "cloud_token_expired" ? "暂时连不上 Hifabu。" : error.message;
+  const { conflicts, suggestion, suggestedAt } = error;
   if (human) console.error(`出错：${message}${hint ? "\n下一步：" + hint : ""}`);
-  else out({ ok: false, error: { code, message, ...(hint ? { hint } : {}) } });
+  else out({ ok: false, error: { code, message, ...(hint ? { hint } : {}), ...(reschedule && { conflicts, suggestion, suggestedAt }) } });
   process.exitCode = 1;
 }

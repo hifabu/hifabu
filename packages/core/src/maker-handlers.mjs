@@ -310,6 +310,16 @@ export function formatDelivery({ id, title, label, message, summary, publishTime
   return lines;
 }
 
+export function formatDeliveryReschedule(data) {
+  const time = (at) => at == null ? "没有时间" : new Date(at).toISOString();
+  if (data.publishers) return data.publishers.map(({ id, name }) => `${name} · ${id}`).join("\n") || "没找到可选的发布机。";
+  if (data.status === "uncertain") return data.message;
+  if (data.drafts) return data.drafts.map(({ cut, platform, account, at, reason }) =>
+    `${cut} · ${platform} · ${account} · ${time(at)}${reason ? ` · ${reason}` : ""}`).join("\n") || "这次投递没有平台稿。";
+  return [...data.moved.map(({ platform, from, to }) => `${platform} · ${time(from)} → ${time(to)}`),
+    ...(data.unchanged.length ? [`${data.unchanged.length} 条保持原时间。`] : []), data.message].join("\n");
+}
+
 function remoteDeliveryStatus(row, activity) {
   const view = deliveryStatusView(row, activity);
   return {
@@ -372,7 +382,7 @@ async function estimateTransfer(cfg, files, details) {
 }
 
 /** Shared delivery commands. The caller supplies its connection and upload state backend. */
-export function createDeliveryHandlers({ makerConnection, state, uploadQueue, directDelivery, copyAdvisories, defaultGroupOf = () => null, clientName = () => "hifabu-cli", onFailure = () => {}, onRelayDeliveryRead = () => {}, log = () => {} }) {
+export function createDeliveryHandlers({ makerConnection, state, uploadQueue, directDelivery, rescheduleDelivery, copyAdvisories, defaultGroupOf = () => null, clientName = () => "hifabu-cli", onFailure = () => {}, onRelayDeliveryRead = () => {}, log = () => {} }) {
   const uploading = new Map();
   const relayDeliveryRead = async (request) => {
     const data = await request;
@@ -711,6 +721,10 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, di
       }
     },
 
+    "delivery.reschedule": (args) => {
+      if (rescheduleDelivery) return rescheduleDelivery(args);
+      throw Object.assign(new Error("没有改，现在连不上发布机。"), { code: "delivery_reschedule_unavailable" });
+    },
     "delivery.list": async () => {
       const cfg = makerConnection();
       const active = uploadQueue ? uploadQueue.list(cfg) : [...uploading.values()].filter((row) => sameMaker(row, cfg));

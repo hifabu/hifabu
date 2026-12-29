@@ -1,7 +1,7 @@
 ---
 name: handoff
-description: Hifabu video handoff (交给发布机), delivery status in any chat, and sign-out. A bare “到了吗” requires a Hifabu delivery earlier in this chat.
-when_to_use: 交给发布机、退出 Hifabu、有明确指向的进度查询（「Hifabu 到了吗」「发布机收到了吗」「上次交的到了吗」），或本会话交付后的追问。
+description: Hifabu handoff, rescheduling, delivery status, and sign-out. A bare “到了吗” requires a delivery earlier in this chat.
+when_to_use: 交片给发布机、改已交作品的发布时间、退出 Hifabu，或查询进度（「Hifabu 到了吗」「发布机收到了吗」「上次交的到了吗」）。
 argument-hint: "[期号或选题 | status [投递号]]"
 allowed-tools: Bash(hifabu *) Read Glob Grep
 ---
@@ -16,7 +16,7 @@ allowed-tools: Bash(hifabu *) Read Glob Grep
 
 以下参考文件都在 `${CLAUDE_PLUGIN_ROOT}/skills/handoff/references/`。用这个绝对目录读取链接指向的文件。参考里写的插件数据目录沿用此处的实际路径。
 
-1. **分流。** 任何会话里问「Hifabu 到了吗」「发布机收到了吗」「上次交的到了吗」等明确指向交付的进度，或本会话交过作品后追问「到了吗」，读 [status.md](references/status.md)，只查进度。没有投递号也能查最近 7 天。单说「到了吗」且本会话没有交过作品时不触发。退出 Hifabu 时按 [setup.md](references/setup.md) 登出。
+1. **分流。** 想改已经交过的作品的发布时间时，直接执行 [reschedule.md](references/reschedule.md) 的先读后确认流程，本节后面的交片步骤不执行。任何会话里问「Hifabu 到了吗」「发布机收到了吗」「上次交的到了吗」等明确指向交付的进度，或本会话交过作品后追问「到了吗」，读 [status.md](references/status.md)，只查进度。没有投递号也能查最近 7 天。单说「到了吗」且本会话没有交过作品时不触发。退出 Hifabu 时按 [setup.md](references/setup.md) 登出。
 2. **检查这台电脑。** 用 `cloud status`。运行时缺失或没登录时读 [setup.md](references/setup.md)，恢复后接着做。自动更新留到交付完成后再提。
 3. **定素材和账号组。** 读 [project-setup.md](references/project-setup.md)，按需要跑 `scan` 和 `group list`，把素材、各版去向和组放进同一次首次确认：「这样找素材、交到「<账号组>」，对吗？」。多个候选时同一个问题列出选项，收到选择就接着交。已有项目约定、账号组和明确素材时直接交。发布机账号组暂时读不到时，照用记住的组或用户指定的组。两者都没有时在同一次确认里问交到哪一组。缺文案时按 [copy.md](references/copy.md) 拟好直接交。
 4. **定时间、预览再交。** 如果用户给了发布时间或规律（如「每天晚上八点一期」），按成片顺序把它展开成每支成片、每个平台的具体日期、钟点和时区。起始日期、时区或对应平台不明确时先核对。把整批时间列出来问用户，等明确同意后再执行准备和交付；没同意就不交，改了时间就重新列出确认。只把展开后的 `publish_at` 放进本次清单，不把规律或时间写进项目约定。没有指定时间时按原流程继续。 用 `project prepare '<JSON>'` 暂存、算哈希、生成清单，按已确认的约定和选择保存项目资料。用返回的清单路径跑 `work push <清单> --dry-run`，按 [errors.md](references/errors.md) 处理拒绝。连不上发布机、账号组待核对和发布机版本警告时允许登记。转述指定时间、复交改时间的能力提示和缺账号提示。支持复交改时间时，说明尚未确认且没在发布机改过时间的稿可以采用新时间，其余保持原样，具体以回报为准。发布机不支持时，说明这次不会改已有稿的时间，要改需到发布机。暂时查不到时照常排队，等回报后再说明结果。预览允许时用同一份清单执行 `work push <清单>`。需要说明已发稿改动时，按 `publishedChangedPreview` 与非空的 `publishedChangedPreviewNote` 转述，以正式回报为准。

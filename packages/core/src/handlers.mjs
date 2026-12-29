@@ -418,7 +418,7 @@ async function collectAccountList(run, budget, adapters, { now = Date.now, rando
 /**
  * `updater.apply({ now })` 由 CLI 那一层给（更新要动服务和程序目录）。
  */
-export function createCoreHandlers({ adapters = [], log = () => {}, doctor = null, updater = null, uploadQueue = null, machineRelay = () => null, inbox = () => null, offline = false, collectClock = {}, samples = {} } = {}) {
+export function createCoreHandlers({ adapters = [], log = () => {}, doctor = null, updater = null, uploadQueue = null, machineRelay = () => null, inbox = () => null, rescheduleDelivery, offline = false, collectClock = {}, samples = {} } = {}) {
   const byPlatform = new Map(adapters.map((a) => [a.platform, a]));
   const listPlatforms = Object.fromEntries(adapters.filter((a) => ["api", "web"].includes(a.list)).map((a) => [a.platform, a.list]));
   const collectNow = collectClock.now ?? Date.now;
@@ -1509,7 +1509,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     }
     const name = delivery.manifest?.from?.device;
     if (cfg.sourceKey) result.fromMaker = safeLabel(name) ? name : "制作机";
-    recordRelay(delivery.id, { ...result, state: "ingested", at: Date.now(), title: delivery.manifest?.work?.title ?? delivery.manifest?.title }, cfg, delivery);
+    recordRelay(delivery.id, { ...result, ...(reacceptWorkId && { reaccepted: true }), state: "ingested", at: Date.now(), title: delivery.manifest?.work?.title ?? delivery.manifest?.title }, cfg, delivery);
     return result;
   }
 
@@ -1695,7 +1695,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     "bootstrap": () => overview.buildBootstrap(),
 
     // 程序版本与后台自动更新（#217）。
-    ...createDeliveryHandlers({ makerConnection, state: store.uploadState, uploadQueue, onFailure: emitDeliveryFailure, log }),
+    ...createDeliveryHandlers({ makerConnection, state: store.uploadState, uploadQueue, rescheduleDelivery, onFailure: emitDeliveryFailure, log }),
 
     reportPublisherGroups,
     inboxGroupSnapshot: (deviceId) => publisherGroupSnapshot(readConfig().relay?.default_group, deviceId),

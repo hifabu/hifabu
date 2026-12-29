@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
 export const INBOX_RETENTION_MS = 24 * 3600e3;
 const SIGNATURE_WINDOW_MS = 120_000;
@@ -8,6 +8,13 @@ const validId = new RegExp(`^${identifier}$`);
 // The wire key is unpadded base64url for exactly 32 bytes. Signatures and proofs use lowercase hex.
 const authorization = new RegExp(`^Hifabu-Inbox v=1, *device=(${identifier}), *kid=(${identifier}), *ts=(\\d{1,16}), *sig=([0-9a-f]{64})$`);
 const mac = (key, message) => createHmac("sha256", key).update(message).digest();
+
+export function checkInboxBodyDigest(url, bytes) {
+  const digests = url.searchParams.getAll("sha256");
+  if (digests.length !== 1 || createHash("sha256").update(bytes).digest("hex") !== digests[0]) {
+    throw Object.assign(new Error("无法核对这次改期请求的内容"), { code: "body_digest_mismatch", status: 400 });
+  }
+}
 
 function decodeKey(value) {
   if (typeof value !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(value)) return null;

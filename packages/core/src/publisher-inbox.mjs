@@ -9,6 +9,8 @@ import { INBOX_RETENTION_MS } from "../../relay/src/inbox.mjs";
 import { createRelayServer } from "../../relay/src/server.mjs";
 import { withDeliveryDeletion } from "../../relay/src/status.mjs";
 import { getPublish, getRelayDelivery, isPublishDeleted, isWorkDeleted } from "./store.mjs";
+import { describeDeliveryReschedule, rescheduleDeliveryPublishes } from "./reschedule.mjs";
+import { emit } from "./index.mjs";
 
 const LOOPBACK = "127.0.0.1";
 const RELAY_PORT = 8790;
@@ -189,6 +191,23 @@ export function createPublisherInbox({
       lastRegistration: saved.registeredAt ? { at: saved.registeredAt, ok: true } : null,
       nextAttempt: 0, retries: 0, hash: null,
     };
+    const schedule = (id, run) => {
+      try {
+        if (stopping || active !== current || !sameDevice(active, identity())) {
+          throw Object.assign(new Error("发布机登录变了，请重新查询"), { code: "unauthorized", status: 401 });
+        }
+        return run();
+      } catch (err) {
+        const error_code = err.code ?? "delivery_reschedule_failed";
+        const message = err.code ? err.message : "发布机暂时无法处理这次改期";
+        try {
+          emit({ type: "delivery.reschedule_failed", severity: "warn", payload: { id, error_code, message } });
+        } catch {
+          log(`[inbox] ${error_code} ${message}`);
+        }
+        throw err;
+      }
+    };
     active.relay = createRelay({
       dataDir: join(stateDir, "inbox-relay", active.accountId), log, now,
       inbox: {
@@ -202,6 +221,8 @@ export function createPublisherInbox({
         },
         onDelivery: () => { schedulePull(active); },
         makerReceipt: (delivery) => applyDeletionToReceipt(active.accountId, delivery),
+        readSchedule: (id) => schedule(id, () => ({ drafts: describeDeliveryReschedule(active.accountId, id, now()) })),
+        writeSchedule: (id, body) => schedule(id, () => rescheduleDeliveryPublishes(active.accountId, id, body)),
         ...(preventSleep && { preventSleep }),
       },
     });

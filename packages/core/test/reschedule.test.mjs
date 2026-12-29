@@ -133,7 +133,7 @@ const src = (name) => new URL(`../src/${name}`, import.meta.url).href;
 const PEER = `
   const input = JSON.parse(process.env.RESCHEDULE_PEER);
   const core = await import(input.src.index);
-  const { reschedulePublishes } = await import(input.src.reschedule);
+  const { reschedulePublishes, rescheduleDeliveryPublishes } = await import(input.src.reschedule);
   const { createRunner } = await import(input.src.runner);
   let out;
   try {
@@ -157,7 +157,9 @@ const PEER = `
       const claimed = createRunner({ now: () => at, heldLanes: () => others }).claim();
       out = { claimed: claimed ? { runAfter: claimed.run_after, target: claimed.target_id } : null };
     } else {
-      const result = reschedulePublishes(input.args);
+      const result = input.delivery
+        ? rescheduleDeliveryPublishes(input.delivery.accountId, input.delivery.id, input.args)
+        : reschedulePublishes(input.args);
       if (input.dieAfterCommit) process.exit(7);
       out = { result };
     }
@@ -901,4 +903,85 @@ test("ACC-publish-at-06：改期后不再显示「原定…」，撤销恢复原
   run({ requestId: nextId(), items: moved.undo });
   assert.deepEqual([row(a).scheduled_at, row(a).requested_at, row(a).time_source], [at, at - HOUR, "delivery"]);
   assert.equal(shown(a).originalAt, at - HOUR);
+});
+
+test("ACC-publish-at-15/16: receipt bounds, pending-only states and atomic conflicts", async (t) => {
+  const { describeDeliveryReschedule, rescheduleDeliveryPublishes } = await import("../src/reschedule.mjs");
+  const accountId = "account-a";
+  const id = "dl_aabbccddeeff";
+  const now = Date.now();
+  const at = now + DAY;
+  const g = newGroup();
+  const work = newWork(["待确认", "已确认", "发布中", "已发布", "已取消", "已删除", "后来新增", "重建"]);
+  const ids = work.cuts.map((_, cut) => draft(g, work, "bilibili", at + cut * HOUR, { cut, approve: false }));
+  const [pending, queued, running, published, canceled, deleted, added, rebuilt] = ids;
+  const elsewhere = draft(g, newWork(), "bilibili", at + HOUR, { approve: false });
+  for (const publishId of [queued, running, published]) core.transitionPublish(publishId, "queued");
+  for (const publishId of [running, published]) core.transitionPublish(publishId, "auto_running");
+  core.transitionPublish(published, "published");
+  core.transitionPublish(canceled, "canceled");
+  const { version } = store.deletePublish({ publishId: deleted });
+  store.deletePublish({ publishId: deleted, version });
+  const entry = (publishId) => ({ publishId });
+  store.setRelayDelivery(`${accountId}.${id}`, { state: "ingested", workId: work.workId, summary: {
+    drafts: [entry(pending), entry(queued)], created: [entry(running), entry(published)],
+    updated: [entry(canceled), entry(deleted)], kept: [entry(elsewhere)],
+  } });
+  store.setRelayDelivery(`${accountId}.dl_112233445566`, { state: "ingested", workId: work.workId, reaccepted: true, summary: { drafts: [entry(rebuilt)] } });
+  const view = () => describeDeliveryReschedule(accountId, id, now);
+  assert.throws(() => describeDeliveryReschedule("other-account", id, now), { code: "E_NOT_FOUND" });
+  assert.throws(() => describeDeliveryReschedule(accountId, "dl_112233445566", now), { code: "E_NOT_FOUND" });
+  assert.deepEqual(new Set(view().map((row) => row.publishId)), new Set(ids.slice(0, 6)));
+  const byId = new Map(view().map((row) => [row.publishId, row]));
+  assert.match(byId.get(queued).reason, /到发布机上改/);
+  assert.match(byId.get(deleted).reason, /删除/);
+  const item = (publishId, to = at + 9 * HOUR) => {
+    const { at, state, rev } = byId.get(publishId) ?? byId.get(pending);
+    return { publishId, at, state, rev, to: new Date(to).toISOString() };
+  };
+  const write = (list, extra = {}) => rescheduleDeliveryPublishes(accountId, id, { requestId: nextId(), items: list, ...extra }, now);
+  for (const locked of [queued, running, published, canceled, deleted]) {
+    assert.equal(byId.get(locked).reschedulable, false);
+    assert.throws(() => write([item(pending), item(locked)]), (err) => err.conflicts?.[0].publishId === locked);
+    assert.equal(store.getPublish(pending).scheduled_at, at);
+  }
+  for (const foreign of [added, rebuilt, elsewhere]) assert.throws(() => write([item(foreign)]), { code: "E_NOT_FOUND" });
+  assert.throws(() => rescheduleDeliveryPublishes("other-account", id, { requestId: nextId(), items: [item(pending)] }, now), { code: "E_NOT_FOUND" });
+  assert.throws(() => write([item(pending)], { hours: 1 }), { code: "E_BAD_REQUEST" });
+  assert.throws(() => write([{ ...item(pending), undoOf: "anything" }]), { code: "E_BAD_REQUEST" });
+  assert.throws(() => write([{ ...item(pending), to: "2032-02-30T20:00+08:00" }]), { code: "E_BAD_REQUEST" });
+  assert.throws(() => write([{ ...item(pending), to: "2032-02-29T20:00" }]), { code: "E_BAD_REQUEST" });
+  assert.throws(() => write([item(pending, now - 1)]), (err) => err.code === "E_TIME_PAST" && err.suggestion?.length === 1);
+  enforceTenMinuteGap(t);
+  const taken = at + 10 * HOUR;
+  occupy(g, "bilibili", taken);
+  assert.throws(() => write([item(pending, taken + MIN)]), (err) => err.code === "plan_min_gap" && err.suggestion?.length === 1);
+  assert.equal(store.getPublish(pending).scheduled_at, at);
+  const initial = item(pending);
+  const saved = write([initial]);
+  assert.equal(saved.saved, true);
+  assert.equal(store.getPublish(pending).state, "pending_confirm");
+  assert.throws(() => write([initial]), { code: "E_STALE" });
+});
+
+test("ACC-publish-at-16: racing the delivery and calendar writers saves only one choice", async () => {
+  const { describeDeliveryReschedule } = await import("../src/reschedule.mjs");
+  const g = newGroup();
+  const work = newWork();
+  const at = Date.now() + DAY;
+  const publishId = draft(g, work, "bilibili", at, { approve: false });
+  const delivery = { accountId: "race-account", id: "dl_13572468abcd" };
+  store.setRelayDelivery(`${delivery.accountId}.${delivery.id}`, {
+    state: "ingested", workId: work.workId, summary: { drafts: [{ publishId }] },
+  });
+  const [{ state, rev }] = describeDeliveryReschedule(delivery.accountId, delivery.id);
+  const seen = { publishId, at, state, rev };
+  const done = await together(
+    { delivery, args: { requestId: nextId(), items: [{ ...seen, to: new Date(at + HOUR).toISOString() }] } },
+    { args: { requestId: nextId(), items: [{ ...seen, to: at + 2 * HOUR }] } },
+  );
+  assert.equal(done.filter(({ result }) => result?.saved).length, 1);
+  assert.equal(done.filter(({ code }) => code === "E_STALE").length, 1);
+  assert.equal(store.getPublish(publishId).scheduled_at, done.find(({ result }) => result)?.result.moved[0].to);
+  assert.equal(store.getPublish(publishId).state, "pending_confirm");
 });

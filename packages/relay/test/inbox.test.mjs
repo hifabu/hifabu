@@ -380,3 +380,45 @@ test("ACC-direct-01 fragmented headers are subject to a whole-header deadline", 
   const [reply] = await once(socket, "data");
   assert.match(reply.toString(), /^HTTP\/1\.1 408 /);
 });
+
+test("ACC-publish-at-17: reschedule is push-only and the signed digest covers the raw body bytes", async (t) => {
+  const drafts = [{ publishId: "fixture-draft", at: 1 }];
+  const writes = [];
+  const f = await fixture(t, { inbox: {
+    deviceId: DEVICE, getKeys: () => CURRENT, preventSleep: () => () => {},
+    readSchedule: () => ({ drafts }),
+    writeSchedule: (id, body) => { writes.push({ id, body }); return { saved: true }; },
+  } });
+  const path = "/v1/deliveries/dl_123456789abc/reschedule";
+  assert.deepEqual(await (await f.send("GET", path)).json(), { drafts });
+  assert.ok((await (await f.send("GET", "/v1/ping")).json()).features.includes("direct-delivery-reschedule"));
+  assert.equal((await f.send("GET", path, { authorization: null })).status, 401);
+  const raw = Buffer.from('{ "requestId" : "fixture", "items" : [] }\n');
+  const hash = sha(raw);
+  const signed = path + "?sha256=" + hash;
+  for (const method of ["GET", "POST"]) {
+    assert.equal((await f.send(method, signed, { authorization: `Bearer ${f.relay.inboxPullToken}` })).status, 401);
+    assert.equal((await f.send(method, signed, { authorization: "Bearer legacy-push" })).status, 401);
+  }
+  for (const [target, body] of [
+    [path, raw],
+    [signed + "&sha256=" + hash, raw],
+    [signed, Buffer.from(JSON.stringify(JSON.parse(raw)))],
+  ]) {
+    const response = await f.send("POST", target, { body });
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).error, "body_digest_mismatch");
+  }
+  const tampered = await f.send("POST", signed, { body: raw, authorization: f.sign("POST", path) });
+  assert.equal(tampered.status, 401);
+  assert.deepEqual(writes, []);
+  assert.equal((await f.send("POST", signed, { body: raw })).status, 200);
+  assert.deepEqual(writes, [{ id: "dl_123456789abc", body: { requestId: "fixture", items: [] } }]);
+
+  const relay = await fixture(t, { inbox: undefined, allowLegacyTokens: true });
+  for (const token of ["legacy-push", "legacy-pull"]) {
+    assert.equal((await relay.send("GET", path, { authorization: `Bearer ${token}` })).status, 404);
+    assert.equal((await relay.send("POST", signed, { authorization: `Bearer ${token}`, body: raw })).status, 404);
+  }
+  assert.equal(writes.length, 1);
+});

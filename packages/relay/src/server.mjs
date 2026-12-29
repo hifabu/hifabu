@@ -32,7 +32,8 @@ import { createMachineTokenVerifier, machineTokenTtlMs } from "../../cloud/src/m
 import { createRelayControlVerifier, relayAccountId as ACCOUNT_ID } from "../../cloud/src/relay-control.mjs";
 import { CUT_COVERS, CUT_TARGETS, DELIVERY_FEATURES, TIKTOK_API_VIDEO, isVersionedDelivery, supportedDeliveryFeatures, usesCutCovers, usesCutTargets, usesTikTokApiVideo, validateDeliveryEnvelope } from "./delivery-v1.mjs";
 import { projectGroupSnapshot } from "./group-snapshot.mjs";
-import { createInbox, INBOX_RETENTION_MS } from "./inbox.mjs";
+import { checkInboxBodyDigest, createInbox, INBOX_RETENTION_MS } from "./inbox.mjs";
+import { DIRECT_RESCHEDULE } from "./client.mjs";
 import { MIN_FREE_BYTES, RETENTION_MS } from "./status.mjs";
 
 export { MIN_FREE_BYTES, RETENTION_MS };
@@ -349,7 +350,7 @@ export function createRelayServer({
     return send(res, 507, { error: "disk_low", message });
   };
 
-  async function readJson(req, res) {
+  async function readJson(req, res, verifyBody) {
     beginBody(req, res);
     const chunks = [];
     let n = 0;
@@ -358,8 +359,10 @@ export function createRelayServer({
       if (n > MAX_JSON) throw Object.assign(new Error("请求体太大"), { status: 413 });
       chunks.push(c);
     }
+    const bytes = Buffer.concat(chunks);
+    verifyBody?.(bytes);
     try {
-      return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+      return JSON.parse(bytes.toString("utf8") || "{}");
     } catch {
       throw Object.assign(new Error("请求体不是合法的 JSON"), { status: 400 });
     }
@@ -644,6 +647,14 @@ export function createRelayServer({
       const result = inbox.authenticate(req, url);
       if (result.reply) return send(res, result.status, result.reply);
       const deny = () => send(res, 401, inbox.deny());
+      const reschedule = /^\/v1\/deliveries\/([^/]+)\/reschedule$/.exec(url.pathname);
+      if (reschedule) {
+        if (!inboxOptions.readSchedule || !inboxOptions.writeSchedule) return send(res, 404, { error: "not_found" });
+        if (result.role !== "push") return deny();
+        const [, id] = reschedule;
+        if (!DELIVERY_ID.test(id)) return send(res, 404, { error: "not_found", message: "没有这期投递" });
+        return handleReschedule(req, res, url, id);
+      }
       return handleDelivery(req, res, url, { role: result.role, deviceId: inbox.deviceId, storage: legacy }, deny);
     }
     const controlId = /^\/v1\/control\/accounts\/([^/]+)$/.exec(url.pathname)?.[1];
@@ -668,6 +679,25 @@ export function createRelayServer({
       const active = activeAccounts.get(accountId) - 1;
       if (active) activeAccounts.set(accountId, active);
       else activeAccounts.delete(accountId);
+    }
+  }
+
+  async function handleReschedule(req, res, url, id) {
+    if (!["GET", "POST"].includes(req.method)) return send(res, 405, { error: "bad_request", message: "改期只接受查询和保存" });
+    if ([...url.searchParams.keys()].some((key) => req.method !== "POST" || key !== "sha256")) {
+      return send(res, 400, { error: "bad_request", message: "改期不接受额外的查询参数" });
+    }
+    try {
+      if (req.method === "GET") return send(res, 200, inboxOptions.readSchedule(id));
+      const body = await readJson(req, res, (bytes) => checkInboxBodyDigest(url, bytes));
+      return send(res, 200, inboxOptions.writeSchedule(id, body));
+    } catch (err) {
+      const { code, message, conflicts, suggestion, suggestedAt } = err;
+      const status = err.status ?? ({
+        E_NOT_FOUND: 404, E_BAD_REQUEST: 400, E_REQUEST_REUSED: 409, publish_busy: 503,
+      })[code] ?? (conflicts ? 409 : null);
+      if (!status) throw err;
+      return send(res, status, { error: code ?? "bad_request", message, conflicts, suggestion, suggestedAt });
     }
   }
 
@@ -721,7 +751,8 @@ export function createRelayServer({
     if (kind === "ping" && m === "GET") {
       const details = url.searchParams.get("details") === "1";
       const { accepts, features = [], groupSnapshot: _private, ...activity } = readActivity();
-      const available = inbox ? [...DELIVERY_FEATURES, "direct-inbox"] : DELIVERY_FEATURES;
+      const available = inbox ? [...DELIVERY_FEATURES, "direct-inbox",
+        ...(inboxOptions.readSchedule && inboxOptions.writeSchedule ? [DIRECT_RESCHEDULE] : [])] : DELIVERY_FEATURES;
       return send(res, 200, { ok: true, role, relay: { features: ["group-snapshot", ...available] },
         features: inbox ? available : features, ...(accepts ? { accepts } : {}),
         ...(details ? { ...activity, freeBytes: free(), minFreeBytes } : {}) });

@@ -1,5 +1,8 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { basename, dirname, resolve as resolvePath } from "node:path";
+import { randomUUID } from "node:crypto";
+import { closeSync, existsSync, fstatSync, futimesSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
+import { setTimeout as wait } from "node:timers/promises";
+import { isWindowsFileBusy, retryFileSync } from "./atomic-file.mjs";
+import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { hashFile, uniqueBlobs, newDeliveryId, ping, pushDelivery, listDeliveryStatus, getDeliveryStatus, relayConnectionKey, assertPublisherAccepts, getBlobStatus, getGroupSnapshot, deliveryTargetGroup, checkCutTargets, checkDeliveryFeatures } from "../../relay/src/client.mjs";
 import { BASELINE_TRANSFER, deliveryProgress, deliveryStatusView, formatBytes, formatDuration, transferSeconds, MIN_FREE_BYTES, RETENTION_MS } from "../../relay/src/status.mjs";
 import { COPY_OVERLIMIT, COVER_RATIOS, DELIVERY_V1, PUBLISH_TIMES, REDELIVERY_TIMES, TIKTOK_API_VIDEO, assertCutPlatforms, deliveryCopy, deliveryFiles, deliverySchema, isVersionedDelivery, usesCutCovers, usesCutTargets, usesPublishTimes, validateDeliveryV1 } from "../../relay/src/delivery-v1.mjs";
@@ -7,6 +10,127 @@ import { BUILTIN_COVER_SLOTS, COVER_SPECS, changedPublishedFields, checkWorkPlan
 import { copyBlockers } from "./blockers.mjs";
 import { selectCovers } from "./cover-selection.mjs";
 import { readCoverDimensions } from "./cover-dimensions.mjs";
+
+// 制作机的上传、暂存、更新与改期使用同一套跨进程文件锁。
+const leaseMs = 60_000;
+
+export function statIfPresent(path) {
+  return statSync(path, { throwIfNoEntry: false });
+}
+
+function sameFile(a, b) {
+  return !!a && !!b && a.dev === b.dev && a.ino === b.ino;
+}
+
+export function pidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    if (err.code === "ESRCH") return false;
+    if (err.code === "EPERM") return true;
+    throw err;
+  }
+}
+
+export function readLock(path) {
+  return retryFileSync(() => readLockOnce(path));
+}
+
+function readLockOnce(path) {
+  let fd;
+  try {
+    fd = openSync(path, "r");
+    const stat = fstatSync(fd);
+    const pid = Number(readFileSync(fd, "utf8").trim());
+    return { stat, pid, live: Date.now() - stat.mtimeMs < (pid ? leaseMs : 500) && (!pid || pidAlive(pid)) };
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
+    return {};
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function removeLock(path, expected, { stale = false } = {}) {
+  // Serialize removals so a second reaper cannot unlink a replacement lock.
+  // Publish a nonempty guard directory atomically. Only its unique marker can
+  // be removed on recovery, and rmdir cannot remove a replacement guard.
+  const guard = path + ".remove";
+  const marker = process.pid + "-" + randomUUID();
+  const candidate = guard + "." + marker;
+  mkdirSync(candidate, { mode: 0o700 });
+  function clearGuard(owner) {
+    rmSync(join(guard, owner), { force: true });
+    try {
+      rmdirSync(guard);
+    } catch (err) {
+      if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(err.code)) throw err;
+    }
+  }
+  try {
+    writeFileSync(join(candidate, marker), "", { mode: 0o600, flag: "wx" });
+    try {
+      renameSync(candidate, guard);
+    } catch (err) {
+      if (!["ENOTEMPTY", "EEXIST"].includes(err.code) &&
+          !(isWindowsFileBusy(err) && statIfPresent(guard)?.isDirectory())) throw err;
+      try {
+        for (const owner of readdirSync(guard)) {
+          if (!pidAlive(Number(owner.split("-")[0]))) clearGuard(owner);
+        }
+      } catch (scanError) {
+        if (scanError.code !== "ENOENT") throw scanError;
+      }
+      return false;
+    }
+    try {
+      const current = readLock(path);
+      if (sameFile(expected, current.stat) && (!stale || !current.live)) rmSync(path);
+      return true;
+    } finally {
+      clearGuard(marker);
+    }
+  } finally {
+    rmSync(candidate, { recursive: true, force: true });
+  }
+}
+
+export async function acquireLock(path) {
+  for (;;) {
+    try {
+      const fd = openSync(path, "wx", 0o600);
+      try {
+        writeFileSync(fd, String(process.pid) + "\n");
+        const identity = fstatSync(fd);
+        const owns = () => sameFile(identity, statIfPresent(path));
+        return {
+          owns,
+          beat() {
+            const now = new Date();
+            futimesSync(fd, now, now);
+          },
+          async release() {
+            try {
+              while (owns() && !removeLock(path, identity)) await wait(25);
+            } finally {
+              closeSync(fd);
+            }
+          },
+        };
+      } catch (err) {
+        closeSync(fd);
+        throw err;
+      }
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+      const observed = readLock(path);
+      if (observed.live && observed.pid) return null;
+      if (observed.live || (observed.stat && !removeLock(path, observed.stat, { stale: true }))) await wait(25);
+    }
+  }
+}
 
 /** 报错的文字是给页面看的人话；命令提示放 hint，只给命令行（页面收到的错误体不带 hint）。 */
 const fail = (message, hint) => {
@@ -310,6 +434,16 @@ export function formatDelivery({ id, title, label, message, summary, publishTime
   return lines;
 }
 
+export function formatDeliveryReschedule(data) {
+  const time = (at) => at == null ? "没有时间" : new Date(at).toISOString();
+  if (data.publishers) return data.publishers.map(({ id, name }) => `${name} · ${id}`).join("\n") || "没找到可选的发布机。";
+  if (data.status === "uncertain") return data.message;
+  if (data.drafts) return data.drafts.map(({ cut, platform, account, at, reason }) =>
+    `${cut} · ${platform} · ${account} · ${time(at)}${reason ? ` · ${reason}` : ""}`).join("\n") || "这次投递没有平台稿。";
+  return [...data.moved.map(({ platform, from, to }) => `${platform} · ${time(from)} → ${time(to)}`),
+    ...(data.unchanged.length ? [`${data.unchanged.length} 条保持原时间。`] : []), data.message].join("\n");
+}
+
 function remoteDeliveryStatus(row, activity) {
   const view = deliveryStatusView(row, activity);
   return {
@@ -372,7 +506,7 @@ async function estimateTransfer(cfg, files, details) {
 }
 
 /** Shared delivery commands. The caller supplies its connection and upload state backend. */
-export function createDeliveryHandlers({ makerConnection, state, uploadQueue, directDelivery, copyAdvisories, defaultGroupOf = () => null, clientName = () => "hifabu-cli", onFailure = () => {}, onRelayDeliveryRead = () => {}, log = () => {} }) {
+export function createDeliveryHandlers({ makerConnection, state, uploadQueue, directDelivery, rescheduleDelivery, copyAdvisories, defaultGroupOf = () => null, clientName = () => "hifabu-cli", onFailure = () => {}, onRelayDeliveryRead = () => {}, log = () => {} }) {
   const uploading = new Map();
   const relayDeliveryRead = async (request) => {
     const data = await request;
@@ -711,6 +845,10 @@ export function createDeliveryHandlers({ makerConnection, state, uploadQueue, di
       }
     },
 
+    "delivery.reschedule": (args) => {
+      if (rescheduleDelivery) return rescheduleDelivery(args);
+      throw Object.assign(new Error("没有改，现在连不上发布机。"), { code: "delivery_reschedule_unavailable" });
+    },
     "delivery.list": async () => {
       const cfg = makerConnection();
       const active = uploadQueue ? uploadQueue.list(cfg) : [...uploading.values()].filter((row) => sameMaker(row, cfg));

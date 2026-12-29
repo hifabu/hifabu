@@ -1133,3 +1133,174 @@ test("ACC-win-10 ⑤: Windows directory replacement errors mean an existing reap
   assert.equal(result.projectId, "project");
   assert.equal(existsSync(guard), false);
 });
+
+test("ACC-publish-at-17/18: a direct save with a lost receipt retries the same intent, and only once confirmed is it cleared", async (t) => {
+  const directory = temp();
+  const dataDir = join(directory, "maker");
+  const stateDir = join(directory, ".local", "state", "versekit");
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  save(join(dataDir, "device.json"), { origin: "http://127.0.0.1:1", refreshToken: secret(), email: "maker@example.test",
+    role: "maker", accountId, relayEnabled: false, relayUrl: null });
+  const oldHome = process.env.HIFABU_HOME;
+  process.env.HIFABU_HOME = directory;
+  t.after(() => { if (oldHome === undefined) delete process.env.HIFABU_HOME; else process.env.HIFABU_HOME = oldHome; });
+  const core = await import("../../core/src/index.mjs");
+  const store = await import("../../core/src/store.mjs");
+  core.migrate();
+  t.after(() => core.close());
+  const team = store.addGroup({ name: group });
+  const account = store.addAccount({ platform: "bilibili", handle: "@fixture", displayName: "演示账号", groupId: team.id });
+  const asset = join(directory, "fixture.mp4");
+  writeFileSync(asset, "fixture");
+  const { id: workId } = store.upsertWork({ title: "改期作品", cuts: [{ title: "成片", versions: [{ language: "zh", asset }] }] });
+  const cutId = store.showWork(workId).cuts[0].id;
+  const at = Date.now() + 86_400_000;
+  const { id: publishId } = store.createPublish({ workId, cutId, accountId: account.id, scheduledAt: at });
+  const id = "dl_abcdefabcdef";
+  store.setRelayDelivery(`${accountId}.${id}`, { state: "ingested", workId, summary: { created: [{ publishId }] } });
+  const posted = [];
+  let dropReplies = false;
+  let dropRead = false;
+  const receiver = createPublisherInbox({
+    stateDir, identity: () => ({ accountId, deviceId, refreshAt: Infinity }), interfaces: () => ({}),
+    refresh: async () => true, snapshot, pull: async () => {}, preventSleep: () => () => {},
+    createRelay(options) {
+      const relay = createRelayServer({
+        ...options,
+      });
+      relay.server.prependListener("request", (req, res) => {
+        if (!req.url.includes("/reschedule")) return;
+        if (req.method === "POST") {
+          posted.push(req.url);
+          if (dropReplies) res.end = () => res.destroy();
+        } else if (dropRead) res.end = () => res.destroy();
+      });
+      return relay;
+    },
+  });
+  t.after(() => receiver.close());
+  const run = makerCommand(dataDir, directory, { offline: true });
+  const base = ["delivery", "reschedule", id];
+  const selected = [...base, "--publisher", deviceId];
+  const stateFile = join(dataDir, `inbox-${accountId}-reschedule.json`);
+  await assert.rejects(run(bundle, ...selected), /没有改，现在连不上发布机/);
+  assert.deepEqual(posted, []);
+  await receiver.start();
+  assert.deepEqual((await run(source, ...base)).publishers.map(({ id }) => id), [deviceId]);
+  const [draft] = (await run(bundle, ...selected)).drafts;
+  assert.deepEqual(Object.keys(draft).sort(), ["account", "at", "cut", "platform", "publishId", "reason", "reschedulable", "rev", "state", "timeSource"].sort());
+  assert.equal(draft.account, "演示账号");
+  assert.equal(draft.at, at);
+  assert.equal(draft.publishId, publishId);
+  const payload = JSON.stringify([{ publishId, at, state: draft.state, rev: draft.rev, to: new Date(at + 3600e3).toISOString() }]);
+  const write = [...selected, "--request-id", "receipt-lost", "--items", payload];
+  dropReplies = true;
+  const uncertain = await run(bundle, ...write);
+  assert.equal(uncertain.status, "uncertain");
+  assert.match(uncertain.message, /当前时间是.*这次有没有存上还不确定/);
+  assert.equal(uncertain.drafts[0].at, at + 3600e3);
+  assert.equal(posted.length, 2);
+  assert.equal(posted[0], posted[1]);
+  assert.equal(read(stateFile).length, 1);
+  await assert.rejects(run(source, ...selected, "--request-id", "new-intent", "--items", payload), /之前这批稿的改期结果还不确定/);
+  await assert.rejects(run(source, ...write.slice(0, -1), payload.replace(draft.state, "queued")), /用于另一份改期内容/);
+  assert.equal(posted.length, 2);
+  dropRead = true;
+  const unreadable = await run(source, ...write);
+  assert.equal(unreadable.message, "这次有没有存上还不确定。");
+  dropRead = dropReplies = false;
+  const original = await run(source, ...write);
+  assert.equal(original.saved, true);
+  assert.equal(original.moved[0].rev, draft.rev + 1);
+  assert.equal(store.getPublish(publishId).scheduled_at, at + 3600e3);
+  assert.equal(store.getPublish(publishId).state, "pending_confirm");
+  assert.equal(new Set(posted).size, 1);
+  assert.deepEqual(read(stateFile), []);
+  assert.equal(core.open().prepare("SELECT count(*) AS count FROM event WHERE type='schedule.moved'").get().count, 1);
+
+  await receiver.close();
+  const old = createPublisherInbox({
+    stateDir, identity: () => ({ accountId, deviceId, refreshAt: Infinity }), interfaces: () => ({}),
+    refresh: async () => true, snapshot, pull: async () => {}, preventSleep: () => () => {},
+    createRelay: (options) => createRelayServer({ ...options,
+      inbox: { ...options.inbox, readSchedule: undefined, writeSchedule: undefined } }),
+  });
+  t.after(() => old.close());
+  await old.start();
+  await assert.rejects(run(bundle, ...selected), /发布机还不支持直接改期.*系统页.*现在更新/);
+});
+
+test("ACC-publish-at-15/17: the full maker login can discover a publisher in memory, and logout discards an in-flight directory", async (t) => {
+  const { createServer } = await import("node:http");
+  const { once } = await import("node:events");
+  const { createCloudHandlers } = await import("../src/cloud.mjs");
+  const { cloudRoute } = await import("../../cloud/src/transport.mjs");
+  const directory = temp();
+  const refreshToken = secret();
+  const inboxKey = secret();
+  const receiver = createRelayServer({ dataDir: join(directory, "publisher"),
+    inbox: { deviceId, getKeys: () => ({ kid: "key", inboxKey }), preventSleep: () => () => {},
+      readSchedule: () => ({ drafts: [] }), writeSchedule: () => assert.fail("read-only test") },
+  });
+  await receiver.listen();
+  t.after(() => receiver.close());
+  receiver.setGroupSnapshot(snapshot());
+  const address = "100.64.42.1";
+  const registration = {
+    deviceId, lastSeenAt: Date.now(), groupSnapshot: snapshot(),
+    inbox: { v: 1, port: receiver.server.address().port, kid: "key", inboxKey, addresses: [address] },
+  };
+  const inboxPath = cloudRoute("device.inbox.list").path;
+  const revokePath = cloudRoute("device.revoke.self").path;
+  let delayed;
+  let requests = 0;
+  const cloudServer = createServer((req, res) => {
+    assert.equal(req.headers.authorization, "Bearer " + refreshToken);
+    if (req.url === revokePath) return res.end(JSON.stringify({ revoked: true }));
+    assert.equal(req.url, inboxPath);
+    requests++;
+    const reply = () => res.end(JSON.stringify({ publishers: [registration] }));
+    if (delayed) delayed(reply);
+    else reply();
+  });
+  cloudServer.listen(0, "127.0.0.1");
+  await once(cloudServer, "listening");
+  t.after(() => new Promise((resolve) => cloudServer.close(resolve)));
+  const origin = `http://127.0.0.1:${cloudServer.address().port}`;
+  const setup = (role, credentialsDir = directory) => {
+    mkdirSync(credentialsDir, { recursive: true, mode: 0o700 });
+    save(join(credentialsDir, "hifabu-machine.json"), { origin, accountId, refreshToken,
+      machineToken: "fixture." + Buffer.from(JSON.stringify({ sub: accountId })).toString("base64url") + ".sig",
+      expiresAt: Date.now() + 3600e3, email: "fixture@example.test", role, relayUrl: origin, relayEnabled: true });
+    return createCloudHandlers({ offline: true, log: () => {}, credentialsDir });
+  };
+  const cloud = setup("maker");
+  const cfg = cloud.relayConnection();
+  assert.equal(cfg.origin, undefined);
+  assert.equal(cfg.relayEnabled, undefined);
+  assert.equal(setup("executor", join(directory, "executor")).relayConnection().listInboxes, undefined);
+  const inbox = createMakerInbox({
+    dataDir: directory, pointerPath: join(directory, "absent"), remember: false, pidAlive: () => true,
+    saveJson: () => assert.fail("the full reschedule route must not save registrations or routes"),
+    interfaces: () => ({ fixture: [{ address }] }),
+    fetchImpl(url, init) {
+      assert.equal(new URL(url).hostname, "127.0.0.1");
+      return fetch(url, init);
+    },
+  });
+  const { createMakerReschedule } = await import("../src/maker-inbox.mjs");
+  const readSchedule = createMakerReschedule({ inbox, dataDir: directory, connection: cloud.relayConnection });
+  assert.deepEqual(await readSchedule({ id: "dl_aabbccddee00" }), { publishers: [{ id: deviceId, name }] });
+  assert.deepEqual(await readSchedule({ id: "dl_aabbccddee00", publisher: deviceId }), { drafts: [] });
+  assert.equal(requests, 2);
+  assert.ok(!existsSync(publisherCache(directory)));
+  const started = new Promise((resolve) => { delayed = resolve; });
+  const outgoing = cfg.listInboxes();
+  const reply = await started;
+  await cloud["cloud.logout"]();
+  reply();
+  assert.deepEqual(await outgoing, []);
+  assert.deepEqual(await cfg.listInboxes(), []);
+  assert.equal(requests, 3);
+});

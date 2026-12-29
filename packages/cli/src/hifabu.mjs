@@ -15,11 +15,12 @@ import { randomUUID } from "node:crypto";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { paths, migrate, getMeta, isInitialised, emit, retireBilibiliCaptionFollowups, cancelQueuedXiaohongshuCollections } from "../../core/src/index.mjs";
-import { COMMANDS, findCommand } from "../../core/src/commands.mjs";
+import { COMMANDS, findCommand, parseArgs } from "../../core/src/commands.mjs";
 import { loadAdapters, buildHandlers, checkAccount, notifyLogin } from "../../core/src/adapters.mjs";
 import { createCoreHandlers, isLocalRelay, qrLoginCapability } from "../../core/src/handlers.mjs";
 import { createPublisherInbox } from "../../core/src/publisher-inbox.mjs";
-import { DIRECT_TRANSFER_SETUP, formatDelivery, formatWorkPush } from "../../core/src/maker-handlers.mjs";
+import { acquireLock, pidAlive, DIRECT_TRANSFER_SETUP, formatDelivery, formatDeliveryReschedule, formatWorkPush } from "../../core/src/maker-handlers.mjs";
+import { createMakerInbox, createMakerReschedule } from "./maker-inbox.mjs";
 import { formatFeedback } from "../../core/src/stats-feedback.mjs";
 import { daemonSocketAddress, offlineError, probeDaemonSocket, readDaemonReady, startDaemon } from "../../core/src/daemon.mjs";
 import { platformLabel as rescheduleLabel } from "../../core/src/reschedule.mjs";
@@ -61,6 +62,7 @@ VALUE_FLAGS.add("--metric");
 VALUE_FLAGS.add("--items");
 VALUE_FLAGS.add("--hours");
 VALUE_FLAGS.add("--request-id");
+VALUE_FLAGS.add("--publisher");
 VALUE_FLAGS.add("--time-zone");
 VALUE_FLAGS.add("--seen"); // 确认发布的核对标记，只有完整版用，不进制作机插件
 VALUE_FLAGS.add("--confirm"); // publish delete / work delete 的清单版本
@@ -402,7 +404,7 @@ async function bindXhsIdentity(accountId, tab, log = () => {}, active = () => tr
   return r;
 }
 
-function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox, offline, publisherStatsAccess }) {
+function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox, rescheduleDelivery, offline, publisherStatsAccess }) {
   const core = createCoreHandlers({
     adapters,
     log,
@@ -412,6 +414,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
     uploadQueue,
     machineRelay,
     inbox,
+    rescheduleDelivery,
     offline,
     samples: { access: publisherStatsAccess },
   });
@@ -1248,7 +1251,14 @@ async function cmdServe() {
       emit({ type: "delivery.failed", severity: "warn", payload: { id, errorCode, message: reason, nextStep }, dedupeKey: `delivery:${id}:failed` });
     },
   });
-  const handlers = daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox: () => inbox, offline, publisherStatsAccess });
+  const makerData = join(paths().root, ".local", "state", "hifabu", "maker");
+  const makerInbox = createMakerInbox({
+    dataDir: makerData, pointerPath: join(paths().state, "inbox.json"), offline, remember: false, pidAlive,
+  });
+  const rescheduleDelivery = createMakerReschedule({ inbox: makerInbox, dataDir: makerData, connection: machineRelay, acquireLock, log });
+  const handlers = daemonHandlers(adapters, log, {
+    cloud, machineRelay, uploadQueue, inbox: () => inbox, rescheduleDelivery, offline, publisherStatsAccess,
+  });
   if (!offline) {
     inbox = createPublisherInbox({
       stateDir: paths().state, identity: publisherIdentity, refresh: refreshPublisherInbox,
@@ -1974,6 +1984,22 @@ function printDelivery(row, { showCuts = false } = {}) {
 
 async function cmdDelivery() {
   const sub = pos[1] ?? "list";
+  if (sub === "reschedule") {
+    const command = findCommand("delivery.reschedule");
+    const allowed = new Set(["--publisher", "--request-id", "--items", "--human", "--json", "--offline"]);
+    if (pos.length !== 3 || Object.keys(flags).some((flag) => !allowed.has(flag)) ||
+        ["--publisher", "--request-id", "--items"].some((flag) => Object.hasOwn(flags, flag) && !val(flag))) {
+      throw new Error(command.cli.usage);
+    }
+    const raw = val("--items");
+    const data = await send(command.name, parseArgs(command, {
+      id: pos[2], publisher: val("--publisher"), requestId: val("--request-id"),
+      items: raw ? JSON.parse(existsSync(raw) ? readFileSync(raw, "utf8") : raw) : undefined,
+    }));
+    if (human) console.log(formatDeliveryReschedule(data));
+    else out(data);
+    return;
+  }
   if (sub === "list") {
     const data = await send("delivery.list");
     if (!human) return out(data);
@@ -3003,6 +3029,7 @@ function usage() {
       `  ${findCommand("work.delete").cli.usage}`,
       "  hifabu work push <清单.json> [--group <组名>] [--dry-run]   制作机：校验预览或把成片交给发布机",
       "  hifabu delivery list | show <投递号>                       查看交付进度和发布机回报",
+      `  ${findCommand("delivery.reschedule").cli.usage}`,
       "  hifabu relay serve [--port 8790] [--data <目录>]            云端中转（只存文件和投递清单；只监听 127.0.0.1，HTTPS 由反代提供）",
       "  hifabu relay connect <地址> --token <token> [--push] [--group <默认组名>]   连接中转并记住默认账号组",
       "  hifabu relay status | pull | token push|pull                中转连接状态 / 立刻拉一轮 / 在云端取 token",

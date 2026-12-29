@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import {
   setupRelay, cleanupRelay, connectRelay,
-  ROOT, MAKER, PUBLISHER, core, as, store, createDeliveryHandlers,
+  ROOT, MAKER, PUBLISHER, core, as, store, createDeliveryHandlers, adapters,
   formatDelivery, formatWorkPush, updateConfig, createRelayServer, listDeliveries, pushDelivery, reportState, deliveryFiles,
   PUSH, PULL, maker, publisher, url, relaySpace,
   manifestFile, cloudBlobs, cloudDeliveries, multiCutDelivery, deliver,
@@ -515,4 +515,53 @@ test("ACC-publish-at-12: a failing receipt write rolls back time, order and revi
   } finally {
     core.open().exec("DROP TRIGGER reject_schedule_receipt");
   }
+});
+
+test("ACC-publish-at-16/17: old relay receipt locates a draft and same-time intent survives redelivery", async (t) => {
+  await connectRelay();
+  const now = Date.parse("2032-08-01T10:00:00Z");
+  t.mock.method(Date, "now", () => now);
+  as(PUBLISHER);
+  const accountId = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+  const scoped = (await import("../src/handlers.mjs")).createCoreHandlers({
+    machineRelay: () => ({ url, role: "executor", token: PULL, accountId }), offline: true, adapters,
+  });
+  const { describeDeliveryReschedule, rescheduleDeliveryPublishes } = await import("../src/reschedule.mjs");
+  const group = store.addGroup({ name: "原投递改期组" });
+  store.addAccount({ platform: "bilibili", handle: "@scope-time", displayName: "演示账号", groupId: group.id });
+  await scoped["relay.pull"]();
+  const target = new Date(now + 3600e3).toISOString();
+  const deliverSequence = async (sequence, titles, to) => {
+    const doc = multiCutDelivery("test/delivery-schedule", group.name, titles);
+    doc.deliveryOrder = { source: "b".repeat(32), sequence };
+    for (const cut of doc.cuts) cut.platforms = ["bilibili"];
+    doc.cuts[0].publish_at = { bilibili: to };
+    const files = deliveryFiles(doc).map((f) => ({ ...f, path: join(ROOT, "src", f.name) }));
+    const { id } = await pushDelivery({ url, token: PUSH, group: group.name, manifest: doc, files });
+    assert.deepEqual((await scoped["relay.pull"]()).ingested, [id]);
+    return id;
+  };
+  const original = await deliverSequence(2, ["首支"], target);
+  const [before] = describeDeliveryReschedule(accountId, original, now);
+  assert.ok(before, JSON.stringify(store.getRelayDelivery(`${accountId}.${original}`)));
+  assert.equal(before.timeSource, "delivery");
+  const { publishId, at, state, rev } = before;
+  const body = { requestId: "same-time", items: [{ publishId, at, state, rev, to: target }] };
+  const result = rescheduleDeliveryPublishes(accountId, original, body, now);
+  assert.deepEqual(result.moved.map(({ from, to, timeSource, rev, state }) => [from, to, timeSource, rev, state]),
+    [[at, at, "user", rev + 1, "pending_confirm"]]);
+  assert.equal(store.getPublish(publishId).requested_at, null);
+
+  await deliverSequence(1, ["首支"], new Date(at + 3600e3).toISOString());
+  const newer = await deliverSequence(3, ["首支", "后来新增"], new Date(at + 7200e3).toISOString());
+  assert.equal(store.getPublish(publishId).scheduled_at, at);
+  assert.equal(store.getPublish(publishId).time_source, "user");
+  assert.deepEqual(rescheduleDeliveryPublishes(accountId, original, body, now), result);
+  assert.throws(() => rescheduleDeliveryPublishes(accountId, newer, body, now), { code: "E_REQUEST_REUSED" });
+  const [later] = describeDeliveryReschedule(accountId, newer, now).filter((row) => row.cut === "后来新增");
+  assert.ok(later);
+  assert.deepEqual(describeDeliveryReschedule(accountId, original, now).map((row) => row.publishId), [publishId]);
+  assert.throws(() => rescheduleDeliveryPublishes(accountId, original, {
+    requestId: "later", items: [{ publishId: later.publishId, at: later.at, state: later.state, rev: later.rev, to: target }],
+  }, now), { code: "E_NOT_FOUND" });
 });

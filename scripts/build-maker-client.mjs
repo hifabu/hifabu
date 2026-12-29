@@ -8,6 +8,11 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const entry = "packages/cli/src/maker.mjs";
 const lazyModules = [
   {
+    entry: "packages/cli/src/maker-inbox.mjs",
+    file: "lib/maker-inbox.mjs",
+    shared: [],
+  },
+  {
     entry: "packages/cli/src/maker-delivery-order.mjs",
     file: "lib/delivery-order.mjs",
     factory: "createDeliveryOrder",
@@ -130,17 +135,17 @@ function link(entryFile, lazy) {
     const declaration = isEntry ? "await (async () => {" : `modules[${JSON.stringify(file)}] = (() => {`;
     const content = body.join("\n");
     const output = `// ${file}\n${declaration}\n${content}\n${isEntry ? "" : `  return { ${exports.join(", ")} };\n`}})();`;
-    modules.set(file, { output, digest: sha256(input) });
+    modules.set(file, { output, exports, digest: sha256(input) });
   }
   visit(entryFile);
   const imports = [...builtins].map(([name, binding]) => `import * as ${binding} from ${JSON.stringify(name)};`);
   const outputs = [...modules.values()].map(({ output }) => output);
   const moduleBody = ["const modules = Object.create(null);", ...outputs];
-  const sections = lazy
+  const sections = lazy?.factory
     ? [`export function ${lazy.factory}(options, shared) {`,
       ...moduleBody.map((section) => section.split("\n").map((line) => line ? "  " + line : line).join("\n")),
       `  return modules[${JSON.stringify(entryFile)}].${lazy.factory}(options);\n}`]
-    : moduleBody;
+    : [...moduleBody, ...(lazy ? [`export const { ${modules.get(entryFile).exports.join(", ")} } = modules[${JSON.stringify(entryFile)}];`] : [])];
   const body = [...imports, ...sections].join("\n\n") + "\n";
   return { body, inputHashes: new Map([...modules].map(([file, { digest }]) => [file, digest])) };
 }

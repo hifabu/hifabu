@@ -69,7 +69,9 @@ async function request({ url, token, method = "GET", path, body, headers = {}, d
       signal,
     });
   } catch (err) {
-    throw new RelayError(`连不上 Hifabu（${err.cause?.code ?? err.message}）`, { code: "unreachable", retryable: true });
+    const failure = new RelayError(`连不上 Hifabu（${err.cause?.code ?? err.message}）`, { code: "unreachable", retryable: true });
+    if (["ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH"].includes(err.cause?.code)) failure.notSent = true;
+    throw failure;
   }
   return res;
 }
@@ -124,6 +126,20 @@ function checkUploadSource(file, size) {
 export async function ping({ url, token, details = false, signal }) {
   const res = await request({ url, token, path: details ? "/v1/ping?details=1" : "/v1/ping", signal: pushSignal(signal) });
   if (!res.ok) throw await failOf(res, "连接 Hifabu 失败");
+  return pushReply(res);
+}
+
+export const DIRECT_RESCHEDULE = "direct-delivery-reschedule";
+
+export async function requestDeliverySchedule({ url, token, signal }, id, update) {
+  if (typeof token !== "function" || !/^dl_[0-9a-f]{12,32}$/.test(id)) {
+    throw new RelayError("改期需要直连发布机和有效的投递号", { code: "bad_request" });
+  }
+  const body = update === undefined ? undefined : JSON.stringify(update);
+  const route = `/v1/deliveries/${id}/reschedule`;
+  const path = body === undefined ? route : `${route}?sha256=${createHash("sha256").update(body).digest("hex")}`;
+  const res = await request({ url, token, path, method: body === undefined ? "GET" : "POST", body, signal: pushSignal(signal) });
+  if (!res.ok) throw await failOf(res, "发布机无法处理改期");
   return pushReply(res);
 }
 

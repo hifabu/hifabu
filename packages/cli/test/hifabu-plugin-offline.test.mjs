@@ -329,10 +329,20 @@ test("ACC-plugin-v2-01: runtime surface and on-demand skill references", { timeo
   const [description, trigger] = ["description", "when_to_use"].map((key) => contents.match(new RegExp("^" + key + ": (.+)$", "m"))[1]);
   assert.ok(description.length + trigger.length <= 1536);
   assert.match(contents, /^allowed-tools: Bash\(hifabu \*\) Read Glob Grep$/m);
-  for (const doc of ["project-setup", "copy", "status", "errors", "setup"]) {
+  for (const doc of ["project-setup", "copy", "status", "errors", "setup", "reschedule"]) {
     assert.ok(contents.includes(`references/${doc}.md`));
     assert.ok(statSync(join(plugin, refs, doc + ".md")).size);
   }
+});
+
+test("ACC-publish-at-19: the installed instructions gate changes on a second turn", () => {
+  const procedure = readFileSync(join(plugin, refs, "reschedule.md"), "utf8");
+  assert.match(procedure, /当前时间、新时间和时区/);
+  assert.match(procedure, /同一句话里给全信息也先列出来/);
+  assert.match(procedure, /只改其余几条/);
+  assert.match(procedure, /没有同意就不写/);
+  assert.match(procedure, /同意后.*--items/);
+  assert.match(procedure, /还要在 Hifabu 里确认才会发/);
 });
 
 test("ACC-plugin-flow-11 and ACC-direct-04/09: skill documents direct delivery and cross-chat status", { timeout: 30_000 }, () => {
@@ -1150,6 +1160,72 @@ test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery 
   assert.deepEqual(timedDelivery.manifest.cuts.map(({ publish_at }) => publish_at), timed.cuts.map(({ publish_at }) => publish_at));
   assert.equal(readFileSync(convention, "utf8"), beforeSchedule);
   t.diagnostic("ACC-publish-at-11: declined times never stage a manifest; approved times reach the receiver without rewriting the project.");
+
+  const { createRelayServer } = await import("../../relay/src/server.mjs");
+  const credential = JSON.parse(readFileSync(transport.credentialPath, "utf8"));
+  const inboxKey = randomBytes(32).toString("base64url");
+  const deviceId = "fixture-reschedule-publisher";
+  const requests = [];
+  const cut = "中文横屏";
+  const currentAt = Date.parse("2032-08-01T11:00:00+08:00");
+  const draft = { publishId: "fixture-bili", cut, platform: "bilibili", account: "演示甲", at: currentAt,
+    timeSource: "delivery", state: "pending_confirm", rev: 1, reschedulable: true, reason: null };
+  const blocked = { ...draft, publishId: "fixture-youtube", platform: "youtube", account: "演示乙",
+    state: "queued", reschedulable: false, reason: "已经确认了，请到发布机上改时间" };
+  let drafts = [draft];
+  const direct = createRelayServer({ dataDir: join(dir, "reschedule-inbox"),
+    inbox: { deviceId, getKeys: () => ({ kid: "fixture", inboxKey }), preventSleep: () => () => {},
+      readSchedule(id) {
+        assert.equal(id, timedDelivery.id);
+        return { drafts };
+      },
+      writeSchedule(id, body) {
+        assert.equal(id, timedDelivery.id);
+        requests.push(body);
+        const { publishId, at, state, rev, to } = body.items[0];
+        assert.deepEqual([publishId, at, state, rev], [draft.publishId, draft.at, draft.state, draft.rev]);
+        return { requestId: body.requestId, saved: true, moved: [{ publishId, from: at, to: Date.parse(to) }], unchanged: [] };
+      },
+    } });
+  defer(() => direct.close());
+  await direct.listen();
+  const stateDir = join(dir, "schedule-home", ".local", "state", "versekit");
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(join(stateDir, "inbox.json"), pretty({
+    v: 1, accountId: credential.accountId, deviceId, kid: "fixture", inboxKey,
+    port: direct.server.address().port, pid: process.pid,
+  }), { mode: 0o600 });
+  const rescheduleEnv = { ...main.env, HIFABU_HOME: join(dir, "schedule-home") };
+  const readTimes = bash("delivery", "reschedule", timedDelivery.id, "--publisher", deviceId);
+  const to = "2032-08-01T20:00:00+08:00";
+  const { publishId, at: seenAt, state, rev } = draft;
+  const items = [{ publishId, at: seenAt, state, rev, to }];
+  for (const [answer, partial, shouldWrite] of [
+    ["先别改。", false, false],
+    ["同意，按这些时间改。", false, true],
+    ["同意，只改 B 站这条。", true, true],
+  ]) {
+    drafts = partial ? [draft, blocked] : [draft];
+    const before = requests.length;
+    const ask = ({ messages }) => {
+      assert.match(JSON.stringify(messages), /没有同意就不写/);
+      assert.match(JSON.stringify(messages), /fixture-bili/);
+      assert.equal(requests.length, before);
+      return `${cut} · B站 · 演示甲 · 11:00 → 20:00 +08:00\n${partial ? "YouTube · 演示乙 · 已经确认，请到发布机上改。\n只改 B 站这条吗？" : "按这个时间改吗？"}`;
+    };
+    const save = bash("delivery", "reschedule", timedDelivery.id, "--publisher", deviceId,
+      "--request-id", `fixture-${partial ? "partial" : "approved"}`, "--items", quote(JSON.stringify(items)));
+    const trace = await conversation("把刚才交的中文横屏 B 站稿改到 2032 年 8 月 1 日北京时间 20:00。", [
+      skill, readRef("reschedule"), readTimes, ask,
+      ...(shouldWrite ? [save, "中文横屏 B 站改到 20:00 +08:00，还要在 Hifabu 里确认才会发。"] : ["等你确认后再改。"]),
+    ], { answers: [answer], env: rescheduleEnv });
+    assert.equal(observed(trace, /--items/), shouldWrite);
+    assert.equal(observed(trace, /project prepare|work push/), false);
+    assert.match(trace.turns[0], /B站.*演示甲.*11:00.*20:00.*\+08:00/);
+    if (partial) assert.match(trace.turns[0], /YouTube.*已经确认[\s\S]*只改/);
+    assert.deepEqual(requests.slice(before).map((body) => body.items), shouldWrite ? [items] : []);
+  }
+  t.diagnostic("ACC-publish-at-19: no write on refusal, confirmed rows only after consent, and explicit consent for the partial batch.");
 
   const logout = await conversation("退出 Hifabu", [skill, readRef("setup"), bash("cloud", "logout"), "已退出 Hifabu。"]);
   assert.ok(observed(logout, /cloud logout/));

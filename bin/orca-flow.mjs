@@ -546,7 +546,9 @@ export function lastJson(text) {
 }
 
 function orca(args, { strict = false, timeout } = {}) {
-  const r = run("orca", [...args, "--json"], { timeout });
+  // Orca 1.4.322 起 orchestration 命令的 --json 默认只给精简字段，脚本要的句柄、run_id 等在 --full 里。
+  const full = args[0] === "orchestration" ? ["--full"] : [];
+  const r = run("orca", [...args, ...full, "--json"], { timeout });
   const j = lastJson(r.stdout);
   if (!j || j.ok === false || ((strict || args[1] === "worker-start") && r.code !== 0) ||
     (strict && (j.ok !== true || !j.result || typeof j.result !== "object" || Array.isArray(j.result)))) {

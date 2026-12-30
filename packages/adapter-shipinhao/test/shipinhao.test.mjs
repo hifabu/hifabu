@@ -8,6 +8,7 @@ import { mkdtempSync, writeFileSync, readdirSync, readFileSync, statSync } from 
 import { tmpdir } from "node:os";
 import { join, dirname, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { inflateSync } from "node:zlib";
 import { attachVersion } from "../../core/test/fixtures/attach-version.mjs";
 import { capturePublishOpen, loadAdapterWithPublishBrowser } from "../../core/test/fixtures/capture-publish-open.mjs";
 
@@ -18,7 +19,7 @@ const adapter = (await import("../src/index.mjs")).default;
 const { MIN_SHORT_TITLE, checkShortTitle, checkDescription, shipinhaoParams, planDraft } = await import("../src/copy.mjs");
 const { fillDraft, setPace, UPLOAD_TIMEOUT_MS, CREATE } = await import("../src/form.mjs");
 const { startQrLogin, qrLoginStatus, QR_SESSION_MS } = await import("../src/login.mjs");
-const { ChannelsMock, fakeTab, LIST_PATH } = await import("../fixtures/channels-mock.mjs");
+const { ChannelsMock: BaseChannelsMock, fakeTab, LIST_PATH } = await import("../fixtures/channels-mock.mjs");
 const { validateAdapter } = await import("../../core/src/contract.mjs");
 const { buildHandlers } = await import("../../core/src/adapters.mjs");
 const { createRunner } = await import("../../core/src/runner.mjs");
@@ -27,10 +28,61 @@ const { AdapterError } = await import("../../core/src/errors.mjs");
 setPace(0.001); // 页面动画级别的等待压到几乎为零；超时与重试次数照旧
 const db = () => core.open();
 const tmp = process.env.HIFABU_HOME;
-const file = (name) => { const p = join(tmp, name); writeFileSync(p, "x"); return p; };
+const file = (name, contents = "x") => { const p = join(tmp, name); writeFileSync(p, contents); return p; };
 const VIDEO = file("成片.mp4");
-const COVER34 = file("cover34.png");
-const COVER43 = file("cover43.png");
+const png = (encoded) => Buffer.from(encoded, "base64");
+const COVER34 = file("cover34.png", png("iVBORw0KGgoAAAANSUhEUgAAAAMAAAAECAIAAADETxJQAAAAEElEQVR4nGP4b8QAQQx4WQAqGw5NMZGaswAAAABJRU5ErkJggg=="));
+const COVER43 = file("cover43.png", png("iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAD0lEQVR4nGNgWH8CgXByAE2cEZUzdQ1AAAAAAElFTkSuQmCC"));
+const AUTO34 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAAECAIAAADETxJQAAAAEElEQVR4nGPgkrgEQQx4WQDbiAtxa/OfGQAAAABJRU5ErkJggg==";
+const AUTO43 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAEElEQVR4nGPgkrgERww4OQDVzwtxwRxwxgAAAABJRU5ErkJggg==";
+const RESIZED34 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAYAAAAICAIAAABVpBlvAAAAEUlEQVR4nGP4bcKEhhgGgxAAKoc5MSF9JaYAAAAASUVORK5CYII=";
+
+// 迷你 DOM 没有浏览器图片解码和 Canvas。测试用单色、单 IDAT 的 RGB PNG，
+// 只模拟解码与画布缩放，卡片的图片选择、比例和像素比较都执行真实代码。
+function decodeTestCover(image, source) {
+  if (!source) return;
+  const bytes = source.startsWith("data:") ? png(source.split(",")[1]) : readFileSync(source);
+  const row = inflateSync(bytes.subarray(41, 41 + bytes.readUInt32BE(33)));
+  image.naturalWidth = bytes.readUInt32BE(16);
+  image.naturalHeight = bytes.readUInt32BE(20);
+  image.rgba = [...row.subarray(1, 4), 255];
+}
+
+class ChannelsMock extends BaseChannelsMock {
+  buildProcessed(body) {
+    super.buildProcessed(body);
+    const auto = [AUTO34, AUTO43];
+    for (const [index, card] of body.querySelectorAll(".cover-card").entries()) {
+      const image = card.querySelector("img");
+      const source = this.covers[index] ?? auto[index];
+      image.currentSrc = image.attrs.src = source;
+      decodeTestCover(image, source);
+    }
+  }
+
+  get document() {
+    const doc = super.document;
+    if (this.path !== new URL(CREATE).pathname) return doc;
+    return {
+      ...doc,
+      createElement(tag) {
+        if (tag === "img") {
+          return { async decode() { decodeTestCover(this, this.src); } };
+        }
+        if (tag !== "canvas") return doc.createElement(tag);
+        const canvas = {};
+        canvas.getContext = () => {
+          let rgba;
+          return {
+            drawImage(image) { rgba = image.rgba; },
+            getImageData() { return { data: Array.from({ length: canvas.width * canvas.height }, () => rgba).flat() }; },
+          };
+        };
+        return canvas;
+      },
+    };
+  }
+}
 
 const plan = (extra = {}) => ({ file: VIDEO, shortTitle: "三分钟看懂汇率", description: "这是正文\n\n#汇率 #理财", location: "不显示位置", aiMark: "含AI生成内容", covers: null, ...extra });
 const run = (page, p = plan(), opts = {}) => fillDraft(fakeTab(page), p, { listTimeoutMs: 200, ...opts });
@@ -233,6 +285,128 @@ test("ACC-cover-01 视频号封面编辑框打不开时仍可发表，最多尝�
   assert.equal(dead.log.filter((l) => l.startsWith("click:编辑")).length, 3, "只点三次，不无限重试");
   assert.equal(dead.videos.length, 0);
   assert.match(result.notes[0], /封面没设上.*点了三次/);
+});
+
+test("ACC-cover-01 先等空白卡片长出自动封面，确认后以像素识别缩放过的上传图片", async () => {
+  const page = new class extends ChannelsMock {
+    tick() {
+      super.tick();
+      if (this.uploaded && this.polls === 8) {
+        this.covers[0] = AUTO34;
+        this.rebuild();
+      }
+    }
+    onEdit(index) {
+      assert.ok(this.polls > 8, "等自动封面出现并复读后才打开编辑");
+      assert.equal(this.covers[0], AUTO34);
+      super.onEdit(index);
+    }
+    onCover(file) {
+      super.onCover(file);
+      this.covers[0] = RESIZED34;
+      this.rebuild();
+    }
+  }();
+  page.covers[0] = "";
+  const result = await run(page, plan({ covers: { profile: COVER34 } }));
+  assert.deepEqual(result.notes, []);
+  assert.equal(page.editClicks, 1);
+  assert.equal(page.covers[0], RESIZED34);
+});
+
+test("ACC-cover-01 自动预览一直空白也能继续，随后出现的首帧不能冒充上传成功", async () => {
+  const page = new class extends ChannelsMock {
+    onCover(file) {
+      super.onCover(file);
+      if (this.editClicks === 1) {
+        this.covers[0] = AUTO34;
+        this.rebuild();
+      }
+    }
+  }();
+  page.covers[0] = "";
+  const result = await run(page, plan({ covers: { profile: COVER34 } }));
+  assert.deepEqual(result.notes, []);
+  assert.equal(page.editClicks, 2);
+  assert.equal(page.covers[0], COVER34);
+});
+
+for (const retrySucceeds of [true, false]) {
+  test(`ACC-cover-01 填描述时首帧覆盖封面，重设${retrySucceeds ? "成功" : "失败"}后仍只发表一次`, async () => {
+    const page = new class extends ChannelsMock {
+      typeText(text) {
+        if (this.active === this.editor) {
+          assert.equal(this.covers[0], COVER34, "封面已设上才开始填描述");
+          this.covers[0] = AUTO34;
+        }
+        super.typeText(text);
+      }
+      onCover(file) {
+        super.onCover(file);
+        if (this.editClicks === 2 && !retrySucceeds) {
+          this.covers[0] = AUTO34;
+          this.rebuild();
+        }
+      }
+      onPublish() {
+        assert.equal(this.covers[0], retrySucceeds ? COVER34 : AUTO34);
+        super.onPublish();
+      }
+    }();
+    const publishId = `p_cover_overwrite_${retrySucceeds}`;
+    const now = Date.now();
+    db().prepare("INSERT INTO account (id, platform, handle, state, created_at) VALUES (?, 'shipinhao', ?, 'ok', ?)").run(publishId, publishId, now);
+    db().prepare("INSERT INTO work (id, title, asset_path, created_at) VALUES (?, ?, ?, ?)").run(publishId, plan().shortTitle, VIDEO, now);
+    db().prepare("INSERT INTO publish (id, work_id, account_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)").run(publishId, publishId, publishId, now, now);
+    attachVersion(db(), publishId);
+    core.enqueue({ kind: "publish", targetType: "publish", targetId: publishId, lane: publishId });
+    const tab = fakeTab(page);
+    const shots = [];
+    const screenshot = tab.screenshot;
+    tab.screenshot = async () => {
+      shots.push({ path: page.path, source: page.covers[0], editClicks: page.editClicks });
+      return screenshot();
+    };
+    const fixture = await loadAdapterWithPublishBrowser(new URL("../src/index.mjs", import.meta.url), [tab]);
+    const handlers = buildHandlers([{
+      ...validateAdapter(adapter),
+      adapter: { ...fixture.adapter, publish(input) {
+        return fixture.adapter.publish({
+          ...input, copy: { title: plan().shortTitle, body: "正文" }, covers: { "3:4": COVER34 },
+          fillOptions: { listTimeoutMs: 100 },
+        });
+      } },
+    }]);
+    await createRunner({ handlers }).tick();
+
+    assert.equal(db().prepare("SELECT state FROM publish WHERE id = ?").get(publishId).state, "published");
+    assert.equal(page.editClicks, 2);
+    assert.equal(page.log.filter((line) => line === "click:发表").length, 1);
+    const event = db().prepare("SELECT payload_json FROM event WHERE publish_id = ? AND type = 'publish.cover_not_set'").get(publishId);
+    if (retrySucceeds) {
+      assert.equal(event, undefined);
+      assert.deepEqual(shots.map(({ path }) => path), [LIST_PATH]);
+    } else {
+      assert.match(JSON.parse(event.payload_json).message, /封面没设上.*被替换.*重设后.*现场截图：shipinhao-cover-failed-/);
+      assert.deepEqual(shots[0], { path: new URL(CREATE).pathname, source: AUTO34, editClicks: 2 });
+      assert.equal(shots[1].path, LIST_PATH);
+    }
+  });
+}
+
+test("ACC-cover-01 晚出现的分享卡片缺少图片路径时留下原因", async () => {
+  const page = new class extends ChannelsMock {
+    tick() {
+      super.tick();
+      if (this.uploaded && this.polls === 8) {
+        this.o.ratio = "16:9";
+        this.rebuild();
+      }
+    }
+  }();
+  const result = await run(page, plan({ covers: { profile: COVER34 } }));
+  assert.deepEqual(page.log.filter((line) => line.startsWith("cover:")), ["cover:0:cover34.png"]);
+  assert.deepEqual(result.notes, ["封面没设上：分享封面，缺少封面文件路径"]);
 });
 
 test("ACC-cover-01 视频号使用版本封面，分比例指定时优先，文件缺失仍可发表", async () => {

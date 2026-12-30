@@ -104,6 +104,111 @@ test("ACC-douyin-data-02 普通业务码不是登录失效；只有明确退出�
   assert.equal(parseWorkPage({ status_code: 0 }), null, "没有列表的响应不当成一页");
 });
 
+/**
+ * 业务码 8、文字为空的假页面。screen(ms) 按第一次被拒后过去的时间给出页面上有什么：
+ * login = 整页扫码登录，risk = listPageState 认出的验证页。时间用模拟时钟走。
+ */
+async function rejected(t, screen, { before = [], options = {}, onTick } = {}) {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: SINCE });
+  const site = fakeSite({ responses: [...before, { status_code: 8, status_msg: "" }] });
+  const open = site.driver.openAccount;
+  let since = null;
+  const now = () => {
+    if (site.served <= before.length) return {};
+    since ??= Date.now();
+    return screen(Date.now() - since);
+  };
+  site.driver.openAccount = async (args) => {
+    const tab = await open(args);
+    return { ...tab, async eval(fn, ...rest) {
+      if (fn.name === "loginShown") {
+        const { login, dialog } = now();
+        return Boolean(login && (dialog || !rest[1].dialogOnly));
+      }
+      if (fn.name === "listPageState") return now().risk ? "risk" : null;
+      return tab.eval(fn, ...rest);
+    } };
+  };
+  const { promise } = run(site, options);
+  let outcome;
+  promise.then((value) => (outcome = { value }), (error) => (outcome = { error }));
+  let elapsed = 0;
+  while (!outcome) {
+    await new Promise((resolve) => setImmediate(resolve));
+    if (outcome) break;
+    assert.ok(elapsed <= 15e3, "等待没有结束");
+    t.mock.timers.tick(250);
+    elapsed += 250;
+    onTick?.(elapsed);
+  }
+  return { ...outcome, elapsed };
+}
+
+const ordinary = (error) => error.code === "platform_reject" && error.platformCode === "douyin_work_list_8" && !error.pause;
+
+test("ACC-collect-robust-03 业务码 8、文字为空，页面稍后才显示扫码登录：报登录失效", async (t) => {
+  const { error, elapsed } = await rejected(t, (ms) => ({ login: ms >= 3000 }));
+  assert.equal(error.code, "auth");
+  assert.ok(elapsed >= 3000 && elapsed < 10e3, `认出登录就结束：${elapsed}`);
+});
+
+test("ACC-collect-robust-03 后面几页被拒时认登录弹层", async (t) => {
+  const before = [workPage([work("7000000000000000001", "2031-03-04T02:00:00Z")], { hasMore: true })];
+  const { error } = await rejected(t, (ms) => ({ login: ms >= 1000, dialog: true }), { before });
+  assert.equal(error.code, "auth");
+});
+
+test("ACC-collect-robust-03 同样的业务码但页面正常：等满 10 秒后按普通业务拒绝", async (t) => {
+  const { error, elapsed } = await rejected(t, () => ({}));
+  assert.ok(ordinary(error), error.message);
+  assert.ok(elapsed >= 10e3 && elapsed <= 10_500, String(elapsed));
+});
+
+test("ACC-collect-robust-03 登录页带「验证码」字样：先认登录，不按风控", async (t) => {
+  const { error } = await rejected(t, () => ({ login: true, risk: true }));
+  assert.equal(error.code, "auth");
+});
+
+test("ACC-collect-robust-03 验证页按风控", async (t) => {
+  const { error } = await rejected(t, (ms) => ({ risk: ms >= 2000 }));
+  assert.equal(error.platformCode, "douyin_risk_control");
+  assert.ok(error.pause.until > SINCE);
+});
+
+test("ACC-collect-robust-03 页面读不出来不当成登录失效", async (t) => {
+  const { error } = await rejected(t, () => { throw new Error("Execution context was destroyed"); });
+  assert.ok(ordinary(error), error.message);
+});
+
+test("ACC-collect-robust-03 等待中被中止或要让路、到了会话总时限：立即结束", async (t) => {
+  for (const reason of ["abort", "yield", "deadline"]) {
+    await t.test(reason, async (t) => {
+      const controller = new AbortController();
+      let yielding = false;
+      const { value, elapsed } = await rejected(t, () => ({}), {
+        options: {
+          signal: controller.signal,
+          shouldYield: () => yielding,
+          ...(reason === "deadline" && { deadline: SINCE + 2000 }),
+        },
+        onTick: (ms) => {
+          if (ms < 2000) return;
+          if (reason === "abort") controller.abort();
+          if (reason === "yield") yielding = true;
+        },
+      });
+      assert.equal(value.stopReason, reason === "yield" ? "yield" : "deadline");
+      assert.equal(value.complete, false);
+      assert.ok(elapsed <= 2500, String(elapsed));
+    });
+  }
+});
+
+test("ACC-collect-robust-03 有明确文字的拒绝不额外等待", () => {
+  assert.ok(parseWorkPage({ status_code: 8 }).error.settleMs > 0);
+  assert.equal(parseWorkPage({ status_code: 2053, status_msg: "系统繁忙" }).error.settleMs, undefined);
+});
+
 const chrome = process.env.HIFABU_TEST_CHROME_BIN ?? driver.findChrome();
 test("ACC-douyin-data-01 真实 Chrome 打开离线假页面：滚动让页面自己请求下一页", {
   skip: chrome ? false : "Chrome/Chromium is not installed",

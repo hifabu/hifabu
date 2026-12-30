@@ -8,6 +8,7 @@ import { test } from "node:test";
 import tiktok, { createTikTokList } from "../../adapter-tiktok/src/index.mjs";
 import xiaohongshu, { createXiaohongshuList } from "../../adapter-xiaohongshu/src/index.mjs";
 import { normaliseCapabilities } from "../../core/src/contract.mjs";
+import { createWebList } from "../src/web-list.mjs";
 import { accountProfile, closeAllAccounts, findChrome, openAccount } from "../src/index.mjs";
 import { fixtureResponse, SINCE, TIKTOK_LIST, XHS_DETAIL, XHS_LIST } from "./fixtures/list-pages.mjs";
 
@@ -19,6 +20,32 @@ test("ACC-data-04: 作品列表可测，平台能力按 §8 分批开启（小�
   assert.equal(normaliseCapabilities(tiktok).list, "none");
   assert.equal(normaliseCapabilities(xiaohongshu).list, "web");
   assert.equal(normaliseCapabilities(xiaohongshu).collect, "none");
+});
+
+test("ACC-collect-robust-03: 只有带 settleMs 的拒绝才多看页面", async () => {
+  for (const settleMs of [undefined, 300]) {
+    const hints = [];
+    const refused = new Error("refused");
+    const list = createWebList({
+      platform: "fixture", label: "假平台", url: "https://example.invalid/", responsePattern: /./,
+      parsePage: () => ({ posts: [], error: Object.assign(refused, { settleMs }) }),
+      signedOut: async (_tab, hint) => { hints.push(hint); return false; },
+    }, {
+      open: async () => ({
+        goto: async () => {}, eval: async () => null, close: async () => {},
+        collectJson: async (_match, request, { until }) => { await request(); await until([{ body: {}, status: 200 }]); },
+      }),
+    });
+    const started = Date.now();
+    await assert.rejects(list({ accountId: "a" }), (error) => error.cause === refused);
+    if (settleMs) {
+      assert.ok(Date.now() - started >= settleMs);
+      assert.ok(hints.length > 1);
+      assert.deepEqual(hints[0], { rejected: true, pages: 0 });
+    } else {
+      assert.deepEqual(hints, [undefined]);
+    }
+  }
 });
 
 test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响应", {

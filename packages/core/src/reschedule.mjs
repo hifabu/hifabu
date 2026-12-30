@@ -47,15 +47,13 @@ const queuedReason = (publishId) =>
   ).get(publishId)?.reason ?? null;
 
 /** 这条稿现在为什么不能改时间；能改返回 null。 */
-function blockReason(facts, row, now, maker = false) {
+function blockReason(facts, row, now) {
   const no = (reason, code = "E_NOT_RESCHEDULABLE") => ({ code, reason });
   const account = facts.accounts.get(row.account_id);
   if (row.state === "canceled" && isPublishDeleted(row.id)) return no(deletedMessage({ platform: account?.platform }), "E_STALE");
   const runs = facts.runs.get(row.id) ?? [];
   if (runs.some((r) => r.state === "running")) return no("已经开始发布", "publish_started");
   if (row.state === "pending_confirm") return null;
-  if (maker && row.state === "queued") return no("已经确认了，请到发布机上改时间");
-  if (maker) return no(publishStateMessage({ ...row, platform: account?.platform }));
   if (row.state !== "queued") return no(publishStateMessage({ ...row, platform: account?.platform }));
   if (row.scheduled_at == null || row.scheduled_at <= now) return no("已经到发布时间了");
   if (account?.removed_at != null) return no("账号已经移除");
@@ -200,6 +198,12 @@ const suggestionExtra = (entries, ats) =>
 
 const suggestionText = (ats, now) => (ats ? `。建议改到：${[...new Set(ats)].map((at) => whenLabel(at, now)).join("、")}` : "。前后 14 天没有整组都能用的时间");
 
+const confirmedReason = "已经确认了，请到发布机上改时间";
+const consentRequired = {
+  code: "E_CONFIRMED_OK_REQUIRED",
+  reason: "这条稿已经确认，请先同意按新时间执行，再提交改期",
+};
+
 /** 确认时选的时间：时刻，或网页小窗给的发布机钟面（总要带时区）。和改期用同一套核对。 */
 export function resolveChosenTime({ at = null, time = null, timeZone = null }) {
   if (at == null && time == null) return {};
@@ -254,7 +258,8 @@ function apply({ requestId, content }, { origin, now, delivery }) {
       row.state !== item.state && "状态",
       revOf(facts, row) !== item.rev && "内容版本",
     ].filter(Boolean);
-    const block = blockReason(facts, row, now, Boolean(delivery));
+    const block = blockReason(facts, row, now) ??
+      (delivery && row.state === "queued" && delivery.confirmedOk !== true ? consentRequired : null);
     const problem = block && (delivery || block.code === "publish_started" || block.code === "E_STALE") ? block
       : changed.length ? { code: "E_STALE", reason: `${changed.join("、")}在你打开之后变了` }
       : block;
@@ -262,7 +267,11 @@ function apply({ requestId, content }, { origin, now, delivery }) {
   });
   if (rejected.length) {
     const names = rejected.map((r) => `${platformLabel(r.platform)}：${r.reason}`).join("；");
-    throw conflictError(rejected[0].code, rejected, `${names}。这次一条都没改`);
+    const code = rejected.find((r) => r.code === consentRequired.code)?.code ?? rejected[0].code;
+    throw conflictError(code, rejected, `${names}。这次一条都没改`);
+  }
+  if (delivery?.confirmedOk !== undefined && typeof delivery.confirmedOk !== "boolean") {
+    throw invalid("confirmedOk 必须是布尔值");
   }
 
   const targets = items.map((item) => targetOf(item, shifting, content));
@@ -315,6 +324,12 @@ function apply({ requestId, content }, { origin, now, delivery }) {
   const changed = entries.filter((e) => e.moved);
   const workId = rows[0].work_id;
   const result = { requestId, workId, saved: changed.length > 0, moved: [], unchanged: entries.filter((e) => !e.moved).map((e) => e.row.id), undo: [] };
+  if (delivery) {
+    result.outcomes = entries.map(({ row, at }) => ({
+      ...deliveryDraftFields(facts, delivery.entries, row),
+      from: row.scheduled_at, to: at,
+    }));
+  }
   // 时间和来源都没变：不写库、不加版本、不产生事件。
   if (!changed.length && !delivery) return result;
 
@@ -357,9 +372,9 @@ export function reschedulePublishes(args, { origin = "cli", now, delivery } = {}
   // 等到写锁后再取时间，排期和撤销的截止时刻可能在等锁时经过。
   return withPublishWriteLock(() => {
     if (delivery) {
-      const { facts } = deliveryFacts(delivery.accountId, delivery.id);
+      const { facts, entries } = deliveryFacts(delivery.accountId, delivery.id);
       if (request.content.items.some(({ publishId }) => !facts.rows.has(publishId))) throw deliveryNotFound();
-      return apply(request, { origin, now: now ?? Date.now(), delivery: { ...delivery, facts } });
+      return apply(request, { origin, now: now ?? Date.now(), delivery: { ...delivery, facts, entries } });
     }
     return apply(request, { origin, now: now ?? Date.now() });
   }, BUSY_WAIT_MS);
@@ -384,22 +399,31 @@ function deliveryFacts(accountId, id) {
 
 const displayLabel = (value, fallback) => typeof value === "string" && value.trim() && !looksLikeLocalPath(value) ? value : fallback;
 
+function deliveryDraftFields(facts, entries, row) {
+  const account = facts.accounts.get(row.account_id);
+  return {
+    publishId: row.id,
+    cut: displayLabel(facts.cuts.get(row.cut_id)?.title ?? entries.get(row.id)?.cut, "成片"),
+    platform: account?.platform,
+    account: displayLabel(account?.display_name, displayLabel(account?.handle, platformLabel(account?.platform))),
+    state: row.state,
+    mode: row.mode,
+  };
+}
+
 export function describeDeliveryReschedule(accountId, id, now = Date.now()) {
   const { facts, entries } = deliveryFacts(accountId, id);
   return [...facts.rows.values()].map((row) => {
-    const account = facts.accounts.get(row.account_id);
-    const block = blockReason(facts, row, now, true);
+    const block = blockReason(facts, row, now);
+    const confirmedReschedulable = row.state === "queued" && !block;
     return {
-      publishId: row.id,
-      cut: displayLabel(facts.cuts.get(row.cut_id)?.title ?? entries.get(row.id)?.cut, "成片"),
-      platform: account?.platform,
-      account: displayLabel(account?.display_name, displayLabel(account?.handle, platformLabel(account?.platform))),
+      ...deliveryDraftFields(facts, entries, row),
       at: row.scheduled_at,
       timeSource: timeSourceOf(row),
-      state: row.state,
       rev: revOf(facts, row),
-      reschedulable: !block,
-      reason: block?.reason ?? null,
+      reschedulable: !block && !confirmedReschedulable,
+      reason: confirmedReschedulable ? confirmedReason : block?.reason ?? null,
+      ...(confirmedReschedulable && { confirmedReschedulable }),
     };
   });
 }
@@ -409,8 +433,8 @@ const onlyFields = (value, keys) =>
   value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every((key) => keys.includes(key));
 
 export function rescheduleDeliveryPublishes(accountId, id, body, now) {
-  if (!onlyFields(body, ["requestId", "items"]) || !Array.isArray(body.items) || !body.items.length || body.items.length > 500) {
-    throw invalid("改期只接受请求编号和 1 到 500 条绝对时间");
+  if (!onlyFields(body, ["requestId", "items", "confirmedOk"]) || !Array.isArray(body.items) || !body.items.length || body.items.length > 500) {
+    throw invalid("改期要给请求编号和 1 到 500 条绝对时间，可以附上 confirmedOk");
   }
   const items = body.items.map((item) => {
     if (!onlyFields(item, ["publishId", "at", "state", "rev", "to"]) || !Object.hasOwn(item, "at")) throw invalid("改期条目只接受平台稿、当前时间、状态、版本和新时间");
@@ -422,6 +446,6 @@ export function rescheduleDeliveryPublishes(accountId, id, body, now) {
     return { ...item, to: Date.parse(item.to) };
   });
   return reschedulePublishes({ requestId: body.requestId, items }, {
-    origin: "maker", now, delivery: { accountId, id, requestHash: sha256(JSON.stringify([id, body])) },
+    origin: "maker", now, delivery: { accountId, id, confirmedOk: body.confirmedOk, requestHash: sha256(JSON.stringify([id, body])) },
   });
 }

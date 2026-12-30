@@ -240,7 +240,7 @@ export const COMMANDS = [
     permission: "local",
     remote: false,
     localOnly: true,
-    args: { id: "string", publisher: "string?", requestId: "string?", items: "array?" },
+    args: { id: "string", publisher: "string?", requestId: "string?", items: "array?", confirmedOk: "boolean?" },
     http: { method: "POST", path: "/api/deliveries/:id/reschedule" },
     cli: { usage: "hifabu delivery reschedule <投递号> [--publisher <发布机编号> [--request-id <编号> --items <JSON或文件>]]" },
     card: null,

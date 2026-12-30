@@ -22,7 +22,7 @@ import { scanProject } from "./maker-scan.mjs";
 let directRetryDelay, publisherUnreachable;
 for (const flag of ["--publisher", "--request-id", "--items"]) VALUE_FLAGS.add(flag);
 
-const options = new Map([["--publisher", "publisher"], ["--request-id", "requestId"], ["--items", "items"], ["--name", "name"], ["--role", "role"], ["--group", "group"], ["--dry-run", "dryRun"], ["--details", "details"],
+const options = new Map([["--publisher", "publisher"], ["--request-id", "requestId"], ["--items", "items"], ["--confirmed-ok", "confirmedOk"], ["--name", "name"], ["--role", "role"], ["--group", "group"], ["--dry-run", "dryRun"], ["--details", "details"],
   ...["by", "sort", "top", "bottom", "days", "platform", "detail", "comments", "limit", "offset"].map((name) => [`--${name}`, name])]);
 const globalOptions = new Set(["--data", "--json", "--human", "--offline", "--help"]);
 

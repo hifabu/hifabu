@@ -434,12 +434,24 @@ export function formatDelivery({ id, title, label, message, summary, publishTime
   return lines;
 }
 
+function rescheduleEffect({ state, mode }) {
+  if (state === "pending_confirm") return "还要在 Hifabu 里确认才会发";
+  return { auto: "到新时间会自动发", manual: "到新时间提醒你手动发", draft: "到新时间送进平台草稿箱" }[mode];
+}
+
 export function formatDeliveryReschedule(data) {
   const time = (at) => at == null ? "没有时间" : new Date(at).toISOString();
+  const label = ({ cut, platform, account }) => `${cut} · ${platform} · ${account}`;
   if (data.publishers) return data.publishers.map(({ id, name }) => `${name} · ${id}`).join("\n") || "没找到可选的发布机。";
   if (data.status === "uncertain") return data.message;
-  if (data.drafts) return data.drafts.map(({ cut, platform, account, at, reason }) =>
-    `${cut} · ${platform} · ${account} · ${time(at)}${reason ? ` · ${reason}` : ""}`).join("\n") || "这次投递没有平台稿。";
+  if (data.drafts) return data.drafts.map((draft) => {
+    const note = draft.confirmedReschedulable === true ? `已经确认 · ${rescheduleEffect(draft)}` : draft.reason;
+    return `${label(draft)} · ${time(draft.at)}${note ? ` · ${note}` : ""}`;
+  }).join("\n") || "这次投递没有平台稿。";
+  if (data.outcomes) return data.outcomes.map((item) => {
+    const change = item.from === item.to ? `保持 ${time(item.to)}` : `${time(item.from)} → ${time(item.to)}`;
+    return `${label(item)} · ${change} · ${rescheduleEffect(item)}`;
+  }).join("\n");
   return [...data.moved.map(({ platform, from, to }) => `${platform} · ${time(from)} → ${time(to)}`),
     ...(data.unchanged.length ? [`${data.unchanged.length} 条保持原时间。`] : []), data.message].join("\n");
 }

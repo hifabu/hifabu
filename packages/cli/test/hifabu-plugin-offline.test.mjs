@@ -345,6 +345,17 @@ test("ACC-publish-at-19: the installed instructions gate changes on a second tur
   assert.match(procedure, /还要在 Hifabu 里确认才会发/);
 });
 
+test("ACC-publish-at-20: the installed instructions surface the confirmed draft consequences and keep legacy publishers read-only for those drafts", () => {
+  const procedure = readFileSync(join(plugin, refs, "reschedule.md"), "utf8");
+  assert.match(procedure, /没有读到 .*confirmedReschedulable: true.*不为这些稿发写请求/);
+  assert.match(procedure, /这几条已经确认过.*不必再次确认/);
+  assert.match(procedure, /auto.*到新时间会自动发/);
+  assert.match(procedure, /manual.*到新时间提醒你手动发/);
+  assert.match(procedure, /draft.*到新时间送进平台草稿箱/);
+  assert.match(procedure, /只提交用户同意的整批。有已确认稿才加 .*--confirmed-ok/);
+  assert.match(procedure, /E_CONFIRMED_OK_REQUIRED.*整批没改/);
+});
+
 test("ACC-plugin-flow-11 and ACC-direct-04/09: skill documents direct delivery and cross-chat status", { timeout: 30_000 }, () => {
   const skill = readFileSync(join(plugin, "skills/handoff/SKILL.md"), "utf8");
   const trigger = skill.match(/^when_to_use: (.+)$/m)[1];
@@ -1182,9 +1193,15 @@ test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery 
       writeSchedule(id, body) {
         assert.equal(id, timedDelivery.id);
         requests.push(body);
-        const { publishId, at, state, rev, to } = body.items[0];
-        assert.deepEqual([publishId, at, state, rev], [draft.publishId, draft.at, draft.state, draft.rev]);
-        return { requestId: body.requestId, saved: true, moved: [{ publishId, from: at, to: Date.parse(to) }], unchanged: [] };
+        const moved = body.items.map(({ publishId, at, state, rev, to }) => {
+          const original = drafts.find((item) => item.publishId === publishId);
+          assert.deepEqual([at, state, rev], [original.at, original.state, original.rev]);
+          return { publishId, from: at, to: Date.parse(to) };
+        });
+        const selected = drafts.filter(({ publishId }) => moved.some((item) => item.publishId === publishId));
+        assert.equal(body.confirmedOk, selected.some(({ state }) => state === "queued") ? true : undefined);
+        const outcomes = moved.map((item) => ({ ...drafts.find(({ publishId }) => publishId === item.publishId), ...item }));
+        return { requestId: body.requestId, saved: true, moved, unchanged: [], ...(body.confirmedOk && { outcomes }) };
       },
     } });
   defer(() => direct.close());
@@ -1225,7 +1242,49 @@ test("ACC-plugin-v2-04/06/07/08 and ACC-plugin-fb-04: installed plugin delivery 
     if (partial) assert.match(trace.turns[0], /YouTube.*已经确认[\s\S]*只改/);
     assert.deepEqual(requests.slice(before).map((body) => body.items), shouldWrite ? [items] : []);
   }
-  t.diagnostic("ACC-publish-at-19: no write on refusal, confirmed rows only after consent, and explicit consent for the partial batch.");
+  t.diagnostic("ACC-publish-at-19: no write on refusal, and explicit consent for the partial batch.");
+
+  const oldPublisher = await conversation("只把 YouTube 改到 20:00，北京时间。", [
+    skill, readRef("reschedule"), readTimes,
+    ({ messages }) => {
+      assert.match(JSON.stringify(messages), /已经确认了，请到发布机上改时间/);
+      return "YouTube 已经确认，请到发布机上改时间。";
+    },
+  ], { env: rescheduleEnv });
+  assert.equal(observed(oldPublisher, /--items/), false);
+
+  const queued = [
+    { ...blocked, mode: "auto" },
+    { ...blocked, publishId: "fixture-manual", platform: "tiktok", mode: "manual" },
+    { ...blocked, publishId: "fixture-draft", platform: "douyin", mode: "draft" },
+  ].map((item) => ({ ...item, confirmedReschedulable: true }));
+  drafts = [{ ...draft, mode: "auto" }, ...queued];
+  const acceptedItems = drafts.map(({ publishId, at, state, rev }) => ({ publishId, at, state, rev, to }));
+  const consequences = "YouTube · 到新时间会自动发\nTikTok · 到新时间提醒你手动发\n抖音 · 到新时间送进平台草稿箱";
+  for (const [answer, shouldWrite] of [["不同意。", false], ["同意按新时间改这四条。", true]]) {
+    const before = requests.length;
+    const ask = ({ messages }) => {
+      const context = JSON.stringify(messages);
+      assert.match(context, /confirmedReschedulable.*true/);
+      assert.match(context, /没有同意就不写/);
+      assert.equal(requests.length, before);
+      return `${cut} · 演示甲 · 11:00 → 20:00 +08:00\n这几条已经确认过，改完不用再确认：\n${consequences}\n同意改这四条吗？`;
+    };
+    const save = bash("delivery", "reschedule", timedDelivery.id, "--publisher", deviceId,
+      "--request-id", "confirmed-batch", "--items", quote(JSON.stringify(acceptedItems)), "--confirmed-ok");
+    const trace = await conversation("把这期四条稿都改到 2032 年 8 月 1 日北京时间 20:00。", [
+      skill, readRef("reschedule"), readTimes, ask,
+      ...(shouldWrite ? [save, ({ messages }) => {
+        assert.match(JSON.stringify(messages), /outcomes/);
+        return `改到 20:00 +08:00。B 站还要在 Hifabu 里确认才会发。\n${consequences}`;
+      }] : ["按原时间保留。"]),
+    ], { answers: [answer], env: rescheduleEnv });
+    assert.match(trace.turns[0], /这几条已经确认过[\s\S]*自动发[\s\S]*提醒你手动发[\s\S]*送进平台草稿箱/);
+    assert.equal(observed(trace, /--confirmed-ok/), shouldWrite);
+    assert.equal(observed(trace, /--items/), shouldWrite);
+    assert.deepEqual(requests.slice(before), shouldWrite ? [{ requestId: "confirmed-batch", items: acceptedItems, confirmedOk: true }] : []);
+  }
+  t.diagnostic("ACC-publish-at-20: old publisher stays read-only for confirmed drafts, and a mixed write carries consent only after approval.");
 
   const logout = await conversation("退出 Hifabu", [skill, readRef("setup"), bash("cloud", "logout"), "已退出 Hifabu。"]);
   assert.ok(observed(logout, /cloud logout/));

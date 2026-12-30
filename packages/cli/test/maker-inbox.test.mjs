@@ -1153,7 +1153,9 @@ test("ACC-publish-at-17/18: a direct save with a lost receipt retries the same i
   const account = store.addAccount({ platform: "bilibili", handle: "@fixture", displayName: "演示账号", groupId: team.id });
   const asset = join(directory, "fixture.mp4");
   writeFileSync(asset, "fixture");
-  const { id: workId } = store.upsertWork({ title: "改期作品", cuts: [{ title: "成片", versions: [{ language: "zh", asset }] }] });
+  const { id: workId } = store.upsertWork({ title: "改期作品", cuts: [{
+    title: "成片", copy: { title: "演示标题", body: "演示正文", tags: ["演示"] }, versions: [{ language: "zh", asset }],
+  }] });
   const cutId = store.showWork(workId).cuts[0].id;
   const at = Date.now() + 86_400_000;
   const { id: publishId } = store.createPublish({ workId, cutId, accountId: account.id, scheduledAt: at });
@@ -1189,7 +1191,8 @@ test("ACC-publish-at-17/18: a direct save with a lost receipt retries the same i
   await receiver.start();
   assert.deepEqual((await run(source, ...base)).publishers.map(({ id }) => id), [deviceId]);
   const [draft] = (await run(bundle, ...selected)).drafts;
-  assert.deepEqual(Object.keys(draft).sort(), ["account", "at", "cut", "platform", "publishId", "reason", "reschedulable", "rev", "state", "timeSource"].sort());
+  assert.deepEqual(Object.keys(draft).sort(), ["account", "at", "cut", "mode", "platform", "publishId", "reason", "reschedulable", "rev", "state", "timeSource"].sort());
+  assert.equal(draft.mode, "auto");
   assert.equal(draft.account, "演示账号");
   assert.equal(draft.at, at);
   assert.equal(draft.publishId, publishId);
@@ -1218,6 +1221,41 @@ test("ACC-publish-at-17/18: a direct save with a lost receipt retries the same i
   assert.equal(new Set(posted).size, 1);
   assert.deepEqual(read(stateFile), []);
   assert.equal(core.open().prepare("SELECT count(*) AS count FROM event WHERE type='schedule.moved'").get().count, 1);
+
+  store.approvePublishes({ publishId });
+  const [confirmed] = (await run(bundle, ...selected)).drafts;
+  assert.deepEqual([confirmed.state, confirmed.reschedulable, confirmed.confirmedReschedulable], ["queued", false, true]);
+  assert.match(confirmed.reason, /到发布机上改/);
+  const target = confirmed.at + 3600e3;
+  const confirmedItems = [{ publishId, at: confirmed.at, state: confirmed.state, rev: confirmed.rev, to: new Date(target).toISOString() }];
+  const oldWrite = [...selected, "--request-id", "legacy-body", "--items", JSON.stringify(confirmedItems)];
+  const postsBeforeConsent = posted.length;
+  dropReplies = true;
+  assert.equal((await run(bundle, ...oldWrite)).status, "uncertain");
+  assert.equal(read(stateFile)[0].body.confirmedOk, undefined);
+  dropReplies = false;
+  await assert.rejects(run(source, ...oldWrite), (err) => {
+    const { error } = JSON.parse(err.cause.stdout);
+    assert.equal(error.code, "E_CONFIRMED_OK_REQUIRED");
+    assert.equal(error.conflicts[0].publishId, publishId);
+    return true;
+  });
+  assert.equal(posted.length - postsBeforeConsent, 3);
+  assert.deepEqual(read(stateFile), []);
+  assert.equal(store.getPublish(publishId).scheduled_at, confirmed.at);
+  assert.equal(core.open().prepare("SELECT count(*) AS count FROM event WHERE type='delivery.reschedule_failed' AND json_extract(payload_json, '$.error_code')='E_CONFIRMED_OK_REQUIRED'").get().count, 3);
+
+  const confirmedWrite = [...selected, "--request-id", "consented", "--items", JSON.stringify(confirmedItems)];
+  dropReplies = true;
+  assert.equal((await run(bundle, ...confirmedWrite, "--confirmed-ok")).status, "uncertain");
+  assert.deepEqual(read(stateFile)[0].body, { requestId: "consented", items: confirmedItems, confirmedOk: true });
+  await assert.rejects(run(source, ...confirmedWrite), /用于另一份改期内容/);
+  dropReplies = false;
+  const confirmedSaved = await run(source, ...confirmedWrite, "--confirmed-ok");
+  assert.equal(confirmedSaved.saved, true);
+  assert.deepEqual(confirmedSaved.outcomes.map(({ state, mode, to }) => [state, mode, to]), [["queued", "auto", target]]);
+  assert.doesNotMatch(confirmedSaved.message, /还要.*确认/);
+  assert.deepEqual(read(stateFile), []);
 
   await receiver.close();
   const old = createPublisherInbox({

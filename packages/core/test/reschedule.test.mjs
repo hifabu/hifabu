@@ -14,8 +14,9 @@ process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-reschedule-"));
 
 const core = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
-const { reschedulePublishes, describeReschedule } = await import("../src/reschedule.mjs");
+const { reschedulePublishes, describeReschedule, describeDeliveryReschedule, rescheduleDeliveryPublishes } = await import("../src/reschedule.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
+const { formatDeliveryReschedule } = await import("../src/maker-handlers.mjs");
 const { findCommand, parseArgs } = await import("../src/commands.mjs");
 const { createDispatcher } = await import("../src/daemon.mjs");
 const { updateConfig } = await import("../src/config.mjs");
@@ -107,6 +108,18 @@ const row = (id) => db().prepare("SELECT * FROM publish WHERE id = ?").get(id);
 const runsOf = (id) => db().prepare("SELECT * FROM run WHERE kind = 'publish' AND target_id = ? AND state IN ('queued','running')").all(id);
 const revOf = (id) => db().prepare("SELECT c.rev FROM publish p JOIN cut c ON c.id = p.cut_id WHERE p.id = ?").get(id).rev;
 const seen = (id, to) => ({ publishId: id, at: row(id).scheduled_at, state: row(id).state, rev: revOf(id), ...(to === undefined ? {} : { to }) });
+const deliveryItem = (id, to) => seen(id, new Date(to).toISOString());
+function deliverySchedule(work, ids) {
+  const accountId = "fixture";
+  const id = `dl_${seq.toString(16).padStart(12, "0")}`;
+  store.setRelayDelivery(`${accountId}.${id}`, {
+    state: "ingested", workId: work.workId, summary: { drafts: ids.map((publishId) => ({ publishId })) },
+  });
+  return {
+    read: () => describeDeliveryReschedule(accountId, id),
+    write: (body) => rescheduleDeliveryPublishes(accountId, id, body),
+  };
+}
 const shift = (ids, extra = { days: 1 }) => ({ requestId: nextId(), items: ids.map((id) => seen(id)), ...extra });
 const moveTo = (pairs, extra = {}) => ({ requestId: nextId(), items: pairs.map(([id, to]) => seen(id, to)), ...extra });
 const run = (args, ctx) => reschedulePublishes(args, ctx);
@@ -465,6 +478,14 @@ for (const [name, c] of Object.entries(BLOCKED)) {
     const reading = describeReschedule(f.ids.map((id) => ({ id })));
     assert.deepEqual(reading.map((r) => r.reschedulable), [false, true, true]);
     assert.equal(reading[0].rescheduleReason, err.conflicts[0].reason);
+    const delivery = deliverySchedule(f.work, f.ids);
+    const remote = delivery.read().find((r) => r.publishId === a);
+    assert.equal(remote.confirmedReschedulable, undefined);
+    assert.equal(remote.reason, err.conflicts[0].reason);
+    const remoteError = rejected(() => delivery.write({
+      requestId: nextId(), confirmedOk: true, items: f.ids.map((id) => deliveryItem(id, f.base + DAY)),
+    }), err.code);
+    assert.deepEqual(remoteError.conflicts, err.conflicts);
     const listed = calendar(f).find((r) => r.id === a);
     if (listed) assert.deepEqual([listed.reschedulable, listed.rescheduleReason], [false, err.conflicts[0].reason]);
     store.setEgressHolds({});
@@ -905,8 +926,7 @@ test("ACC-publish-at-06：改期后不再显示「原定…」，撤销恢复原
   assert.equal(shown(a).originalAt, at - HOUR);
 });
 
-test("ACC-publish-at-15/16: receipt bounds, pending-only states and atomic conflicts", async (t) => {
-  const { describeDeliveryReschedule, rescheduleDeliveryPublishes } = await import("../src/reschedule.mjs");
+test("ACC-publish-at-15/16: receipt bounds, blocked states and atomic conflicts", (t) => {
   const accountId = "account-a";
   const id = "dl_aabbccddeeff";
   const now = Date.now();
@@ -933,7 +953,7 @@ test("ACC-publish-at-15/16: receipt bounds, pending-only states and atomic confl
   assert.throws(() => describeDeliveryReschedule(accountId, "dl_112233445566", now), { code: "E_NOT_FOUND" });
   assert.deepEqual(new Set(view().map((row) => row.publishId)), new Set(ids.slice(0, 6)));
   const byId = new Map(view().map((row) => [row.publishId, row]));
-  assert.match(byId.get(queued).reason, /到发布机上改/);
+  assert.match(byId.get(queued).reason, /查不到这条是怎么排上队的/);
   assert.match(byId.get(deleted).reason, /删除/);
   const item = (publishId, to = at + 9 * HOUR) => {
     const { at, state, rev } = byId.get(publishId) ?? byId.get(pending);
@@ -970,7 +990,6 @@ test("ACC-publish-at-15/16: receipt bounds, pending-only states and atomic confl
 });
 
 test("ACC-publish-at-16: racing the delivery and calendar writers saves only one choice", async () => {
-  const { describeDeliveryReschedule } = await import("../src/reschedule.mjs");
   const g = newGroup();
   const work = newWork();
   const at = Date.now() + DAY;
@@ -989,4 +1008,89 @@ test("ACC-publish-at-16: racing the delivery and calendar writers saves only one
   assert.equal(done.filter(({ code }) => code === "E_STALE").length, 1);
   assert.equal(store.getPublish(publishId).scheduled_at, done.find(({ result }) => result)?.result.moved[0].to);
   assert.equal(store.getPublish(publishId).state, "pending_confirm");
+});
+
+test("ACC-publish-at-20: strict consent, mixed outcomes, and idempotent replay", () => {
+  const g = newGroup();
+  const work = newWork(["自动", "手动", "草稿箱", "待确认"]);
+  const at = Date.now() + DAY;
+  const to = at + DAY;
+  const auto = draft(g, work, "bilibili", at, { approve: false });
+  const manual = draft(g, work, "xiaohongshu", at, { cut: 1, mode: "manual" });
+  const platformDraft = draft(g, work, "douyin", at, { cut: 2, mode: "draft" });
+  const pending = draft(g, work, "youtube", at, { cut: 3, approve: false });
+  const ids = [auto, manual, platformDraft, pending];
+  const delivery = deliverySchedule(work, ids);
+  const beforeApproval = deliveryItem(auto, to);
+  h["publish.approve"]({ publishId: auto });
+  const byId = new Map(delivery.read().map((item) => [item.publishId, item]));
+  for (const [id, mode] of [[auto, "auto"], [manual, "manual"], [platformDraft, "draft"]]) {
+    const item = byId.get(id);
+    assert.deepEqual([item.mode, item.reschedulable, item.confirmedReschedulable], [mode, false, true]);
+    assert.equal(item.reason, "已经确认了，请到发布机上改时间");
+  }
+  assert.equal(byId.get(pending).reschedulable, true);
+  assert.equal(byId.get(pending).mode, "auto");
+  assert.match(formatDeliveryReschedule({ drafts: [byId.get(auto)] }), /已经确认 · 到新时间会自动发/);
+  const stale = rejected(() => delivery.write({ requestId: nextId(), items: [beforeApproval] }), "E_CONFIRMED_OK_REQUIRED");
+  assert.equal(stale.conflicts[0].publishId, auto);
+  const batch = { requestId: nextId(), items: ids.map((id) => deliveryItem(id, id === manual ? at : to)) };
+  for (const flag of [{}, { confirmedOk: false }, { confirmedOk: "true" }]) {
+    const err = rejected(() => delivery.write({ ...batch, ...flag }), "E_CONFIRMED_OK_REQUIRED");
+    assert.deepEqual(new Set(err.conflicts.map((item) => item.publishId)), new Set(ids.slice(0, 3)));
+  }
+  const approved = { ...batch, confirmedOk: true };
+  const saved = delivery.write(approved);
+  assert.equal(saved.saved, true);
+  assert.deepEqual(saved.unchanged, [manual]);
+  assert.deepEqual(new Map(saved.outcomes.map(({ publishId, state, mode, from, to }) => [publishId, [state, mode, from, to]])),
+    new Map([[auto, ["queued", "auto", at, to]], [manual, ["queued", "manual", at, at]],
+      [platformDraft, ["queued", "draft", at, to]], [pending, ["pending_confirm", "auto", at, to]]]));
+  const human = formatDeliveryReschedule(saved);
+  assert.match(human, /^自动 · .*到新时间会自动发$/m);
+  assert.match(human, /^手动 · .*保持 .*到新时间提醒你手动发$/m);
+  assert.match(human, /^草稿箱 · .*到新时间送进平台草稿箱$/m);
+  assert.match(human, /^待确认 · .*还要在 Hifabu 里确认才会发$/m);
+  for (const id of [auto, platformDraft]) {
+    assert.equal(row(id).state, "queued");
+    assert.deepEqual(runsOf(id).map((r) => [r.state, r.run_after]), [["queued", to]]);
+  }
+  assert.equal(row(pending).state, "pending_confirm");
+  assert.deepEqual(runsOf(pending), []);
+  assert.deepEqual(runsOf(manual), []);
+  assert.deepEqual(delivery.write(approved), saved);
+  rejected(() => delivery.write({ ...batch, confirmedOk: false }), "E_REQUEST_REUSED");
+  rejected(() => delivery.write(batch), "E_REQUEST_REUSED");
+
+  const same = { requestId: nextId(), confirmedOk: true, items: [deliveryItem(auto, to)] };
+  const before = [row(auto), revOf(auto), runsOf(auto)];
+  const unchanged = delivery.write(same);
+  assert.equal(unchanged.saved, false);
+  assert.deepEqual(unchanged.unchanged, [auto]);
+  assert.deepEqual(unchanged.outcomes.map((item) => [item.state, item.mode, item.from, item.to]), [["queued", "auto", to, to]]);
+  assert.deepEqual([row(auto), revOf(auto), runsOf(auto)], before);
+  assert.deepEqual(delivery.write(same), unchanged);
+  assert.equal(db().prepare("SELECT type FROM event WHERE dedupe_key = ?").get(`delivery.reschedule:fixture:${same.requestId}`).type, "schedule.reschedule_recorded");
+});
+
+test("ACC-publish-at-20: confirmed delivery reschedule and another process claiming cannot both succeed", () => {
+  for (const claimFirst of [true, false]) {
+    const { work, pub, base } = card();
+    const publishId = pub.bilibili;
+    const delivery = deliverySchedule(work, [publishId]);
+    const request = { requestId: nextId(), confirmedOk: true, items: [deliveryItem(publishId, base + DAY)] };
+    const claim = () => peer({ claim: { publishId, at: base } });
+    if (claimFirst) {
+      assert.ok(claim().claimed);
+      rejected(() => delivery.write(request), "publish_started");
+      assert.equal(row(publishId).scheduled_at, base);
+    } else {
+      let during;
+      const saved = atNextBegin({ after: () => { during = claim(); } }, () => delivery.write(request));
+      assert.equal(saved.saved, true);
+      assert.match(during.error, /locked/);
+      assert.equal(claim().claimed, null);
+      assert.equal(peer({ claim: { publishId, at: base + DAY } }).claimed.runAfter, base + DAY);
+    }
+  }
 });

@@ -1124,7 +1124,7 @@ test("ACC-delete-08 两页只在展开菜单时查询，处理空结果、重试
     toggle(true);
     requests[3].resolve(handlers["work.delete"]({ workId: f.workId }));
     await tick();
-    assert.match(slot.innerHTML, /没有可删的内容/);
+    assert.match(slot.innerHTML, page === "works" ? /都已经发过，会保留/ : /没有可删的内容/);
     stale.resolve(before);
     await tick();
     assert.doesNotMatch(slot.innerHTML, /data-delete-path/);
@@ -1138,7 +1138,7 @@ test("ACC-delete-09 两个页面显示更新后的清单，收到拒绝后由人
     const original = handlers["work.delete"]({ workId: f.workId });
     const html = readFileSync(new URL(`../../web/public/${page}.html`, import.meta.url), "utf8");
     const script = html.slice(html.indexOf("  let showDelete;"), html.indexOf("    return open;") + "    return open;\n  }".length);
-    const message = {};
+    const message = { focus() {} };
     const contents = { replaceChildren() {} };
     const cancel = { focus() {} };
     let confirm;
@@ -1167,9 +1167,9 @@ test("ACC-delete-09 两个页面显示更新后的清单，收到拒绝后由人
   }
 });
 
-function batchPage(fixtures, { beforeCommit, commit } = {}) {
+function batchPage(fixtures, { beforeCommit, commit, recheck } = {}) {
   const html = readFileSync(new URL("../../web/public/works.html", import.meta.url), "utf8");
-  const script = html.slice(html.indexOf("  const selectWorks ="), html.indexOf("  // ---------------------------------------------------------------- 改时间"));
+  const script = html.slice(html.indexOf("  let showDelete;"), html.indexOf("  // ---------------------------------------------------------------- 改时间"));
   const elements = new Map();
   const pageEvents = new Map();
   let focused, loads = 0, previewsInFlight = 0, commitsInFlight = 0, mostPreviews = 0, mostCommits = 0;
@@ -1207,6 +1207,10 @@ function batchPage(fixtures, { beforeCommit, commit } = {}) {
         const workId = decodeURIComponent(path.match(/^\/api\/works\/([^/]+)\/delete$/)[1]);
         const execute = () => handlers["work.delete"]({ workId, ...body });
         if (!body.version) {
+          if (commits.some((entry) => entry.workId === workId)) {
+            reads.push(workId);
+            return recheck ? recheck(workId, execute) : execute();
+          }
           assert.equal(previews.has(workId), false);
           mostPreviews = Math.max(mostPreviews, ++previewsInFlight);
           try {
@@ -1228,10 +1232,6 @@ function batchPage(fixtures, { beforeCommit, commit } = {}) {
           commitsInFlight--;
         }
       },
-      async work(workId) {
-        reads.push(workId);
-        return { work: store.showWork(workId) };
-      },
     },
   });
   return {
@@ -1248,6 +1248,7 @@ test("ACC-delete-14/15 一次预览确认连续删除 50 个作品", async () =>
   assert.equal(page.previews.size, 50);
   assert.equal(page.stats().mostPreviews, 4);
   assert.match(page.el("batch-plan").innerHTML, /删掉 <b>50<\/b> 个作品/);
+  assert.doesNotMatch(page.el("batch-plan").innerHTML, /留下 <b>0<\/b>/);
   assert.match(page.el("batch-plan").innerHTML, /已经发到平台上的内容不会被删/);
   assert.equal(page.stats().focused, "batch-cancel");
   assert.match(page.el("batch-confirm").textContent, /50/);
@@ -1286,7 +1287,12 @@ test("ACC-delete-14/15 留下已发布作品、跳过正在发的作品，过期
   await page.el("batch-delete").fire("click");
   assert.match(page.el("batch-plan").innerHTML, /删掉 <b>3<\/b> 个作品/);
   assert.match(page.el("batch-plan").innerHTML, /留下 <b>2<\/b> 个已经发过的作品/);
-  assert.match(page.el("batch-plan").innerHTML, /跳过 1 个作品.*正在发/);
+  const [skippedDraft] = handlers["work.delete"]({ workId: runningWork.workId }).blocked;
+  const planText = page.el("batch-plan").innerHTML;
+  assert.match(planText, /跳过 1 个作品.*正在发/);
+  for (const text of [skippedDraft.cutTitle, skippedDraft.account, skippedDraft.nextStep]) {
+    assert.ok(planText.includes(text), text);
+  }
   const added = stale.draft("bilibili");
   await page.el("batch-confirm").fire("click");
   assert.deepEqual(page.commits.map(({ workId }) => workId), [whole, stale, partial, lost, last].map((w) => w.workId));
@@ -1307,6 +1313,68 @@ test("ACC-delete-14/15 留下已发布作品、跳过正在发的作品，过期
   assert.match(blocked.el("batch-plan").innerHTML, /<details open>.*正在发/);
   await blocked.el("batch-confirm").fire("click");
   assert.equal(blocked.commits.length, 0);
+});
+
+test("ACC-delete-15 回执丢失后核对所有账号组，区分仍在、无法核对和已不在列表", async () => {
+  const [otherGroup, unknown, gone] = Array.from({ length: 3 }, () => fixture());
+  const published = otherGroup.draft("bilibili");
+  move(published, "queued", "auto_running", "published");
+  const secondGroup = store.addGroup({ name: "另一账号组" }).id;
+  const accountId = store.addAccount({ platform: "bilibili", handle: "@other-group", groupId: secondGroup }).id;
+  const draft = store.createPublish({
+    workId: otherGroup.workId, cutId: otherGroup.cutIds[0], accountId, mode: "auto",
+  }).id;
+  assert.deepEqual(handlers["work.show"]({ workId: otherGroup.workId, group: otherGroup.groupId })
+    .work.cuts.flatMap((cut) => cut.publishes.map((p) => p.id)), [published]);
+  const page = batchPage([otherGroup, unknown, gone], {
+    commit(workId, execute) {
+      if (workId === gone.workId) execute();
+      throw new Error("连接中断");
+    },
+    recheck(workId, execute) {
+      if (workId === unknown.workId) throw new Error("仍然断网");
+      return execute();
+    },
+  });
+  await page.el("batch-delete").fire("click");
+  await page.el("batch-confirm").fire("click");
+  assert.deepEqual(page.commits.map(({ workId }) => workId), [otherGroup.workId, unknown.workId, gone.workId]);
+  assert.deepEqual(page.reads, [otherGroup.workId, unknown.workId, gone.workId]);
+  assert.equal(row(draft).state, "pending_confirm");
+  const issues = page.el("batch-issues").innerHTML;
+  assert.match(issues, /还看到 1 条：长片 · bilibili · @other-group/);
+  assert.match(issues, /没收到结果，请到各账号组核对/);
+  assert.match(issues, /没收到结果，重新核对后作品已不在列表/);
+  assert.match(page.el("batch-summary").textContent, /删了 0 个，留下 0 个，没删成 2 个，跳过 0 个。另核对到 1 个作品已不在列表/);
+  assert.deepEqual([...page.state.selectedWorks], [otherGroup.workId, unknown.workId]);
+  assert.throws(() => store.showWork(gone.workId), { code: "work_deleted" });
+
+  const skipped = batchPage([gone]);
+  await skipped.el("batch-delete").fire("click");
+  assert.match(skipped.el("batch-plan").innerHTML, /作品已经不在了/);
+  assert.equal(skipped.el("batch-confirm").hidden, true);
+});
+
+test("ACC-delete-15 删除请求挂起时，反复关闭对话框会恢复进度和焦点", async () => {
+  const f = fixture();
+  const pending = Promise.withResolvers();
+  const page = batchPage([f], { beforeCommit: () => pending.promise });
+  const dialog = page.el("batch-dialog");
+  await page.el("batch-delete").fire("click");
+  const run = page.el("batch-confirm").fire("click");
+  for (let i = 0; i < 2; i++) {
+    dialog.close();
+    assert.equal(dialog.open, true);
+    assert.equal(page.stats().focused, "batch-progress");
+    assert.equal(page.progress.at(-1), "正在删第 1 / 1 个");
+    assert.equal(page.el("batch-confirm").disabled, true);
+  }
+  pending.resolve();
+  await run;
+  assert.equal(dialog.open, false);
+  assert.equal(page.stats().focused, "batch-summary");
+  assert.equal(page.commits.length, 1);
+  assert.throws(() => store.showWork(f.workId), { code: "work_deleted" });
 });
 
 test("ACC-delete-15 断网后重读仍在的稿，离开页面只允许已发出的请求完成", async () => {

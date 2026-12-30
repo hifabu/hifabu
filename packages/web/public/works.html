@@ -236,7 +236,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     <div class="panel" id="batch-result" hidden>
       <p id="batch-summary" role="status" tabindex="-1"></p>
       <details id="batch-details" open hidden>
-        <summary>没删成和跳过的原因</summary>
+        <summary>查看删除明细</summary>
         <ul id="batch-issues"></ul>
       </details>
     </div>
@@ -244,7 +244,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
   </main>
   <dialog class="delete-dialog" id="delete-dialog" aria-labelledby="delete-title">
     <h2 id="delete-title">确认删除</h2>
-    <p data-delete-message role="status"></p>
+    <p data-delete-message role="status" tabindex="-1"></p>
     <div data-delete-list></div>
     <div class="acts">
       <form method="dialog"><button class="btn" type="submit" autofocus>取消</button></form>
@@ -759,7 +759,11 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     state.visibleWorks = rows;
     const visibleIds = new Set(rows.map((w) => w.id));
     for (const id of state.selectedWorks) if (!visibleIds.has(id)) state.selectedWorks.delete(id);
-    if (batch?.phase === "preview" && batch.works.some((w) => !visibleIds.has(w.id))) batch.stopped = true;
+    if (batch?.phase === "preview" && !batch.stopped && batch.works.some((w) => !visibleIds.has(w.id))) {
+      batch.stopped = true;
+      batch = null;
+      shell.toast("筛选或列表已变化，已停止核对删除清单。请按当前结果重新选择。");
+    }
     updateWorkSelection();
     if (cal) return drawCal();
     document.getElementById("count").textContent = state.works.length ? `${state.works.length} 个作品` : "";
@@ -804,8 +808,9 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
       const list = await VK.request(path, { method: "POST", body: {} });
       if (!current()) return;
       if (!(list.removesWork || list.delete?.length)) {
+        const note = list.keep?.length && !list.blocked?.length ? "都已经发过，会保留" : "没有可删的内容";
         slot.innerHTML = anchor.hasAttribute("data-delete-empty")
-          ? '<span class="delete-menu-note">没有可删的内容</span>' : "";
+          ? `<span class="delete-menu-note">${note}</span>` : "";
         return;
       }
       slot.innerHTML = `<button class="more-item" type="button" data-delete-path="${esc(path)}">${esc(anchor.dataset.deleteLabel)}</button>`;
@@ -829,6 +834,9 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
   });
 
   let showDelete;
+  const deleteRowLabel = (row) => [row.cutTitle, pfName(row.platform), row.account].filter(Boolean).join(" · ");
+  const deleteRowReason = (row) => `${deleteRowLabel(row)}：${row.reason}${row.nextStep ? `。${row.nextStep}` : ""}`;
+
   function openDelete(button) {
     showDelete ??= setupDeleteDialog();
     return showDelete(button);
@@ -845,7 +853,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     function showDeleteList(list) {
       deleteRequest.list = list;
       const section = (label, rows) => `<p><b>${label}${rows.length} 条</b></p>` +
-        (rows.length ? `<ul>${rows.map((row) => `<li>${esc([row.cutTitle, pfName(row.platform), row.account].filter(Boolean).join(" · "))}：${esc(row.reason)}${row.nextStep ? `。${esc(row.nextStep)}` : ""}</li>`).join("")}</ul>` : "");
+        (rows.length ? `<ul>${rows.map((row) => `<li>${esc(deleteRowReason(row))}</li>`).join("")}</ul>` : "");
       deleteList.innerHTML = `<p>「${esc(list.title)}」${list.removesWork ? "将从作品列表移除。" : ""}</p>` +
         section(list.canDelete ? "将删除 " : "可删 ", list.delete) + section("留下 ", list.keep) + section("不能删 ", list.blocked) +
         `<p class="sub">${esc(list.note)}</p>`;
@@ -853,7 +861,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     }
 
     async function open(button) {
-      if (deleteDialog.open) return;
+      if (deleteDialog.open || deleteCancel.disabled) return;
       const request = { path: button.dataset.deletePath, anchor: button.closest("details")?.querySelector("summary") };
       deleteRequest = request;
       deleteDialog.querySelector("h2").textContent = button.textContent;
@@ -876,6 +884,12 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
       if (deleteCancel.disabled) event.preventDefault();
     });
     deleteDialog.addEventListener("close", () => {
+      if (deleteDialog.open) return;
+      if (deleteCancel.disabled) {
+        deleteDialog.showModal();
+        deleteMessage.focus();
+        return;
+      }
       deleteRequest?.anchor?.focus();
       deleteRequest = null;
     });
@@ -884,10 +898,12 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
       const { path, list } = deleteRequest;
       deleteCancel.disabled = deleteConfirm.disabled = true;
       deleteMessage.textContent = "正在删除…";
+      deleteMessage.focus();
       let result;
       try {
         result = await VK.request(path, { method: "POST", body: { version: list.version } });
       } catch (err) {
+        if (!deleteDialog.open) deleteDialog.showModal();
         deleteMessage.textContent = err.message;
         if (err.current) showDeleteList(err.current);
         else deleteConfirm.disabled = false;
@@ -955,6 +971,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
 
   const deleteWorkPath = (id) => `/api/works/${encodeURIComponent(id)}/delete`;
   const issueList = (issues) => issues.map(({ title, reason }) => `<li>${esc(title)}：${esc(reason)}</li>`).join("");
+  const goneAfterMissingResult = { gone: true, reason: "没收到结果，重新核对后作品已不在列表" };
 
   batchDelete.addEventListener("click", async () => {
     if (batch || !state.selectedWorks.size) return;
@@ -969,16 +986,18 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
         const { id, title } = works[index];
         try {
           const plan = await VK.request(deleteWorkPath(id), { method: "POST", body: {} });
-          const reason = plan.blocked?.map((p) => `${pfName(p.platform)}：${p.reason}`).join("；");
+          const blocked = plan.blocked?.map(deleteRowReason).join("；");
           previews[index] = plan.preview && plan.canDelete && plan.version
             ? { id, title, plan }
-            : { title, reason: reason || (plan.preview ? "没有可删的内容" : "没收到删除清单") };
+            : { title, reason: plan.workRemoved === true ? "作品已经不在了"
+              : blocked || (plan.keep?.length ? "都已经发过，会保留" : "没收到删除清单") };
         } catch (err) {
-          previews[index] = { title, reason: `没查到删除清单：${err.message}` };
+          previews[index] = { title, reason: err.code === "work_deleted" ? "作品已经不在了" : `没查到删除清单：${err.message}` };
         }
       }
     }
     await Promise.all(Array.from({ length: Math.min(4, works.length) }, previewNext));
+    if (batch !== job) return;
     if (job.stopped) {
       batch = null;
       updateWorkSelection();
@@ -989,8 +1008,9 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     job.items = previews.filter((p) => p.plan);
     job.skipped = previews.filter((p) => !p.plan);
     const removed = job.items.filter(({ plan }) => plan.removesWork).length;
+    const kept = job.items.length - removed;
     batchPlan.innerHTML = `<p>删掉 <b>${removed}</b> 个作品。</p>` +
-      `<p>留下 <b>${job.items.length - removed}</b> 个已经发过的作品，只删里面还没发的平台稿。</p>` +
+      (kept ? `<p>留下 <b>${kept}</b> 个已经发过的作品，只删里面还没发的平台稿。</p>` : "") +
       (job.skipped.length
         ? `<details${job.items.length ? "" : " open"}><summary>跳过 ${job.skipped.length} 个作品</summary><ul>${issueList(job.skipped)}</ul></details>`
         : "<p>跳过 0 个作品。</p>") +
@@ -1011,6 +1031,12 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     if (batch?.phase === "commit") event.preventDefault();
   });
   batchDialog.addEventListener("close", () => {
+    if (batchDialog.open) return;
+    if (batch?.phase === "commit") {
+      batchDialog.showModal();
+      batchProgress.focus();
+      return;
+    }
     if (batch?.phase !== "confirm") return;
     batch = null;
     updateWorkSelection();
@@ -1018,14 +1044,19 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
   });
 
   async function checkWorkAfterMissingResult({ id, plan }) {
+    const unknown = { reason: "没收到结果，请到各账号组核对" };
     try {
-      const { work } = await VK.work(id);
-      const wanted = new Set(plan.delete.map((p) => p.publishId));
-      const remaining = work.cuts.flatMap((cut) => cut.publishes).filter((p) => wanted.has(p.id)).length;
-      return `没收到结果，重新核对后作品仍在，清单中的平台稿在当前账号组还看到 ${remaining} 条`;
+      // 不带版本的删除预览涵盖所有账号组。稿件变为留下或不能删时，也仍然在。
+      const current = await VK.request(deleteWorkPath(id), { method: "POST", body: {} });
+      if (current.workRemoved === true) return goneAfterMissingResult;
+      const sections = [current.delete, current.keep, current.blocked];
+      if (!current.preview || !sections.every(Array.isArray)) return unknown;
+      const liveIds = new Set(sections.flat().map((p) => p.publishId));
+      const remaining = plan.delete.filter((p) => liveIds.has(p.publishId));
+      return { reason: `没收到结果，重新核对后作品仍在，清单中的平台稿还看到 ${remaining.length} 条` +
+        (remaining.length ? `：${remaining.map(deleteRowLabel).join("；")}` : "") };
     } catch (err) {
-      return err.code === "work_deleted" ? "没收到结果，重新核对后作品已不在列表"
-        : `没收到结果，也没能重新核对作品：${err.message}`;
+      return err.code === "work_deleted" ? goneAfterMissingResult : unknown;
     }
   }
 
@@ -1060,11 +1091,20 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     }
 
     batchProgress.textContent = "正在刷新作品列表…";
-    for (const item of failed) if (!item.reason) item.reason = await checkWorkAfterMissingResult(item);
+    let gone = 0;
+    for (const item of failed) {
+      if (item.reason) continue;
+      Object.assign(item, await checkWorkAfterMissingResult(item));
+      if (item.gone) {
+        gone++;
+        state.selectedWorks.delete(item.id);
+      }
+    }
     const issues = [...failed, ...job.skipped];
     const summary = document.getElementById("batch-summary");
     summary.textContent =
-      `删了 ${removed} 个，留下 ${kept} 个，没删成 ${failed.length} 个，跳过 ${job.skipped.length} 个`;
+      `删了 ${removed} 个，留下 ${kept} 个，没删成 ${failed.length - gone} 个，跳过 ${job.skipped.length} 个` +
+      (gone ? `。另核对到 ${gone} 个作品已不在列表` : "");
     try {
       await load();
     } catch (err) {

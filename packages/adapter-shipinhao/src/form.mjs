@@ -10,7 +10,8 @@
 //   · 封面编辑框第一次常常点不开，最多点三次；另一张卡片已有图时会先弹「直接编辑」；
 //   · 封面上传中「确认」会变成转圈并吞掉点击，等它回来再点。
 
-import { statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
+import { extname } from "node:path";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { waitForVideoUpload } from "../../core/src/publish-flow.mjs";
 import { EXPIRED_DETAIL as EXPIRED } from "./login.mjs";
@@ -66,6 +67,114 @@ const visibleEdits = `(R) => [...(R?.querySelectorAll('.edit-btn') ?? [])].filte
 const dialogInput = `[...${R}.querySelectorAll('.weui-desktop-dialog__bd')].find((d) => d.offsetParent)?.querySelector('input[type=file][accept*=image]')`;
 const popover = `[...${R}.querySelectorAll('button')].find((e) => e.offsetParent && e.innerText.trim() === '直接编辑')`;
 const editorClosed = `!(${dialogInput} || ${popover})`;
+const coverCard = `(R, nth) => (${visibleEdits})(R)[nth]?.parentElement`;
+
+function previewOf(card) {
+  const image = [...(card?.querySelectorAll("img") ?? [])]
+    .find((img) => img.checkVisibility({ visibilityProperty: true, opacityProperty: true }));
+  const background = card?.querySelector("[style*=background-image]")?.style.backgroundImage;
+  const source = image?.currentSrc || image?.getAttribute("src")
+    || background?.match(/^url\(["']?(.*?)["']?\)$/)?.[1] || "";
+  return { image, source };
+}
+
+const previewSources = `(() => {
+  const root = ${R};
+  return (${visibleEdits})(root).slice(0, 2).map((edit) => {
+    const { image, source } = (${previewOf})(edit.parentElement);
+    return image && !image.naturalWidth ? '' : source;
+  });
+})()`;
+
+async function waitForCoverPreviews(tab, signal, maxCards = 2) {
+  let previous = [];
+  let stable = [];
+  // 给晚出现的第二张卡片和平台自动封面留一个有上限的观察窗口。
+  for (let poll = 0; poll < 13; poll++) {
+    signal?.throwIfAborted();
+    const current = await tab.eval(previewSources);
+    stable = current.map((source, nth) => source && source === previous[nth] ? source : null);
+    if (current.length >= maxCards && stable.every(Boolean)) break;
+    previous = current;
+    if (poll < 12) await sleep(350);
+  }
+  return stable;
+}
+
+function sampleCover(image) {
+  if (!image?.naturalWidth || !image.naturalHeight) return null;
+  const canvas = document.createElement("canvas");
+  const size = 16;
+  canvas.width = canvas.height = size;
+  const context = canvas.getContext("2d");
+  try {
+    context.imageSmoothingQuality = "high";
+    context.drawImage(image, 0, 0, size, size);
+    return {
+      ratio: image.naturalWidth / image.naturalHeight,
+      pixels: Array.from(context.getImageData(0, 0, size, size).data),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function sameCover(actual, expected) {
+  if (!actual || Math.abs(actual.ratio / expected.ratio - 1) > 0.02) return false;
+  let total = 0;
+  let outliers = 0;
+  for (const [index, pixel] of actual.pixels.entries()) {
+    const difference = Math.abs(pixel - expected.pixels[index]);
+    if (difference > 32) outliers++;
+    total += difference;
+  }
+  return total <= 8 * actual.pixels.length && outliers <= 0.05 * actual.pixels.length;
+}
+
+async function expectedCover(tab, path) {
+  const ext = extname(path).toLowerCase();
+  const mime = { ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp" }[ext] ?? "png";
+  const source = `data:image/${mime};base64,${readFileSync(path).toString("base64")}`;
+  const expected = await tab.eval(`async (source) => {
+    const image = document.createElement('img');
+    image.src = source;
+    await image.decode();
+    return (${sampleCover})(image);
+  }`, source).catch(() => null);
+  if (!expected) throw new AdapterError("asset_invalid", "封面文件无法解码");
+  return expected;
+}
+
+const checkCoverPreview = `async (nth, expected) => {
+  const sample = ${sampleCover};
+  const preview = () => (${previewOf})((${coverCard})(${R}, nth));
+  const { image, source } = preview();
+  let actual = sample(image);
+  if (!actual && source) {
+    // CSS 背景及不可直接读像素的图片，用浏览器允许的同源/CORS 方式解码。
+    const loaded = document.createElement('img');
+    loaded.crossOrigin = 'anonymous';
+    loaded.src = source;
+    let timer;
+    try {
+      actual = await Promise.race([
+        loaded.decode().then(() => sample(loaded), () => null),
+        new Promise((resolve) => { timer = setTimeout(resolve, 1500, null); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return { source, matches: !!source && source === preview().source && (${sameCover})(actual, expected) };
+}`;
+
+function waitForCoverMatch(tab, nth, expected, signal) {
+  return tab.waitFor(`async (nth, expected) => (await (${checkCoverPreview})(nth, expected)).matches`,
+    [nth, expected], {
+      timeout: 10e3, what: "封面卡片显示上传的图片",
+      beforePoll() { signal?.throwIfAborted(); return 0; },
+    }).catch(() => false);
+}
 
 async function coverPageSummary(tab) {
   const summary = await tab.eval(`(() => {
@@ -93,14 +202,8 @@ async function coverPageSummary(tab) {
   return `可见 .edit-btn：${summary.cards}；可见弹窗：${summary.dialog ? "有" : "无"}；弹窗内图片上传框：${summary.imageInput ? "有" : "无"}；可见按钮：${summary.buttons.join("、") || "无"}`;
 }
 
-async function uploadCover(tab, nth, img, captureCoverFailure) {
+async function uploadCover(tab, nth, img) {
   const visibleEdit = `(R) => (${visibleEdits})(R)[${nth}]`;
-  const preview = `(() => {
-    const card = (${visibleEdit})(${R})?.parentElement;
-    const img = card?.querySelector('img');
-    return img?.currentSrc || img?.getAttribute('src') || card?.querySelector('[style*=background-image]')?.style.backgroundImage || '';
-  })()`;
-  const before = await tab.eval(preview);
   const confirmBtn = visibleBtn("确认", true);
   let opened = "";
   let blocked = 0;
@@ -126,11 +229,10 @@ async function uploadCover(tab, nth, img, captureCoverFailure) {
     opened = await tab.waitFor(`${dialogInput} ? 'dialog' : ${popover} ? 'popover' : ''`, [], { timeout: 12e3, what: "封面编辑框" }).catch(() => "");
   }
   if (!opened) {
-    const shot = await captureCoverFailure?.().catch(() => null);
     const summary = await coverPageSummary(tab).catch(() => "页面结构摘要不可用");
     const attempt = clicks === 3 ? "点了三次「编辑」" : `尝试三次，点了 ${clicks} 次「编辑」`;
     const obstruction = blocked ? `（${blocked} 次落点被挡住或已不在封面卡片上）` : "";
-    throw new AdapterError("flaky_ui", `${attempt}，封面编辑框都没有打开${obstruction}；${summary}${shot ? `；现场截图：${shot}` : ""}`);
+    throw new AdapterError("flaky_ui", `${attempt}，封面编辑框都没有打开${obstruction}；${summary}`);
   }
   if (opened === "popover") {
     await clickOn(tab, visibleBtn("直接编辑", true), "直接编辑");
@@ -144,7 +246,6 @@ async function uploadCover(tab, nth, img, captureCoverFailure) {
     await clickOn(tab, confirmBtn, "确认");
     await tab.waitFor(editorClosed, [], { timeout: 20e3, what: "封面编辑框关闭" });
   }
-  await tab.waitFor(`(() => { const src = ${preview}; return src && src !== ${q(before ?? "")}; })()`, [], { timeout: 10e3, what: "封面卡片显示新图片" });
 }
 
 /**
@@ -188,41 +289,55 @@ async function fillDraftSteps(tab, plan, options) {
 
   const covers = plan.covers;
   const notes = [];
+  const uploadedCovers = [];
+  const labelOf = (nth) => nth === 0 ? "个人主页" : "分享";
+  const coverFailure = async (label, reason) => {
+    const shot = await captureCoverFailure?.().catch(() => null);
+    notes.push(`封面没设上：${label}封面，${reason}${shot ? `；现场截图：${shot}` : ""}`);
+  };
+  async function recoverCoverError(label, err) {
+    signal?.throwIfAborted();
+    if (await tab.eval(ON_LOGIN)) throw new AdapterError("auth", EXPIRED, { cause: err });
+    const reason = err.code && !(err instanceof AdapterError) ? "封面文件无法读取" : err.message;
+    await coverFailure(label, reason);
+    if (await tab.eval(editorClosed)) return null;
+    const cancel = await at(tab, visibleBtn("取消", true));
+    if (cancel) await tab.click(cancel);
+    else await tab.key("Escape", "Escape", 27);
+    const dismissed = await tab.waitFor(editorClosed, [], { timeout: 10e3, what: "取消封面编辑" }).catch(() => false);
+    if (dismissed) return null;
+    signal?.throwIfAborted();
+    if (await tab.eval(ON_LOGIN)) throw new AdapterError("auth", EXPIRED, { cause: err });
+    // 编辑框挡住表单时重开发表页。此时还没有点过「发表」。
+    await tab.goto(CREATE);
+    const fallback = await fillDraftSteps(tab, { ...plan, covers: null }, options);
+    return { ...fallback, notes: [...notes, "封面没设上：无法关闭编辑框，已用平台默认封面"] };
+  }
+
+  async function setCover(nth, before) {
+    const label = labelOf(nth);
+    const img = nth === 0 ? covers.profile : covers.share;
+    if (!img || !statSync(img, { throwIfNoEntry: false })?.isFile()) {
+      await coverFailure(label, img ? "封面文件不存在或不是文件" : "缺少封面文件路径");
+      return null;
+    }
+    const expected = await expectedCover(tab, img);
+    await uploadCover(tab, nth, img);
+    const confirmed = await waitForCoverMatch(tab, nth, expected, signal);
+    uploadedCovers.push({ nth, img, label, expected, before, confirmed, retried: false });
+    return null;
+  }
+
+  let want = 0;
   if (covers) {
     step("设置封面");
+    let previews = await waitForCoverPreviews(tab, signal);
     // 一张卡片传一张图：9:16 的成片一张（3:4 个人主页），16:9 的两张（再加 4:3 分享）。
-    const cards = await tab.eval(`(${visibleEdits})(${R}).length`);
-    const want = Math.max(1, Math.min(cards, 2));
-    const shots = [covers.profile, covers.share].slice(0, want);
-    for (const [nth, img] of shots.entries()) {
-      if (!img) continue;
-      const label = nth === 0 ? "个人主页" : "分享";
-      try {
-        if (!statSync(img, { throwIfNoEntry: false })?.isFile()) {
-          notes.push(`封面没设上：${label}封面文件不存在或不是文件`);
-          continue;
-        }
-        await uploadCover(tab, nth, img, captureCoverFailure);
-      } catch (err) {
-        signal?.throwIfAborted();
-        if (await tab.eval(ON_LOGIN)) throw new AdapterError("auth", EXPIRED, { cause: err });
-        const reason = err.code && !(err instanceof AdapterError) ? "封面文件无法读取" : err.message;
-        notes.push(`封面没设上：${label}封面，${reason}`);
-        if (!(await tab.eval(editorClosed))) {
-          const cancel = await at(tab, visibleBtn("取消", true));
-          if (cancel) await tab.click(cancel);
-          else await tab.key("Escape", "Escape", 27);
-          const dismissed = await tab.waitFor(editorClosed, [], { timeout: 10e3, what: "取消封面编辑" }).catch(() => false);
-          if (!dismissed) {
-            signal?.throwIfAborted();
-            if (await tab.eval(ON_LOGIN)) throw new AdapterError("auth", EXPIRED, { cause: err });
-            // 编辑框挡住表单时重开发表页。此时还没有点过「发表」。
-            await tab.goto(CREATE);
-            const fallback = await fillDraftSteps(tab, { ...plan, covers: null }, options);
-            return { ...fallback, notes: [...notes, "封面没设上：无法关闭编辑框，已用平台默认封面"] };
-          }
-        }
-      }
+    want = Math.max(1, previews.length);
+    for (let nth = 0; nth < want; nth++) {
+      if (nth > 0) previews = await waitForCoverPreviews(tab, signal, want);
+      const fallback = await setCover(nth, previews[nth]).catch((err) => recoverCoverError(labelOf(nth), err));
+      if (fallback) return fallback;
     }
   }
 
@@ -244,6 +359,39 @@ async function fillDraftSteps(tab, plan, options) {
   }
 
   step("回读表单");
+  if (covers && want === 1 && (await tab.eval(previewSources)).length === 2) {
+    const previews = await waitForCoverPreviews(tab, signal);
+    const fallback = await setCover(1, previews[1]).catch((err) => recoverCoverError("分享", err));
+    if (fallback) return fallback;
+  }
+  // 修复一张卡片也可能影响另一张，每次重设后重新检查全部已上传的封面。
+  while (uploadedCovers.length) {
+    signal?.throwIfAborted();
+    const mismatches = [];
+    for (const cover of uploadedCovers) {
+      const preview = await tab.eval(checkCoverPreview, cover.nth, cover.expected).catch(() => null);
+      if (!preview?.matches) mismatches.push({ cover, source: preview?.source });
+    }
+    const retry = mismatches.find(({ cover }) => !cover.retried)?.cover;
+    if (!retry) {
+      for (const { cover, source } of mismatches) {
+        const reason = cover.confirmed ? "确认后封面被替换" :
+          cover.before && cover.before === source ? "卡片仍显示上传前的封面" : "卡片无法确认显示上传的图片";
+        await coverFailure(cover.label, `${reason}，重设后仍未核对到上传的封面`);
+      }
+      break;
+    }
+    retry.retried = true;
+    try {
+      await waitForCoverPreviews(tab, signal, retry.nth + 1);
+      await uploadCover(tab, retry.nth, retry.img);
+      await waitForCoverMatch(tab, retry.nth, retry.expected, signal);
+    } catch (err) {
+      const fallback = await recoverCoverError(retry.label, err);
+      if (fallback) return fallback;
+      uploadedCovers.splice(uploadedCovers.indexOf(retry), 1);
+    }
+  }
   const form = await readForm(tab);
   const wrong = [];
   if (squash(form.description) !== squash(plan.description)) wrong.push("描述没有填成要发的内容");

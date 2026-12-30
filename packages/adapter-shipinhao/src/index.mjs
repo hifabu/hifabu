@@ -122,6 +122,13 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
       const screenshot = await capture(tab, accountId, "dry-run");
       return { dryRun: true, target, form: result.form, screenshot, ...(result.notes.length ? { notes: result.notes } : {}) };
     }
+    for (const note of result.notes) {
+      try {
+        onNote?.(note);
+      } catch {
+        // 回调失败时，发表成功仍从返回的 notes 记封面提示。
+      }
+    }
     const outcome = await publishFilledForm(tab, plan, {
       listTimeoutMs: fillOptions.listTimeoutMs, step, signal, beforeSubmit, withPublishOwnership,
       recordClick() {

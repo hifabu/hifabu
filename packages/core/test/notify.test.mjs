@@ -231,7 +231,8 @@ test("执行结果卡片把按钮收起来", () => {
   assert.match(JSON.stringify(card), /已重新排队/);
 });
 
-const refreshCollectCard = async (accountList) => {
+const refreshCollectCard = async (accountList, { legacy = false } = {}) => {
+  const { bindChannel, getBinding } = await import("../src/store.mjs");
   const { publishId, accountId } = seed();
   const now = Date.now();
   let at = now + 2;
@@ -243,7 +244,8 @@ const refreshCollectCard = async (accountList) => {
   recordSnapshot({ publishId, source: "api", status: "ok", capturedAt: now - 31 * 60e3, metrics });
   core.emit({ type: "collect.degraded", severity: "warn", publishId });
   const channel = fakeChannel();
-  const binding = { external_user_id: "ou_owner" };
+  if (legacy) bindChannel("feishu", "ou_owner");
+  const binding = legacy ? getBinding("feishu") : { external_user_id: "ou_owner" };
   await deliverPending({ channel, binding, now: now + 1 });
   const action = cardActions(channel.sent[0].card).find((v) => v.cmd === "collect.now");
   const evt = { operator_id: binding.external_user_id, message_id: "om_1", action_value: action };
@@ -263,8 +265,12 @@ const refreshCollectCard = async (accountList) => {
   ]);
   assert.equal(clicked.ok, true);
   assert.equal(duplicate.duplicate, true);
+  if (legacy) {
+    db().prepare("UPDATE meta SET value=json_remove(value, '$.bindingId') WHERE key=?").run("collect.card:feishu:om_1");
+  }
   await deliverPending({ channel, binding, now: now + 4 });
   assert.equal(channel.updates.length, 0, "任务完成前不显示历史数字");
+  if (legacy) assert.ok(db().prepare("SELECT value FROM meta WHERE key=?").get("collect.card:feishu:om_1"));
 
   at = now + 5;
   const runner = createRunner({ now: () => at, handlers: {
@@ -289,6 +295,10 @@ const refreshCollectCard = async (accountList) => {
 
 test("ACC-card-09 重抓指标未变、没有新快照，也在原卡更新数字", () => refreshCollectCard(false));
 test("ACC-data-02 按账号翻首屏后，飞书卡片仍按作品检查时间更新", () => refreshCollectCard(true));
+test("ACC-limit-03 升级前没有绑定代次的待更新记录保留到采集结束", async (t) => {
+  t.after(() => db().exec("DELETE FROM channel_binding; DELETE FROM meta WHERE key LIKE 'feishu.%';"));
+  await refreshCollectCard(false, { legacy: true });
+});
 
 // ---------------------------------------------------------------- 投递
 
@@ -597,7 +607,7 @@ test("命令报错时返回原因，并留一条 error 审计", async () => {
   assert.equal(db().prepare("SELECT result FROM command_audit WHERE idempotency_key='k3'").get().result, "error");
 });
 
-test("ACC-confirm-busy-03 整批和单条确认遇到真实写锁，原按钮与有效期保留，放锁后点一次只排一个任务", async () => {
+test("ACC-confirm-busy-03 整批和单条确认遇到真实写锁，保留操作键，放锁后点原按钮只排一个任务", async () => {
   const { createWork, createPublish } = await import("../src/store.mjs");
   const now = Date.now();
   const groupId = addGroup({ name: "等锁重试" }).id;
@@ -626,7 +636,13 @@ test("ACC-confirm-busy-03 整批和单条确认遇到真实写锁，原按钮与
       assert.deepEqual(busy, { ok: false, code: "publish_busy", message });
       assert.ok(JSON.stringify(channel.updates.at(-1).card).includes(message));
       const retry = cardActions(channel.updates.at(-1).card).find((a) => a.cmd === cmd && a.args.when === action.args.when);
-      assert.deepEqual(retry, action);
+      assert.equal(retry.key, action.key);
+      assert.deepEqual(retry.args, action.args);
+      if (cmd === "publish.approve") {
+        assert.equal(retry.exp, now + 1000 + 24 * 3600e3);
+      } else {
+        assert.deepEqual(retry, action);
+      }
       assert.equal(audit(), undefined, "写锁还在时既不会吃掉幂等键，也不会让审计错误盖掉忙碌提示");
       assert.equal(taskCount(), 0);
     } finally {

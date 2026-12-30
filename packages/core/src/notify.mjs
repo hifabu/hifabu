@@ -55,6 +55,14 @@ const currentBinding = (channel, binding) => !binding?.id || sameBinding(getBind
 const retryPrefix = (channel) => `${channel}.notify_retry:`;
 const authKeyOf = (channel) => `${channel}.notify_auth`;
 
+async function botReady(channel) {
+  try {
+    return (await channel.status?.())?.bot?.status === "ready";
+  } catch {
+    return false;
+  }
+}
+
 function writeCardMeta(conn, key, state) {
   conn.prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
     .run(key, JSON.stringify(state));
@@ -132,27 +140,33 @@ export async function deliverPending({ channel, binding, handlers = {}, log = ()
   if (delivering.has(channelName)) return { sent: 0, skipped: "in_progress" };
   delivering.add(channelName);
   try {
+    if (!currentBinding(channelName, binding)) return { sent: 0, skipped: "unbound" };
     const conn = open();
     const authKey = authKeyOf(channelName);
-    const auth = jsonOr(conn.prepare("SELECT value FROM meta WHERE key = ?").get(authKey)?.value, null);
-    if (auth && sameBinding(auth, binding) && !(binding.paired_at > auth.pairedAt)) {
-      try {
-        const status = await channel.status?.();
-        if (status?.bot?.status !== "ready") return { sent: 0, skipped: "authorization" };
-      } catch {
+    let auth = jsonOr(conn.prepare("SELECT value FROM meta WHERE key = ?").get(authKey)?.value, null);
+    if (auth && sameBinding(auth, binding)) {
+      const reconnected = binding.paired_at > auth.pairedAt;
+      if (auth.paused !== false && !reconnected && !await botReady(channel)) {
         return { sent: 0, skipped: "authorization" };
       }
+      if (!currentBinding(channelName, binding)) return { sent: 0, skipped: "unbound" };
+      if (reconnected || auth.paused !== false) {
+        // 让所有暂停前的投递立即到期，也覆盖分批处理和中途重启。
+        auth = { ...auth, paused: false, pairedAt: binding.paired_at, resumedAt: now };
+        writeCardMeta(conn, authKey, auth);
+      }
+    } else if (auth) {
+      conn.prepare("DELETE FROM meta WHERE key = ?").run(authKey);
+      auth = null;
     }
-    if (!currentBinding(channelName, binding)) return { sent: 0, skipped: "unbound" };
-    if (auth) conn.prepare("DELETE FROM meta WHERE key = ?").run(authKey);
     await refreshCollectedCards({ conn, channel, binding, log, now });
-    return await deliverEvents({ conn, channel, binding, handlers, settings, log, clock, limit });
+    return await deliverEvents({ conn, channel, binding, handlers, settings, log, clock, limit, auth });
   } finally {
     delivering.delete(channelName);
   }
 }
 
-async function deliverEvents({ conn, channel, binding, handlers, settings, log, clock, limit }) {
+async function deliverEvents({ conn, channel, binding, handlers, settings, log, clock, limit, auth }) {
   const tickAt = clock ?? Date.now();
   const channelName = channel.channel;
   const prefix = retryPrefix(channelName);
@@ -167,11 +181,11 @@ async function deliverEvents({ conn, channel, binding, handlers, settings, log, 
         AND e.type IN (${CARD_EVENT_TYPES.map(() => "?").join(",")})
         AND (e.type <> 'work.awaiting_confirm' OR e.created_at <= ?)
         AND (d.id IS NULL OR (d.state = 'failed'
-          AND COALESCE(json_extract(m.value, '$.nextAt'),
-            CASE WHEN d.attempted < 3 THEN d.sent_at + ? END, 0) <= ?))
+          AND (d.sent_at < ? OR COALESCE(json_extract(m.value, '$.nextAt'),
+            CASE WHEN d.attempted < 3 THEN d.sent_at + ? END, 0) <= ?)))
       ORDER BY e.created_at ASC LIMIT ?`,
   ).all(channelName, prefix, getChannelBoundary(channelName)?.seq ?? 0, cutoff,
-    ...CARD_EVENT_TYPES, tickAt - NEW_WORK_DELAY_MS, RETRY_AFTER_MS, tickAt, limit);
+    ...CARD_EVENT_TYPES, tickAt - NEW_WORK_DELAY_MS, auth?.resumedAt ?? 0, RETRY_AFTER_MS, tickAt, limit);
 
   let sent = 0;
   for (const raw of rows) {
@@ -185,7 +199,9 @@ async function deliverEvents({ conn, channel, binding, handlers, settings, log, 
       finishDelivery(conn, key, event.id, channelName, "skipped", null, now);
       continue;
     }
-    if (previous?.final && previous.inFlight) {
+    // 沿用已有的 final 字段记录是否换过编号，明确失败后仍用新号。
+    const alreadyRotated = previous?.final ?? false;
+    if (alreadyRotated && previous.inFlight) {
       finishDelivery(conn, key, event.id, channelName, "uncertain", null, now);
       reportCardFailed("飞书最后一次补发的结果暂时无法确认", { eventType: event.type, now });
       continue;
@@ -199,12 +215,12 @@ async function deliverEvents({ conn, channel, binding, handlers, settings, log, 
     }
 
     const uncertainSince = previous?.uncertainSince;
-    const final = uncertainSince != null && now - uncertainSince >= FEISHU_DEDUP_MS;
-    const idempotencyKey = final ? `again:${event.id}` : `event:${event.id}`;
+    const rotated = alreadyRotated || (uncertainSince != null && now - uncertainSince >= FEISHU_DEDUP_MS);
+    const idempotencyKey = rotated ? `again:${event.id}` : `event:${event.id}`;
     const state = {
       id: bindingGeneration(binding), external_user_id: binding.external_user_id, eventAt: event.created_at,
-      nextAt: now + retryDelay(raw.attempts), uncertainSince: final ? uncertainSince : uncertainSince ?? now,
-      final, inFlight: true,
+      nextAt: now + retryDelay(raw.attempts), uncertainSince: uncertainSince ?? now,
+      final: rotated, inFlight: true,
     };
     const claimed = inTransaction(() => {
       if (!currentBinding(channelName, binding)) return false;
@@ -221,12 +237,15 @@ async function deliverEvents({ conn, channel, binding, handlers, settings, log, 
       ({ messageId } = await channel.send({ openId: binding.external_user_id, card: stampCard(card, binding), idempotencyKey }));
     } catch (err) {
       const failure = deliveryFailureOf(err);
+      const authorization = failure === "authorization";
+      const paused = authorization && !await botReady(channel);
       inTransaction(() => {
-        if (failure === "authorization") {
-          writeCardMeta(conn, authKeyOf(channelName), { id: state.id, external_user_id: state.external_user_id, pairedAt: binding.paired_at });
-          writeCardMeta(conn, key, { ...state, uncertainSince, final: false, nextAt: now, inFlight: false });
-          conn.prepare("UPDATE delivery SET attempted=attempted-1 WHERE event_id=? AND channel=?").run(event.id, channelName);
-        } else if (final) {
+        if (authorization && currentBinding(channelName, binding)) {
+          writeCardMeta(conn, authKeyOf(channelName), {
+            id: state.id, external_user_id: state.external_user_id, pairedAt: binding.paired_at, paused, resumedAt: auth?.resumedAt,
+          });
+        }
+        if (failure === "unknown" && rotated) {
           conn.prepare("UPDATE delivery SET state='uncertain' WHERE event_id=? AND channel=?").run(event.id, channelName);
           conn.prepare("DELETE FROM meta WHERE key = ?").run(key);
         } else {
@@ -237,7 +256,7 @@ async function deliverEvents({ conn, channel, binding, handlers, settings, log, 
         reportCardFailed(err, { eventType: event.type, now });
       }, { immediate: true });
       log(`[notify] 投递失败 ${event.type}: ${err.message}`);
-      if (failure === "authorization") break;
+      if (paused) break;
       continue;
     }
     finishDelivery(conn, key, event.id, channelName, "sent", messageId ?? null, now);
@@ -373,9 +392,11 @@ function preflight({ action, operator, binding, now }) {
     return { ok: false, code: "broken", message: "按钮数据坏了，没法执行。" };
   }
   if (!parsed?.cmd) return { ok: false, code: "broken", message: "按钮数据坏了，没法执行。" };
-  if (!currentBinding("feishu", binding) ||
-      (parsed.binding != null ? parsed.binding !== binding.id : binding.id && getChannelBoundary("feishu"))) {
+  if (!currentBinding("feishu", binding) || (parsed.binding != null && parsed.binding !== binding.id)) {
     return { ok: false, code: "binding_changed", message: "这张卡片属于之前的飞书配对。" };
+  }
+  if (binding.id && parsed.binding == null) {
+    return { ok: false, code: "expired", message: OLD_CARD_GUIDE, parsed, legacy: true };
   }
   if (!Number.isFinite(parsed.exp) || parsed.exp < now) {
     return { ok: false, code: "expired", message: OLD_CARD_GUIDE, parsed };
@@ -596,7 +617,7 @@ function renderConfirm(cutId, options) {
   return readCard(() => renderConfirmIn(cutId, options));
 }
 
-function renderConfirmIn(cutId, { handlers, now, note = null, when = "scheduled", arrival = null, groupId = null, retry = null, cardKey = undefined }) {
+function renderConfirmIn(cutId, { handlers, now, note = null, when = "scheduled", arrival = null, groupId = null, cardKey = undefined }) {
   const { batch, perItem, first } = loadCut(cutId);
   const target = groupId ? [...batch, ...perItem].find((row) => row.group_id === groupId) : batch[0] ?? perItem[0];
   if (!target) return null;
@@ -604,11 +625,7 @@ function renderConfirmIn(cutId, { handlers, now, note = null, when = "scheduled"
   const found = publishBlockers([...batch, ...perItem].map((r) => r.publish_id));
   const { missing, blocked } = readingOf(handlers, cutId, target);
   const choice = confirmChoice({ cutId, now, blocked });
-  if (retry && when === "scheduled") {
-    choice.seen = retry.args.seen ?? null;
-    choice.choice = retry.args.at == null ? null : { ...choice.choice, at: retry.args.at, fixed: choice.choice?.fixed ?? [] };
-  }
-  const card = buildConfirmCard({
+  return buildConfirmCard({
     ...choice,
     cardKey,
     versions: confirmationCardVersions({ cutId }),
@@ -627,30 +644,22 @@ function renderConfirmIn(cutId, { handlers, now, note = null, when = "scheduled"
     note,
     when,
   });
-  if (retry) {
-    const actions = cardActions(card);
-    const button = actions.find((value) => value.cmd === retry.cmd && whenOf(value.args) === when);
-    if (!button) return null;
-    for (const value of actions) {
-      value.exp = Math.min(value.exp, retry.exp);
-      if (retry.key && value.cmd === retry.cmd) value.key = retry.key;
-    }
-    Object.assign(button, retry);
-  }
-  return card;
 }
 
 function busyConfirmCard(parsed, message, { handlers, now, log }) {
   const when = whenOf(parsed.args);
-  if (parsed.args?.cutId) {
-    try {
-      const card = renderConfirm(parsed.args.cutId, {
-        handlers, now, when, retry: parsed, note: { error: true, text: message },
-      });
-      if (card) return card;
-    } catch (err) {
-      log(`[channel] 重画确认卡失败：${err.message}`);
+  const note = { error: true, text: message };
+  try {
+    const card = parsed.args?.cutId ? renderConfirm(parsed.args.cutId, { handlers, now, when, note })
+      : renderSingleConfirmation(parsed.args?.publishId, now, note);
+    const button = cardActions(card).find((value) => value.cmd === parsed.cmd && whenOf(value.args) === when &&
+      value.args.cutId === parsed.args?.cutId && value.args.publishId === parsed.args?.publishId);
+    if (button) {
+      if (parsed.key) button.key = parsed.key;
+      return card;
     }
+  } catch (err) {
+    log(`[channel] 重画确认卡失败：${err.message}`);
   }
   const fallback = resultCard("发布机正忙", message, { ok: false });
   fallback.elements.push({ tag: "action", actions: [{
@@ -904,7 +913,7 @@ export async function handleCardEvent({ evt, channel, binding, handlers = {}, lo
   }
 
   // 已过期的旧按钮只读停用记录，其余操作仍走原来的过期判断。
-  if (gate.code === "expired" && Number.isFinite(gate.parsed.exp) && cmd === "publish.ack" &&
+  if (gate.code === "expired" && !gate.legacy && Number.isFinite(gate.parsed.exp) && cmd === "publish.ack" &&
       gate.parsed.args?.followupKind === RETIRED_BILIBILI_AI_FOLLOWUP && typeof gate.parsed.args.publishId === "string") {
     const result = getRetiredBilibiliAiFollowup(gate.parsed.args.publishId);
     if (result) {
@@ -916,7 +925,7 @@ export async function handleCardEvent({ evt, channel, binding, handlers = {}, lo
   // 旧卡上的已移除操作只刷新卡片，避免修改用户文案。
   const removedAction = gate.ok && isStripLinks(cmd, gate.parsed.args);
   const expired = gate.code === "expired" && Number.isFinite(gate.parsed.exp);
-  const tryExpired = expired && VERSIONED_COMMANDS.has(cmd) && gate.parsed.review;
+  const tryExpired = expired && !gate.legacy && VERSIONED_COMMANDS.has(cmd) && gate.parsed.review;
   const refresh = async () => {
     const card = refreshExpiredCard({ parsed: gate.parsed, channel, evt, handlers, now });
     const updated = await updateCard(channel, evt, card ?? buildCardResult({ title: "卡片已过期", lines: [OLD_CARD_GUIDE] }), log);
@@ -924,7 +933,7 @@ export async function handleCardEvent({ evt, channel, binding, handlers = {}, lo
     log(`[channel] ${message}`);
     return { ok: Boolean(removedAction && card && updated), ...(removedAction ? {} : { code: "expired" }), message };
   };
-  if (removedAction || (expired && !tryExpired)) return refresh();
+  if (removedAction || gate.legacy || (expired && !tryExpired)) return refresh();
 
   if (gate.ok) {
     const parsed = gate.parsed;
@@ -1048,7 +1057,7 @@ async function refreshCollectedCards({ conn, channel, binding, log, now }) {
   for (const { key, value } of rows) {
     const record = JSON.parse(value);
     const { publishId, runId, lastSnapshot, lastCheckedAt, messageId, operator, bindingId, requestedAt, retryAt = 0 } = record;
-    if (operator !== binding.external_user_id || (bindingId ?? null) !== bindingGeneration(binding) || now - requestedAt > DELIVERY_WINDOW_MS) {
+    if (operator !== binding.external_user_id || (bindingId != null && bindingId !== bindingGeneration(binding)) || now - requestedAt > DELIVERY_WINDOW_MS) {
       conn.prepare("DELETE FROM meta WHERE key = ? AND value = ?").run(key, value);
       continue;
     }

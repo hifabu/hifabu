@@ -4,6 +4,7 @@
 //   authed       lark-cli 里有用户身份（只给 `hifabu channel bind` 不带 open_id 的老路径用；接飞书本身不再需要）
 //   subscribed   开发者后台开通了按钮订阅
 //   sendfail     里面写一句话：发卡片就失败并带这句话
+//   callback     一条待转发的按钮事件，转发后删除
 import { readFileSync, writeFileSync, appendFileSync, existsSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 
@@ -96,6 +97,12 @@ if (args[0] === "event") {
   }
   if (args.includes("--timeout")) process.exit(0);
   console.log("ready event_key card.action.trigger");
+  setInterval(() => {
+    if (!has("callback")) return;
+    const event = readFileSync(f("callback"), "utf8");
+    unlinkSync(f("callback"));
+    console.log(event);
+  }, 25).unref();
   // 和真的 lark-cli 一样：stdin 关了（父进程没了）就退出，测试不会留下孤儿进程。
   process.stdin.on("end", () => process.exit(0));
   process.stdin.resume();
@@ -105,6 +112,9 @@ if (args[0] === "event") {
   console.log(JSON.stringify({ ok: true, data: { message_id: `om_${Date.now()}` } }));
   process.exit(0);
 } else if (args[0] === "api") {
+  if (args[1] === "PATCH" && args[2].startsWith("/open-apis/im/v1/messages/")) {
+    appendFileSync(f("updated.log"), JSON.stringify({ path: args[2], data: JSON.parse(args[args.indexOf("--data") + 1]) }) + "\n");
+  }
   console.log(JSON.stringify({ ok: true, data: {} }));
   process.exit(0);
 } else {

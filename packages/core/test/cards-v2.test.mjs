@@ -985,6 +985,51 @@ test("ACC-limit-03 非配对人、换绑或同一人解绑重绑都不能从旧�
   pending();
 });
 
+test("ACC-limit-03 解绑重绑后，原卡缺绑定代次时仅为当前绑定人重画", async (t) => {
+  const { ch, action, clickAction, pending } = await agedCardFixture(t);
+  const legacy = { ...action, exp: Date.now() + H };
+  delete legacy.binding;
+  delete legacy.review;
+  store.unbindChannel("feishu");
+  store.bindChannel("feishu", OPERATOR);
+  assert.equal((await clickAction(legacy, { operator: "ou_stranger" })).code, "operator");
+  assert.equal(ch.updates().length, 0);
+  assert.deepEqual(await clickAction(legacy), { ok: false, code: "expired", message: "卡片已刷新，再点一次" });
+  pending();
+  const refreshed = cb(ch.updates().at(-1).card, "publish.approve");
+  assert.equal(refreshed.binding, store.getBinding("feishu").id);
+  assert.equal((await clickAction(refreshed)).ok, true);
+});
+
+test("ACC-limit-03 发布机忙碌重画后，另一个按钮过期仍能点一次执行", async (t) => {
+  const { f, ch, action, clickAction, pending } = await agedCardFixture(t);
+  const clickAt = action.review.issuedAt + H;
+  const press = (value, now) => handleCardEvent({
+    evt: { action_value: value, operator_id: OPERATOR, message_id: ch.sent()[0].messageId },
+    channel: ch, binding: store.getBinding("feishu"), handlers, now,
+  });
+  const writer = new DatabaseSync(core.paths().db);
+  try {
+    writer.exec("BEGIN IMMEDIATE");
+    assert.equal((await press(action, clickAt)).code, "publish_busy");
+  } finally {
+    writer.close();
+  }
+  pending();
+  const refreshed = ch.updates().at(-1).card;
+  const retry = cb(refreshed, "publish.approve");
+  const immediate = cards.callbackValues(refreshed).find((v) => v.cmd === "publish.approve" && v.args.when === "now");
+  assert.equal(retry.key, action.key);
+  assert.notEqual(immediate.key, action.key);
+  for (const button of [retry, immediate, cb(refreshed, "publish.skip")]) {
+    assert.equal(button.review.issuedAt, clickAt);
+    assert.equal(button.exp, clickAt + cards.CARD_TTL_MS);
+  }
+  assert.equal((await clickAction(immediate)).ok, true);
+  assert.equal(stateOf(f.pubs["0:douyin"]), "queued");
+  assert.equal((await clickAction(immediate)).duplicate, true);
+});
+
 test("ACC-limit-03 写锁取得前发生修改，拿到锁后重核并拒绝确认", async (t) => {
   const { f, clickAction, pending } = await agedCardFixture(t);
   const writer = new DatabaseSync(core.paths().db);

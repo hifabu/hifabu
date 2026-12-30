@@ -2,7 +2,7 @@
 // 页面只调命令（三端一致律），这里就按页面的方式调 HTTP：每一步状态自己往下走，没有「我弄好了」。
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync, unlinkSync } from "node:fs";
+import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync, renameSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync, spawn } from "node:child_process";
@@ -218,6 +218,39 @@ test("已建应用、没配对的发布机（所有者现在的状态）：回�
   st = await k.until((s) => s.bound && !s.create.running, "配对");
   assert.equal(st.externalUserId, "ou_from_registration");
   assert.equal(st.appId, "cli_fromreg", "旧应用被新应用覆盖");
+});
+
+test("ACC-limit-03 同一个人解绑重绑后，新发的测试卡点一次就执行", { skip: posixOnly }, async () => {
+  const owner = "ou_owner";
+  const k = await boot({ seed: `
+    import { writeFileSync } from "node:fs";
+    import { join } from "node:path";
+    import { bindChannel } from ${JSON.stringify(new URL("../../core/src/store.mjs", import.meta.url).href)};
+    bindChannel("feishu", ${JSON.stringify(owner)});
+    writeFileSync(join(process.env.FAKE_LARK_DIR, "profile"), "cli_fixture");
+    writeFileSync(join(process.env.FAKE_LARK_DIR, "subscribed"), "1");
+  ` });
+  const path = "/api/channels/feishu";
+  const old = await k.call("POST", path + "/bind", { openId: owner });
+  assert.ok(old.ok, JSON.stringify(old.json));
+  assert.ok((await k.call("POST", path + "/unbind")).ok);
+  const current = await k.call("POST", path + "/bind", { openId: owner });
+  assert.ok(current.ok, JSON.stringify(current.json));
+  assert.notEqual(current.data.id, old.data.id);
+  await k.until((s) => s.testSentAt, "重绑后自动发送测试卡");
+  const sent = await k.call("POST", path + "/test");
+  assert.ok(sent.ok, JSON.stringify(sent.json));
+  const card = JSON.parse(readFileSync(join(k.lark, "sent.log"), "utf8").trim().split("\n").at(-1));
+  const button = card.elements.find((el) => el.tag === "action").actions[0];
+  assert.equal(button.text.content, "点我验证闭环");
+  assert.equal(button.value.binding, current.data.id);
+  k.go("callback.new", JSON.stringify({ action_value: button.value, operator_id: owner, message_id: sent.data.messageId }));
+  renameSync(join(k.lark, "callback.new"), join(k.lark, "callback"));
+  const updates = join(k.lark, "updated.log");
+  await k.until(() => existsSync(updates) && readFileSync(updates, "utf8").includes(sent.data.messageId), "原测试卡显示执行结果");
+  const update = readFileSync(updates, "utf8").trim().split("\n").map(JSON.parse)
+    .find(({ path }) => path.endsWith("/" + sent.data.messageId));
+  assert.equal(JSON.parse(update.data.content).header.title.content, "Hifabu · 已处理");
 });
 
 for (const [mode, expected] of [["denied", /点了拒绝/], ["expired", /二维码过期了/], ["brand", /品牌.*对不上/]]) {

@@ -234,6 +234,7 @@ function retryOutbox(failures) {
     async send(payload) {
       calls.push(payload);
       const deliveryFailure = failures.shift();
+      if (deliveryFailure instanceof Error) throw deliveryFailure;
       if (deliveryFailure) throw Object.assign(new Error(deliveryFailure), { deliveryFailure });
       return { messageId: `om_${calls.length}` };
     },
@@ -241,7 +242,7 @@ function retryOutbox(failures) {
   return {
     calls,
     authorizationRestored() { authorized = true; },
-    tick: (now) => deliverPending({ channel: ch, binding: bound(), now }),
+    tick: (now, options) => deliverPending({ channel: ch, binding: bound(), now, ...options }),
   };
 }
 
@@ -301,19 +302,77 @@ test("ACC-limit-02 补发前检查最新状态和文案，已处理和超过七�
 });
 
 test("ACC-limit-02 飞书授权失效时停发，恢复后的第一轮立即补发", async () => {
-  seedPublish();
+  const offline = seedPublish();
   seedPublish();
   const now = Date.now();
-  const outbox = retryOutbox(["authorization"]);
+  db().prepare("UPDATE event SET created_at=? WHERE id=?").run(now - 1000, offline);
+  const outbox = retryOutbox(["rejected", "authorization"]);
   await outbox.tick(now);
-  assert.equal(outbox.calls.length, 1, "本轮剩余通知也暂停");
+  assert.equal(outbox.calls.length, 2);
+  seedPublish();
   core.close();
   await outbox.tick(now + 5e3);
-  assert.equal(outbox.calls.length, 1);
+  assert.equal(outbox.calls.length, 2, "授权未恢复时连新通知也暂停");
   outbox.authorizationRestored();
-  const result = await outbox.tick(now + 10e3);
-  assert.equal(result.sent, 2, "无需等待首次退避结束");
+  const result = await outbox.tick(now + 10e3, { limit: 1 });
+  assert.equal(result.sent, 1, "连断网后在退避的通知也立刻补发");
+  assert.equal(db().prepare("SELECT state FROM delivery WHERE event_id=?").get(offline).state, "sent");
+  core.close();
+  assert.equal((await outbox.tick(now + 15e3, { limit: 1 })).sent, 1, "重启后也不用等授权失败的退避");
+  assert.equal((await outbox.tick(now + 20e3)).sent, 1);
   assert.equal(store.getFeishuDelivery().failure, null);
+});
+
+test("ACC-limit-02 状态始终已接通但发送报授权失效，每五秒检查仍按退避发送并计次", async () => {
+  const eventId = seedPublish();
+  const now = Date.now();
+  const outbox = retryOutbox(Array(6).fill("authorization"));
+  outbox.authorizationRestored();
+  const at = [];
+  for (let offset = 0; offset < 10 * MINUTE; offset += 5e3) {
+    const before = outbox.calls.length;
+    await outbox.tick(now + offset);
+    if (outbox.calls.length > before) at.push(offset);
+  }
+  assert.deepEqual(at, [0, MINUTE, 6 * MINUTE]);
+  assert.equal(db().prepare("SELECT attempted FROM delivery WHERE event_id=?").get(eventId).attempted, 3);
+  await outbox.tick(now + 36 * MINUTE);
+  await outbox.tick(now + 36 * MINUTE + 2 * HOUR - 1);
+  assert.equal(outbox.calls.length, 4);
+  await outbox.tick(now + 36 * MINUTE + 2 * HOUR);
+  assert.equal(outbox.calls.length, 5);
+  assert.equal(db().prepare("SELECT attempted FROM delivery WHERE event_id=?").get(eventId).attempted, 5);
+});
+
+test("ACC-limit-02 首次结果不明，换号时仍断网，恢复后沿用新编号继续发出", async () => {
+  const eventId = seedPublish();
+  const now = Date.now();
+  const outbox = retryOutbox(["unknown", ...Array(4).fill("rejected")]);
+  const rotatedAt = 36 * MINUTE + 2 * HOUR;
+  for (const offset of [0, MINUTE, 6 * MINUTE, 36 * MINUTE, rotatedAt]) await outbox.tick(now + offset);
+  assert.deepEqual(outbox.calls.map(({ idempotencyKey }) => idempotencyKey),
+    [...Array(4).fill(`event:${eventId}`), `again:${eventId}`]);
+  assert.equal(db().prepare("SELECT state FROM delivery WHERE event_id=?").get(eventId).state, "failed");
+  core.close();
+  assert.equal((await outbox.tick(now + 3 * HOUR)).sent, 0, "断网三小时恢复后仍沿用退避");
+  assert.equal((await outbox.tick(now + rotatedAt + 2 * HOUR)).sent, 1);
+  assert.equal(outbox.calls.at(-1).idempotencyKey, `again:${eventId}`);
+  assert.equal(db().prepare("SELECT state FROM delivery WHERE event_id=?").get(eventId).state, "sent");
+});
+
+test("ACC-limit-02 dial tcp 超时一整天后，连通时仍按原编号补发", async () => {
+  const eventId = seedPublish();
+  const now = Date.now();
+  // 与 channel-feishu 的 send 分类测试使用同一个明确失败。
+  const timeout = Object.assign(new Error("dial tcp 203.0.113.1:443: i/o timeout"), { deliveryFailure: "rejected" });
+  const outbox = retryOutbox(Array(15).fill(timeout));
+  for (const offset of [0, MINUTE, 6 * MINUTE, 36 * MINUTE, ...Array.from({ length: 11 }, (_, i) => (36 * MINUTE) + (i + 1) * 2 * HOUR)]) {
+    assert.equal((await outbox.tick(now + offset)).sent, 0);
+  }
+  assert.equal((await outbox.tick(now + DAY)).sent, 0, "恢复时仍遵守发送间隔");
+  assert.equal((await outbox.tick(now + 36 * MINUTE + 24 * HOUR)).sent, 1);
+  assert.equal(outbox.calls.length, 16);
+  assert.deepEqual(new Set(outbox.calls.map(({ idempotencyKey }) => idempotencyKey)), new Set([`event:${eventId}`]));
 });
 
 test("ACC-limit-02 一小时内的不明结果沿用原编号，超出后只再补发一次", async () => {

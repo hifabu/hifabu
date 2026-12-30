@@ -254,7 +254,8 @@ async function checkScope(issue, dryRun, options) {
 
 /**
  * 代码样例和隐藏注释不能充当口径或 PR 答案。
- * 逐行扫一遍，谁先出现谁生效：围栏里的 `<!--` 是文字，注释里的围栏也是文字，`<pre>`、`<code>` 里的内容按代码处理。
+ * 逐行扫一遍，谁先出现谁生效：围栏里的 `<!--` 是文字，注释里的围栏也是文字，`<pre>`、`<code>` 里的内容按代码处理，
+ * 见到标签名就算开始，属性写到下一行也一样。
  * 围栏可以直接写在列表项后面（`- ~~~`）；缩进退回列表项以外时，没写结尾的围栏也随列表项结束。
  */
 function markdownProseLines(body) {
@@ -302,7 +303,7 @@ function markdownProseLines(body) {
         continue;
       }
       // 行内代码和转义的尖括号是字面文字，跳过；先遇到哪个算哪个。
-      const hit = /\\[\\`<]|(`+)(?!`).*?[^`]\1(?!`)|<!--|<(pre|code|script|style|textarea)(?=[\s>])[^>]*>/i.exec(rest);
+      const hit = /\\[\\`<]|(`+)(?!`).*?[^`]\1(?!`)|<!--|<(pre|code|script|style|textarea)(?=[\s>]|$)/i.exec(rest);
       if (!hit) { kept += rest; break; }
       const literal = hit[0][0] !== "<";
       kept += rest.slice(0, hit.index + (literal ? hit[0].length : 0));

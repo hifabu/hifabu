@@ -86,6 +86,11 @@ test("an unknown followup kind is rejected", () => {
   assert.throws(() => assertPublishResult(bad), /followup kind/);
 });
 
+test("ACC-aigc-05 retired Bilibili AI followups are not accepted in new publish results", () => {
+  const result = { id: "1", url: "u", visibility: "public", state: "published", followups: [{ kind: "declare_ai_generated" }] };
+  assert.throws(() => assertPublishResult(result), /未知的 followup kind.*declare_ai_generated/);
+});
+
 // ---------------------------------------------------------------- error codes
 
 test("every error code explains itself and says what to do", () => {

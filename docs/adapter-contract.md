@@ -97,11 +97,13 @@ interface PublishResult {
 }
 
 interface Followup {
-  kind: "declare_ai_generated" | "upload_captions" | "add_to_collection" | "set_visibility_public";
+  kind: "upload_captions" | "add_to_collection" | "set_visibility_public";
   hint: string;                            // 卡片上给人看的一句话
   verify?: "collection" | "captions" | "visibility";  // 有则系统自己核实（见 ARCHITECTURE §4.1）
 }
 ```
+
+B 站发布成功后可返回「加入合集」提醒。升级时，内核将旧的 B 站 AI 生成声明提醒关闭为 `waived` 并保留历史记录。
 
 core 按 `COVER_SPECS` 和适配器实际支持的比例挑封面。`PublishInput.covers` 有值时，适配器使用对应比例的路径。某比例缺失时使用平台默认。`COVER_SPECS` 中有但适配器尚未支持的比例会提示用户，例如 B 站已支持 4:3，16:9 暂时传不上去。
 

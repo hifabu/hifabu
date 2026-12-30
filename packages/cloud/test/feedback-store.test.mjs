@@ -255,11 +255,11 @@ test("ACC-userfb-store-01 独立连接并发提交，同一请求只写一次，
   const fixture = setup(t);
   const script = `
     import { openFeedbackStore } from ${JSON.stringify(storeModule)};
-    const [dir, userId, prefix] = process.argv.slice(1);
+    const [dir, userId, prefix, count] = process.argv.slice(1);
     const store = openFeedbackStore(dir, { clock: () => ${start}, quotas: { totalDailyCount: 5 } });
     const results = [];
     try {
-      for (let index = 0; index < 8; index++) {
+      for (let index = 0; index < Number(count); index++) {
         const clientId = index === 0 ? "shared" : prefix + index;
         try {
           results.push(store.submit(userId, { clientId, body: "演示", policyVersion: "demo-v1" }).id);
@@ -271,14 +271,17 @@ test("ACC-userfb-store-01 独立连接并发提交，同一请求只写一次，
       store.close();
     }
     console.log(JSON.stringify(results));`;
-  async function send(account, prefix) {
-    const { stdout } = await exec(process.execPath, ["--input-type=module", "-e", script, fixture.dir, account, prefix]);
+  async function send(account, prefix, count) {
+    const { stdout } = await exec(process.execPath, ["--input-type=module", "-e", script, fixture.dir, account, prefix, count]);
     return JSON.parse(stdout);
   }
-  const same = await Promise.all([send(user, "a"), send(user, "b")]);
+  // 同一账号先并发用掉 3 条，剩下的全站名额由两个账号并发争抢。
+  const same = await Promise.all([send(user, "a", 2), send(user, "b", 2)]);
   assert.equal(same[0][0], same[1][0]);
-  assert.deepEqual([...new Set(same.flat())].sort(), ["F-1", "F-2", "F-3", "F-4", "F-5"]);
-  assert.deepEqual(await send(other, "c"), []);
+  assert.equal(new Set(same.flat()).size, 3);
+  const site = await Promise.all([send(other, "a", 8), send("demo-third", "b", 8)]);
+  assert.equal(new Set(site.flat()).size, 2);
+  assert.deepEqual([...new Set([...same.flat(), ...site.flat()])].sort(), ["F-1", "F-2", "F-3", "F-4", "F-5"]);
   fixture.db((db) => {
     assert.equal(db.prepare("SELECT count(*) AS n FROM feedback_usage").get().n, 5);
     assert.equal(db.prepare("SELECT submissions FROM feedback_daily_usage").get().submissions, 5);

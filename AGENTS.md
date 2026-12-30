@@ -27,6 +27,7 @@
 - 适配器 `packages/adapter-<platform>`，`export default { platform, capabilities, ready, publish, collect }`。
 - 状态迁移必须走 `transitionPublish()`，非法迁移抛错。
 - 失败要留现场：`error_code` + 人话 + 事件；**静默失败是 P0**。
+- 不加自设限制：次数、时段、数量、大小、有效期限制和多出来的用户步骤，没有平台规定或说得出的损害就不写；工单没列的先问。原则见 `docs/PRD.md` §5.3。
 - 移植外部代码：文件头写 `// ported from <repo>@<sha> <path>`，剥离硬编码。
 
 ## 5. 常用命令

@@ -1271,10 +1271,16 @@ test("ACC-delete-14/15 留下已发布作品、跳过正在发的作品，过期
   const published = partial.draft("bilibili");
   const unpublished = partial.draft("youtube");
   const lostPublished = lost.draft("youtube");
-  const lostDraft = lost.draft("bilibili");
+  const otherGroup = store.addGroup({ name: "回执丢失测试账号组" }).id;
+  const otherAccount = store.addAccount({ platform: "bilibili", handle: "@lost-receipt", groupId: otherGroup }).id;
+  const lostDraft = store.createPublish({
+    workId: lost.workId, cutId: lost.cutIds[0], accountId: otherAccount, mode: "auto",
+  }).id;
   for (const id of [published, lostPublished]) {
     db().prepare("UPDATE publish SET state = 'published', published_at = ? WHERE id = ?").run(Date.now(), id);
   }
+  assert.deepEqual(handlers["work.show"]({ workId: lost.workId, group: lost.groupId })
+    .work.cuts.flatMap((cut) => cut.publishes.map((p) => p.id)), [lostPublished]);
   const pending = runningWork.draft("bilibili");
   move(pending, "queued", "auto_running");
   const page = batchPage([whole, runningWork, stale, partial, lost, last], {
@@ -1297,11 +1303,11 @@ test("ACC-delete-14/15 留下已发布作品、跳过正在发的作品，过期
   await page.el("batch-confirm").fire("click");
   assert.deepEqual(page.commits.map(({ workId }) => workId), [whole, stale, partial, lost, last].map((w) => w.workId));
   assert.equal(page.commits[1].version, page.previews.get(stale.workId).version);
-  assert.match(page.el("batch-summary").textContent, /删了 2 个，留下 1 个，没删成 2 个，跳过 1 个/);
+  assert.match(page.el("batch-summary").textContent, /删了 2 个，留下 2 个，没删成 1 个，跳过 1 个/);
   assert.match(page.el("batch-issues").innerHTML, /请重新查看删除清单/);
-  assert.match(page.el("batch-issues").innerHTML, /没收到结果，重新核对后作品仍在.*看到 0 条/);
+  assert.match(page.el("batch-issues").innerHTML, /没收到结果，重新核对后作品已保留，清单中的待删平台稿已全部清理/);
   assert.deepEqual(page.reads, [lost.workId]);
-  assert.deepEqual([...page.state.selectedWorks], [runningWork, stale, lost].map((w) => w.workId));
+  assert.deepEqual([...page.state.selectedWorks], [runningWork, stale].map((w) => w.workId));
   assert.deepEqual([published, unpublished, lostPublished, lostDraft, added, pending].map((id) => row(id).state),
     ["published", "canceled", "published", "canceled", "pending_confirm", "auto_running"]);
   assert.throws(() => store.showWork(last.workId), { code: "work_deleted" });
@@ -1353,6 +1359,33 @@ test("ACC-delete-15 回执丢失后核对所有账号组，区分仍在、无法
   await skipped.el("batch-delete").fire("click");
   assert.match(skipped.el("batch-plan").innerHTML, /作品已经不在了/);
   assert.equal(skipped.el("batch-confirm").hidden, true);
+});
+
+test("ACC-delete-15 回执丢失后，部分稿件仍在或原定移除的作品仍在时保留勾选", async () => {
+  const partial = fixture();
+  const published = partial.draft("youtube");
+  move(published, "queued", "auto_running", "published");
+  const removedDraft = partial.draft("bilibili");
+  const remainingDraft = partial.draft("douyin");
+  const whole = fixture();
+  const onlyDraft = whole.draft("bilibili");
+  const page = batchPage([partial, whole], {
+    commit(workId) {
+      remove({ publishId: workId === partial.workId ? removedDraft : onlyDraft });
+      throw new Error("连接中断");
+    },
+  });
+  await page.el("batch-delete").fire("click");
+  await page.el("batch-confirm").fire("click");
+  assert.deepEqual(page.reads, [partial.workId, whole.workId]);
+  assert.deepEqual([published, removedDraft, remainingDraft, onlyDraft].map((id) => row(id).state),
+    ["published", "canceled", "pending_confirm", "canceled"]);
+  assert.equal(store.showWork(whole.workId).id, whole.workId);
+  assert.match(page.el("batch-summary").textContent, /删了 0 个，留下 0 个，没删成 2 个，跳过 0 个/);
+  const issues = page.el("batch-issues").innerHTML;
+  assert.match(issues, /还看到 1 条：长片 · douyin/);
+  assert.match(issues, /清单中的待删平台稿已全部清理，但原定移除的作品仍在/);
+  assert.deepEqual([...page.state.selectedWorks], [partial.workId, whole.workId]);
 });
 
 test("ACC-delete-15 删除请求挂起时，反复关闭对话框会恢复进度和焦点", async () => {

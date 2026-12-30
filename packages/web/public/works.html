@@ -1053,8 +1053,13 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
       if (!current.preview || !sections.every(Array.isArray)) return unknown;
       const liveIds = new Set(sections.flat().map((p) => p.publishId));
       const remaining = plan.delete.filter((p) => liveIds.has(p.publishId));
-      return { reason: `没收到结果，重新核对后作品仍在，清单中的平台稿还看到 ${remaining.length} 条` +
-        (remaining.length ? `：${remaining.map(deleteRowLabel).join("；")}` : "") };
+      if (remaining.length) {
+        return { reason: `没收到结果，重新核对后作品仍在，清单中的平台稿还看到 ${remaining.length} 条：${remaining.map(deleteRowLabel).join("；")}` };
+      }
+      if (plan.removesWork) {
+        return { reason: "没收到结果，重新核对后清单中的待删平台稿已全部清理，但原定移除的作品仍在" };
+      }
+      return { kept: true, reason: "没收到结果，重新核对后作品已保留，清单中的待删平台稿已全部清理" };
     } catch (err) {
       return err.code === "work_deleted" ? goneAfterMissingResult : unknown;
     }
@@ -1067,43 +1072,43 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     batchCancel.disabled = batchConfirm.disabled = true;
     batchProgress.focus();
     let removed = 0, kept = 0;
-    const failed = [];
+    const issues = [];
     for (const [index, item] of job.items.entries()) {
       const { id, title, plan } = item;
       if (job.stopped) {
-        failed.push({ title, reason: "离开页面时还未发起删除" });
+        issues.push({ title, reason: "离开页面时还未发起删除" });
         continue;
       }
       batchProgress.textContent = `正在删第 ${index + 1} / ${job.items.length} 个`;
       try {
         const result = await VK.request(deleteWorkPath(id), { method: "POST", body: { version: plan.version } });
         if (typeof result.workRemoved !== "boolean") {
-          failed.push(item);
+          issues.push(item);
           continue;
         }
         if (result.workRemoved) removed++;
         else kept++;
         state.selectedWorks.delete(id);
       } catch (err) {
-        if (err.code) failed.push({ title, reason: err.code === "delete_list_changed" ? `${err.message}，请重新查看删除清单` : err.message });
-        else failed.push(item);
+        if (err.code) issues.push({ title, reason: err.code === "delete_list_changed" ? `${err.message}，请重新查看删除清单` : err.message });
+        else issues.push(item);
       }
     }
 
     batchProgress.textContent = "正在刷新作品列表…";
     let gone = 0;
-    for (const item of failed) {
+    for (const item of issues) {
       if (item.reason) continue;
       Object.assign(item, await checkWorkAfterMissingResult(item));
-      if (item.gone) {
-        gone++;
-        state.selectedWorks.delete(item.id);
-      }
+      if (item.gone) gone++;
+      if (item.kept) kept++;
+      if (item.gone || item.kept) state.selectedWorks.delete(item.id);
     }
-    const issues = [...failed, ...job.skipped];
+    const failed = issues.filter((item) => !item.gone && !item.kept).length;
+    issues.push(...job.skipped);
     const summary = document.getElementById("batch-summary");
     summary.textContent =
-      `删了 ${removed} 个，留下 ${kept} 个，没删成 ${failed.length - gone} 个，跳过 ${job.skipped.length} 个` +
+      `删了 ${removed} 个，留下 ${kept} 个，没删成 ${failed} 个，跳过 ${job.skipped.length} 个` +
       (gone ? `。另核对到 ${gone} 个作品已不在列表` : "");
     try {
       await load();

@@ -254,26 +254,59 @@ async function checkScope(issue, dryRun, options) {
 
 /**
  * 代码样例和隐藏注释不能充当口径或 PR 答案。
+ * 逐行扫一遍，谁先出现谁生效：围栏里的 `<!--` 是文字，注释里的围栏也是文字，`<pre>`、`<code>` 里的内容按代码处理。
  * 围栏可以直接写在列表项后面（`- ~~~`）；缩进退回列表项以外时，没写结尾的围栏也随列表项结束。
  */
 function markdownProseLines(body) {
-  let fence = null;
-  return (body ?? "").replace(/<!--[\s\S]*?(?:-->|$)/g, "").split(/\r?\n/).filter((line) => {
+  const out = [];
+  let fence = null; // { mark, indent }
+  let until = null; // 正在跨行的注释或 HTML 代码块，值是它的结束标记
+  let inList = false;
+  let prev = "blank"; // blank | code | text
+  for (const line of (body ?? "").split(/\r?\n/)) {
     if (fence) {
       const leftItem = line.trim() && /^ */.exec(line)[0].length < fence.indent;
       if (!leftItem) {
         const close = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line.slice(fence.indent));
         if (close && close[1][0] === fence.mark[0] && close[1].length >= fence.mark.length) fence = null;
-        return false;
+        continue;
       }
       fence = null;
     }
-    const open = /^( {0,3}(?:(?:[-*+]|\d{1,9}[.)]) {1,4})*)(`{3,}|~{3,})(.*)$/.exec(line);
-    // 反引号围栏的说明文字里不能再有反引号，否则是行内代码。
-    if (!open || (open[2][0] === "`" && open[3].includes("`"))) return true;
-    fence = { mark: open[2], indent: /\S/.test(open[1]) ? open[1].length : 0 };
-    return false;
-  });
+    if (!until) {
+      if (!line.trim()) { prev = "blank"; out.push(line); continue; }
+      const indented = /^(?: {4}| {0,3}\t)/.test(line);
+      if (indented && !inList && prev !== "text") { prev = "code"; out.push(line); continue; }
+      const open = /^( {0,3}(?:(?:[-*+]|\d{1,9}[.)]) {1,4})*)(`{3,}|~{3,})(.*)$/.exec(line);
+      if (open && !(open[2][0] === "`" && open[3].includes("`"))) {
+        fence = { mark: open[2], indent: /\S/.test(open[1]) ? open[1].length : 0 };
+        prev = "blank";
+        continue;
+      }
+      if (!indented) inList = /^ {0,3}(?:[-*+]|\d{1,9}[.)])\s/.test(line) || (inList && /^ /.test(line));
+      prev = "text";
+    }
+    let rest = line;
+    let kept = "";
+    while (rest) {
+      if (until) {
+        const end = until.exec(rest);
+        if (!end) break;
+        rest = rest.slice(end.index + end[0].length);
+        until = null;
+        continue;
+      }
+      // 行内代码和转义的尖括号是字面文字，跳过；先遇到哪个算哪个。
+      const hit = /\\[\\`<]|(`+)(?!`).*?[^`]\1(?!`)|<!--|<(pre|code|script|style|textarea)(?=[\s>])[^>]*>/i.exec(rest);
+      if (!hit) { kept += rest; break; }
+      const literal = hit[0][0] !== "<";
+      kept += rest.slice(0, hit.index + (literal ? hit[0].length : 0));
+      rest = rest.slice(hit.index + hit[0].length);
+      if (!literal) until = hit[2] ? new RegExp(`</${hit[2]}\\s*>`, "i") : /-->/;
+    }
+    if (kept.trim()) out.push(kept);
+  }
+  return out;
 }
 
 /** headingPattern 的第一组是标题的 #，同级或上级标题结束该节。 */

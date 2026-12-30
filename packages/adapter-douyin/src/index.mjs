@@ -250,8 +250,7 @@ export function createAdapter({
       maxPages: dailyCollectPages(PLATFORM),
       riskPattern: new RegExp(`${RISK_TEXT.source}|身份验证`, "i"),
       riskError: () => riskError("需要验证", "作品管理页"),
-      // 第一页就被拒时页面上还没有作品标题，整页的扫码登录也能认；之后只认登录页地址和弹层。
-      signedOut: (tab, hint) => tab.eval(page.loginShown, page.T.login, { dialogOnly: !(hint?.rejected && hint.pages === 0) }),
+      signedOut: (tab) => tab.eval(page.loginShown, page.T.login, { dialogOnly: true }),
       captureError: (tab, accountId) => capture(tab, accountId, "douyin-list"),
     }, { open });
   }

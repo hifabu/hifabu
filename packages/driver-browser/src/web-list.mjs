@@ -67,10 +67,10 @@ export function createWebList({
       const messages = [body?.message, body?.msg, body?.status_msg];
       if (messages.some((message) => typeof message === "string" && (riskPattern.test(message.trim()) || CODE_PROMPT.test(message.trim())))) throw risk();
     };
-    const checkPage = async (hint) => {
+    const checkPage = async () => {
       // Navigation can destroy the previous document's execution context.
       // 登录页自己带「验证码」字样，先判登录。
-      if (await signedOut?.(tab, hint).catch(() => false)) throw new AdapterError("auth", loginDetail);
+      if (await signedOut?.(tab).catch(() => false)) throw new AdapterError("auth", loginDetail);
       const state = await tab.eval(listPageState, riskPattern.source, CODE_PROMPT.source).catch(() => null);
       if (state === "risk") throw risk();
       if (state === "auth") throw new AdapterError("auth", loginDetail);
@@ -79,12 +79,19 @@ export function createWebList({
     // 解析结果带 settleMs 时，拒绝前在同一页继续看登录和验证；返回非空表示该停了。
     const settle = async (ms) => {
       const end = Math.min(Date.now() + ms, deadline);
+      const pause = () => timers.setTimeout(Math.max(1, Math.min(SETTLE_POLL, end - Date.now())), undefined, { signal });
+      let reading = null;
       for (;;) {
         const reason = await stop();
         if (reason) return reason;
-        await checkPage({ rejected: true, pages });
+        // 页面可能迟迟读不出来。读取和计时一起等，不让它拖过时限或挡住让路。
+        reading ??= checkPage().then(() => ({}), (error) => ({ error }));
+        const seen = await Promise.race([reading, pause()]);
+        if (seen?.error) throw seen.error;
         if (Date.now() >= end) return expired() ? "deadline" : null;
-        await timers.setTimeout(Math.min(SETTLE_POLL, end - Date.now()), undefined, { signal });
+        if (!seen) continue;
+        reading = null;
+        await pause();
       }
     };
     const finish = async (reason, complete) => {

@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { runInNewContext } from "node:vm";
 
 const { createAdapter, parseWorkPage } = await import("../src/index.mjs");
 const { normaliseCapabilities } = await import("../../core/src/contract.mjs");
@@ -106,8 +107,16 @@ test("ACC-douyin-data-02 普通业务码不是登录失效；只有明确退出�
 
 /**
  * 业务码 8、文字为空的假页面。screen(ms) 按第一次被拒后过去的时间给出页面上有什么：
- * login = 整页扫码登录，risk = listPageState 认出的验证页。时间用模拟时钟走。
+ * login = 整页扫码登录（dialog = 弹层登录），title = 有作品标题就叫「扫码登录」，risk = listPageState 认出的验证页。
+ * 登录判断跑真实的 loginShown。时间用模拟时钟走。
  */
+function loginDom({ login, dialog, title }) {
+  const leaf = (inside) => ({
+    offsetParent: {}, children: [], innerText: "扫码登录", checkVisibility: () => true,
+    closest: (selector) => (inside && selector.split(", ").includes(inside) ? {} : null),
+  });
+  return [...(title ? [leaf(null)] : []), ...(login ? [leaf(dialog ? '[role="dialog"]' : '[id^="douyin_login_"]')] : [])];
+}
 async function rejected(t, screen, { before = [], options = {}, onTick } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: SINCE });
   const site = fakeSite({ responses: [...before, { status_code: 8, status_msg: "" }] });
@@ -122,8 +131,10 @@ async function rejected(t, screen, { before = [], options = {}, onTick } = {}) {
     const tab = await open(args);
     return { ...tab, async eval(fn, ...rest) {
       if (fn.name === "loginShown") {
-        const { login, dialog } = now();
-        return Boolean(login && (dialog || !rest[1].dialogOnly));
+        const nodes = loginDom(now());
+        return runInNewContext(`(${fn})(...args)`, {
+          args: rest, location: { pathname: "/creator-micro/content/manage" }, document: { querySelectorAll: () => nodes },
+        });
       }
       if (fn.name === "listPageState") return now().risk ? "risk" : null;
       return tab.eval(fn, ...rest);
@@ -156,6 +167,22 @@ test("ACC-collect-robust-03 后面几页被拒时认登录弹层", async (t) => 
   const before = [workPage([work("7000000000000000001", "2031-03-04T02:00:00Z")], { hasMore: true })];
   const { error } = await rejected(t, (ms) => ({ login: ms >= 1000, dialog: true }), { before });
   assert.equal(error.code, "auth");
+});
+
+test("ACC-collect-robust-03 地址不变、整页换成扫码登录：第几页被拒都报登录失效", async (t) => {
+  const before = [workPage([work("7000000000000000001", "2031-03-04T02:00:00Z")], { hasMore: true })];
+  const { error } = await rejected(t, (ms) => ({ login: ms >= 1000 }), { before });
+  assert.equal(error.code, "auth");
+});
+
+test("ACC-collect-robust-03 作品标题就叫「扫码登录」：第一页和后面几页都不当成登录失效", async (t) => {
+  const page1 = workPage([work("7000000000000000001", "2031-03-04T02:00:00Z")], { hasMore: true });
+  for (const before of [[], [page1]]) {
+    await t.test(`前面收到 ${before.length} 页`, async (t) => {
+      const { error } = await rejected(t, () => ({ title: true }), { before });
+      assert.ok(ordinary(error), error.message);
+    });
+  }
 });
 
 test("ACC-collect-robust-03 同样的业务码但页面正常：等满 10 秒后按普通业务拒绝", async (t) => {

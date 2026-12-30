@@ -105,8 +105,8 @@ export function loginShown(texts, { dialogOnly = false } = {}) {
   if (/\/login/.test(location.pathname)) return true;
   return [...document.querySelectorAll("*")].some((e) => {
     if (!e.offsetParent || e.children.length !== 0 || !texts.includes((e.innerText || "").trim())) return false;
-    // 作品标题也可能是登录文案。采集时只认登录弹层里的可见提示。
-    return !dialogOnly || (e.closest('dialog[open], [role="dialog"], [aria-modal="true"], .semi-modal-content')
+    // 作品标题也可能是登录文案。采集时只认弹层或抖音登录组件里的可见提示；整页登录时地址不变，组件的 id 都以 douyin_login_ 开头。
+    return !dialogOnly || (e.closest('dialog[open], [role="dialog"], [aria-modal="true"], .semi-modal-content, [id^="douyin_login_"]')
       && e.checkVisibility({ opacityProperty: true, visibilityProperty: true }));
   });
 }

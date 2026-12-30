@@ -24,12 +24,12 @@ test("ACC-data-04: 作品列表可测，平台能力按 §8 分批开启（小�
 
 test("ACC-collect-robust-03: 只有带 settleMs 的拒绝才多看页面", async () => {
   for (const settleMs of [undefined, 300]) {
-    const hints = [];
+    let checks = 0;
     const refused = new Error("refused");
     const list = createWebList({
       platform: "fixture", label: "假平台", url: "https://example.invalid/", responsePattern: /./,
       parsePage: () => ({ posts: [], error: Object.assign(refused, { settleMs }) }),
-      signedOut: async (_tab, hint) => { hints.push(hint); return false; },
+      signedOut: async () => { checks += 1; return false; },
     }, {
       open: async () => ({
         goto: async () => {}, eval: async () => null, close: async () => {},
@@ -40,10 +40,44 @@ test("ACC-collect-robust-03: 只有带 settleMs 的拒绝才多看页面", async
     await assert.rejects(list({ accountId: "a" }), (error) => error.cause === refused);
     if (settleMs) {
       assert.ok(Date.now() - started >= settleMs);
-      assert.ok(hints.length > 1);
-      assert.deepEqual(hints[0], { rejected: true, pages: 0 });
+      assert.ok(checks > 1);
     } else {
-      assert.deepEqual(hints, [undefined]);
+      assert.equal(checks, 1);
+    }
+  }
+});
+
+test("ACC-collect-robust-03: 页面读不出来也不拖过总时限，不挡让路和中止", async () => {
+  for (const reason of ["deadline", "yield", "abort"]) {
+    let release;
+    const stuck = new Promise((resolve) => { release = resolve; });
+    const controller = new AbortController();
+    let yielding = false;
+    const list = createWebList({
+      platform: "fixture", label: "假平台", url: "https://example.invalid/", responsePattern: /./,
+      parsePage: () => ({ posts: [], error: Object.assign(new Error("refused"), { settleMs: 60e3 }) }),
+      signedOut: () => {
+        if (reason === "yield") yielding = true;
+        if (reason === "abort") setImmediate(() => controller.abort());
+        return stuck;
+      },
+    }, {
+      open: async () => ({
+        goto: async () => {}, eval: async () => null, close: async () => {},
+        collectJson: async (_match, request, { until }) => { await request(); await until([{ body: {}, status: 200 }]); },
+      }),
+    });
+    const guard = setTimeout(() => release(false), 20e3);
+    try {
+      const outcome = await Promise.race([
+        list({ accountId: "a", deadline: Date.now() + (reason === "deadline" ? 100 : 60e3), signal: controller.signal, shouldYield: () => yielding }),
+        stuck.then(() => "一直在等页面"),
+      ]);
+      assert.equal(outcome.stopReason, reason === "yield" ? "yield" : "deadline", reason);
+      assert.equal(outcome.complete, false);
+    } finally {
+      clearTimeout(guard);
+      release(false);
     }
   }
 });

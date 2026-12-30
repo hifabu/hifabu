@@ -11,17 +11,10 @@ import { bilibiliLoginEvidence } from "./publish-flow.mjs";
 import { pausedAccountIds } from "./egress.mjs";
 import { SampleUploadError, uploadSample } from "./stats-push.mjs";
 
-export const SAMPLE_REQUESTS = Object.freeze({
-  shipinhao: Object.freeze({
-    page: "https://channels.weixin.qq.com/platform/post/list",
-    hosts: Object.freeze(["channels.weixin.qq.com"]),
-    purpose: "要补视频号作品的播放和互动数据，需要一份数据样本。",
-  }),
-});
+export const SAMPLE_REQUESTS = Object.freeze({});
 
-// Enough samples have arrived from these platforms. Their adapters can still sample,
-// and samples already on the publisher can still be reviewed, sent and deleted.
-export const SAMPLE_DONE = Object.freeze(["bilibili", "douyin"]);
+// Existing local samples can still be listed, sent and deleted by the owner.
+export const SAMPLE_DONE = Object.freeze(["bilibili", "douyin", "shipinhao"]);
 
 export const SAMPLE_LIMITS = Object.freeze({ responses: 30, bytes: 2 * 1024 * 1024, timeoutMs: 90_000 });
 

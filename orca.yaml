@@ -1,0 +1,4 @@
+# 新建 worktree 后由 Orca 执行。
+scripts:
+  setup: |
+    npm install

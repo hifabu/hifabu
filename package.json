@@ -1,6 +1,6 @@
 {
   "name": "hifabu",
-  "version": "0.4.41",
+  "version": "0.4.42",
   "private": true,
   "description": "Local-first publish + own-account analytics control plane for multi-platform creators",
   "type": "module",

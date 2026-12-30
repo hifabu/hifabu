@@ -320,6 +320,30 @@ test("ACC-works-date-01 每行写「上传于 <日期> <时间>」，用 created
   assert.deepEqual(ids(), ["w_none", "w_old"], "筛选只看状态");
 });
 
+test("ACC-delete-14 全选覆盖全部搜索结果，搜索或筛选更新时移除不可见选择", async () => {
+  const works = Array.from({ length: 50 }, (_, i) => ({
+    id: `work-${i}`, title: i < 48 ? `同一系列 ${i}` : `另一系列 ${i}`,
+    status: { key: i % 2 === 0 ? "done" : "problem" }, platformList: [],
+  }));
+  const page = await renderWorksList(works);
+  const all = page.getEl("select-works");
+  page.typeSearch("同一系列");
+  all.checked = true;
+  all.fire("change");
+  assert.equal(page.getEl("selection-count").textContent, "已选 48 个");
+  page.clickData("data-f", "done");
+  assert.equal(page.getEl("selection-count").textContent, "已选 24 个");
+  assert.equal([...page.listHtml().matchAll(/data-select-work="[^"]+"[^>]* checked/g)].length, 24);
+  page.typeSearch("另一系列");
+  assert.equal(page.getEl("selection-actions").hidden, true);
+  assert.doesNotMatch(page.listHtml(), / checked/);
+  page.typeSearch("同一系列");
+  assert.doesNotMatch(page.listHtml(), / checked/);
+  page.getEl("list").fire("change", { target: { dataset: { selectWork: "work-2" }, checked: true } });
+  assert.equal(page.getEl("selection-count").textContent, "已选 1 个");
+  assert.equal(all.indeterminate, true);
+});
+
 const skipBrowser = browserReady() ?? (process.env.CI === "true" ? "CI 不跑真浏览器用例（实例竞态）" : false);
 
 test("ACC-works-date-01 1360 和 390 两种宽度不溢出，上传时间完整可见（真浏览器）", { skip: skipBrowser, timeout: 90e3 }, async () => {
@@ -371,6 +395,26 @@ test("ACC-works-date-01 1360 和 390 两种宽度不溢出，上传时间完整�
       assert.ok(m.cut <= 0, `${width}: 上传时间被截掉 ${m.cut}px`);
       assert.ok(m.inside, `${width}: 上传时间超出列表行`);
     }
+    const selection = await tab.eval(`(() => {
+      const checkbox = document.querySelector("[data-select-work]");
+      const all = document.querySelector("#select-works");
+      const label = checkbox.closest("label");
+      const rect = label.getBoundingClientRect();
+      checkbox.focus();
+      label.click();
+      return {
+        width: rect.width, height: rect.height,
+        label: checkbox.getAttribute("aria-label"), outsideLink: !checkbox.closest("a"),
+        checked: checkbox.checked, allChecked: all.checked,
+        focused: document.activeElement === checkbox, path: location.pathname,
+      };
+    })()`);
+    assert.ok(selection.width >= 44 && selection.height >= 44);
+    assert.match(selection.label, /^选择 很长的作品标题/);
+    assert.ok(selection.outsideLink && selection.checked && selection.allChecked && selection.focused);
+    assert.equal(selection.path, "/works");
+    await tab.eval(`document.querySelector('[data-view="month"]').click()`);
+    await tab.waitFor(`document.querySelector("#work-selection").hidden && !document.querySelector("[data-select-work]")`, [], { timeout: 25e3, what: "日历不显示选择控件" });
   } finally {
     await tab?.close?.().catch(() => {});
     await closeAllAccounts({ shutdown: true });

@@ -257,6 +257,7 @@ const encodedPowerShell = (script) => Buffer.from(script, "utf16le").toString("b
 const taskDir = () => join(paths().state, "tasks");
 const taskLauncher = (label) => join(taskDir(), createHash("sha256").update(label.toLowerCase()).digest("hex").slice(0, 24) + ".js");
 const taskReceipt = (label) => `${taskLauncher(label)}.pid.json`;
+const WINDOWS_CONTROL_TIMEOUT_MS = 120_000;
 
 function windowsControl(code, vars, operation) {
   const script = `$ErrorActionPreference = 'Stop'
@@ -270,8 +271,12 @@ ${code}
 }`;
   const r = run(powershell(), ["-NoProfile", "-NonInteractive", "-EncodedCommand", encodedPowerShell(script)], {
     env: { ...process.env, ...vars },
-    timeout: 15000,
+    timeout: WINDOWS_CONTROL_TIMEOUT_MS,
   });
+  if (r.error?.code === "ETIMEDOUT") {
+    throw Object.assign(new Error(`${operation}：等待 PowerShell 超时（${WINDOWS_CONTROL_TIMEOUT_MS / 1000} 秒），请重新运行安装命令`,
+      { cause: r.error }), { code: "windows_service_failed" });
+  }
   if (r.error || r.status !== 0) {
     throw Object.assign(new Error(`${operation}失败：${r.error?.message || r.stderr.trim() || r.stdout.trim() || `退出码 ${r.status}`}`), { code: "windows_service_failed" });
   }
@@ -288,7 +293,7 @@ $result.ProcessId
 `, { HIFABU_TASK_COMMAND: [wscript(), "//B", "//NoLogo", "//E:JScript", launcher].map(windowsArg).join(" ") }, operation));
 }
 
-function taskControl(label, code, vars = {}) {
+function taskControl(label, action, code, vars = {}) {
   if (!label || /[\\/:*?"<>|]/.test(label)) throw new Error(`Windows 计划任务名称无效：${label}`);
   return windowsControl(`
 $scheduler = New-Object -ComObject Schedule.Service
@@ -303,7 +308,7 @@ for ($i = 1; $i -le $tasks.Count; $i++) {
 if ($null -ne $task -and $task.Definition.Actions.Item(1).Arguments -cne $env:HIFABU_TASK_ARGUMENTS) {
   throw '同名任务属于另一个安装目录，请换一个 HIFABU_SERVICE_LABEL'
 }
-${code}`, { ...vars, HIFABU_TASK_NAME: label, HIFABU_TASK_ARGUMENTS: taskArguments(taskLauncher(label)) }, `计划任务 ${label} 操作`);
+${code}`, { ...vars, HIFABU_TASK_NAME: label, HIFABU_TASK_ARGUMENTS: taskArguments(taskLauncher(label)) }, `${action}计划任务 ${label}`);
 }
 
 const taskArguments = (launcher) => `//B //NoLogo //E:JScript "${launcher}"`;
@@ -415,14 +420,14 @@ $acl.AddAccessRule($rule)
 
 function registerWindowsTask(label, launcher) {
   const user = windowsControl("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value", {}, "读取当前 Windows 用户");
-  taskControl(label, `$null = $folder.RegisterTask($env:HIFABU_TASK_NAME, $env:HIFABU_TASK_XML, 6, $env:HIFABU_TASK_USER, $null, 3, $null)`, {
+  taskControl(label, "注册", `$null = $folder.RegisterTask($env:HIFABU_TASK_NAME, $env:HIFABU_TASK_XML, 6, $env:HIFABU_TASK_USER, $null, 3, $null)`, {
     HIFABU_TASK_USER: user,
     HIFABU_TASK_XML: renderWindowsTask({ user, host: wscript(), launcher }),
   });
 }
 
 function startWindowsTask(label) {
-  taskControl(label, `
+  taskControl(label, "启动", `
 if ($null -eq $task) { throw '找不到后台任务，重新运行安装命令' }
 if ($task.State -ne 4) { $null = $task.Run($null) }`);
 }
@@ -441,7 +446,7 @@ function readTaskReceipt(label) {
 }
 
 function windowsTaskState(label) {
-  return Number(taskControl(label, "if ($null -ne $task) { [int]$task.State } else { 0 }"));
+  return Number(taskControl(label, "查询", "if ($null -ne $task) { [int]$task.State } else { 0 }"));
 }
 
 async function stopWindowsTask(label) {
@@ -467,20 +472,26 @@ async function stopWindowsTask(label) {
 }
 
 function removeWindowsTask(label) {
-  taskControl(label, "if ($null -ne $task) { $folder.DeleteTask($env:HIFABU_TASK_NAME, 0) }");
+  taskControl(label, "删除", "if ($null -ne $task) { $folder.DeleteTask($env:HIFABU_TASK_NAME, 0) }");
   rmSync(taskLauncher(label), { force: true });
 }
 
-function updateWindowsPath(bin, remove = false) {
-  windowsControl(`
-$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
-$raw = $key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+const readWindowsPath = `
+$raw = if ($null -ne $key) { $key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) } else { '' }
 $parts = @()
 if ($raw) { $parts = $raw.Split(';') }
 function MatchesBin($part) {
   [Environment]::ExpandEnvironmentVariables($part.Trim().Trim('"')).TrimEnd('\\', '/') -ieq $env:HIFABU_TASK_BIN.TrimEnd('\\', '/')
 }
 $kept = @($parts | Where-Object { -not (MatchesBin $_) })
+`;
+
+function updateWindowsPath(bin, remove = false) {
+  const vars = { HIFABU_TASK_BIN: bin, HIFABU_TASK_REMOVE_PATH: remove ? "1" : "0" };
+  try {
+    windowsControl(`
+$key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+${readWindowsPath}
 if ($env:HIFABU_TASK_REMOVE_PATH -eq '1') {
   $next = $kept -join ';'
 } elseif ($kept.Count -eq @($parts).Count) {
@@ -501,7 +512,24 @@ public static class HifabuEnvironment {
   $null = [HifabuEnvironment]::SendMessageTimeout([IntPtr]0xffff, 0x1a, [UIntPtr]::Zero, 'Environment', 2, 250, [ref]$result)
 }
 $key.Close()
-`, { HIFABU_TASK_BIN: bin, HIFABU_TASK_REMOVE_PATH: remove ? "1" : "0" }, "更新当前用户 PATH");
+`, vars, "更新当前用户 PATH");
+  } catch (err) {
+    if (err.cause?.code !== "ETIMEDOUT") throw err;
+    // The registry write precedes the environment-change notification and may already be committed.
+    let present;
+    try {
+      present = windowsControl(`
+$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+${readWindowsPath}
+if ($null -ne $key) { $key.Close() }
+if ($kept.Count -lt @($parts).Count) { 'present' } else { 'absent' }
+`, vars, "核对当前用户 PATH");
+    } catch (checkError) {
+      err.message += `；${checkError.message}`;
+      throw err;
+    }
+    if (present !== (remove ? "absent" : "present")) throw err;
+  }
 }
 
 function deferWindowsUninstall(layout, log) {

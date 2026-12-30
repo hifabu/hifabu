@@ -1641,13 +1641,31 @@ async function inspectCoverVideo(asset, signal) {
   return { fingerprint, durationSec: fingerprint ? mp4DurationSeconds(asset) : null };
 }
 
+function coverFrameLockReason(conn, row, now) {
+  const started = "已经在发了，封面换不了";
+  if (RUNNING_STATES.includes(row.state) || PUBLISHED_STATES.has(row.state) || row.state === "draft_pending") {
+    return started;
+  }
+  if (row.state === "notify_pending" &&
+      (resultUnconfirmed(row) || submissionRecords(row).some((record) => record != null))) {
+    return started;
+  }
+  if (row.removed_at != null || (!CONFIRMABLE_STATES.includes(row.state) && row.state !== "queued")) {
+    return "这条稿当前不能换封面";
+  }
+  if (row.state === "queued" && (!(row.scheduled_at > now) || publishClaimed(conn, row.id) ||
+      submissionRecords(row).some((record) => record != null))) {
+    return started;
+  }
+  return null;
+}
+
 export async function setPublishCoverFrame({ publishId, timestampMs, assetSha256 }, { origin } = {}) {
   function editable() {
     const row = requireConfirmRow(publishId);
     if (row.platform !== TIKTOK_API) throw coded("cover_frame_platform", "只有 TikTok 官方接口平台稿可以选帧");
-    if (!CONFIRMABLE_STATES.includes(row.state) || row.removed_at != null) {
-      throw coded("cover_frame_locked", "这条稿已不在待确认状态，请先撤回再换封面");
-    }
+    const locked = coverFrameLockReason(open(), row, Date.now());
+    if (locked) throw coded("cover_frame_locked", locked);
     return row;
   }
   try {
@@ -1659,6 +1677,7 @@ export async function setPublishCoverFrame({ publishId, timestampMs, assetSha256
     const checkVideo = timestampMs > 0 || assetSha256 != null;
     const { fingerprint, durationSec } = checkVideo ? await inspectCoverVideo(asset) : {};
     return inTransaction(() => {
+      // 领取也走 BEGIN IMMEDIATE。读完视频后重读稿件、领取记录和当前时间。
       const row = editable();
       if (checkVideo) {
         const current = coverFrameAsset(publishId);
@@ -1803,7 +1822,7 @@ function workView(work, coverAdapters, preflightDraft) {
         ...(coverAdapters ? { cover: publishCoverView(p, work.meta_json, capability), covers: publishCoversView(p, work.meta_json, capability) } : {}),
         ...(coverAdapters && p.platform === TIKTOK_API ? {
           coverFrameVideoUrl: `/media/publish/${p.id}/video`,
-          coverFrameEditable: CONFIRMABLE_STATES.includes(p.state) && p.removed_at == null,
+          coverFrameEditable: !coverFrameLockReason(conn, p, now),
         } : {}),
         versionId: p.version_id,
         language: overrides.relayPublishedV1?.language ?? p.language ?? null,

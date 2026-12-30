@@ -67,6 +67,39 @@ async function openWorkPage(work, commands = {}) {
   return { main, click, edClick, edInput, toasts };
 }
 
+test("ACC-limit-04 作品页的待确认稿和未到点的已确认 TikTok 稿仍能换帧", async () => {
+  const scheduledAt = Date.now() + 3600e3;
+  const publish = (id, state, time, coverFrameEditable) => ({
+    id, platform: "tiktok-api", state, scheduledAt: time, coverFrameEditable, title: "平台稿",
+    coverFrameVideoUrl: `/media/publish/${id}/video`,
+    cover: { source: "video_frame", timestampMs: 700 },
+  });
+  const future = publish("future", "queued", scheduledAt, true);
+  const cut = { id: "cut", title: "成片", versions: [{ id: "v1", language: "zh" }], publishes: [
+    future,
+    { ...publish("restored", "pending_confirm", 1, true), reconfirmReason: "上次可能已经发出去了，先到 TikTok 里看一眼再确认" },
+    publish("due", "queued", 1, false),
+    publish("claimed", "queued", scheduledAt, false),
+    publish("running", "auto_running", scheduledAt, false),
+    publish("sent", "published", scheduledAt, false),
+  ] };
+  const { main, click } = await openWorkPage({ id: "scheduled", title: "预约的作品", cuts: [cut] });
+  const card = (id) => main.innerHTML.match(new RegExp(`data-tk-frame="${id}"[\\s\\S]*?</figure>`))?.[0];
+
+  await click({ seeOpen: cut.id });
+  assert.match(card("future"), /data-frame-open/);
+  assert.match(card("restored"), /data-frame-open/);
+  for (const id of ["due", "claimed", "running", "sent"]) {
+    assert.match(card(id), /data-frame-label>0:00\.7/);
+    assert.doesNotMatch(card(id), /data-frame-open/);
+  }
+  // 本页仍持有上次读取的可编辑标记，但刷新前排期已经到点。
+  future.scheduledAt = 1;
+  await click({ seeClose: "" });
+  await click({ seeOpen: cut.id });
+  assert.doesNotMatch(card("future"), /data-frame-open/);
+});
+
 test("ACC-ytvis-01 作品页 YouTube 改稿预选公开，保存为不公开或私享后显示在行上", async () => {
   const youtube = { id: "p_yt", platform: "youtube", state: "pending_confirm", title: "作品", versionId: "v1" };
   const other = { ...youtube, id: "p_dy", platform: "douyin" };

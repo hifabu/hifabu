@@ -161,11 +161,11 @@ export function createRunner({
 
   function claim(verifiedRoutes = new Map()) {
     const conn = db();
-    const at = now();
     const due = duePasses();
     refreshPublishPassRoutes({ accountIds: due.keys(), readSystem: readPassSystem });
     conn.exec("BEGIN IMMEDIATE");
     try {
+      const at = now();
       conn.prepare("UPDATE account SET paused_until=NULL, pause_reason=NULL WHERE paused_until <= ?").run(at);
       const next = conn.prepare(
         `SELECT r.id, r.kind, r.target_type, r.target_id, r.run_after, a.id AS account_id, a.platform,

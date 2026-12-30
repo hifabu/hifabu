@@ -563,13 +563,20 @@ window.VKPanel = function createPanel(state) {
       `${v.cover ? `<button class="link" type="button" data-cover-big="${esc(v.cover)}">看大图</button>` : ""}${failed}</div></div>`;
   }
 
+  function canEditFrame(p) {
+    if (!p.coverFrameEditable) return false;
+    const live = TK.pubs.get(p.id)?.live;
+    if (p.state === "queued") return p.scheduledAt > Date.now() && (!live || live.state === "queued");
+    return !live || Boolean(reconfirmReason(p));
+  }
+
   function frameCard(p) {
     const who = p.accountName || p.handle || "TikTok";
     const choice = frameChoice(p);
     const reason = frameFallbackReason(choice);
     return `<figure class="cvfig tk-frame-card" data-tk-frame="${esc(p.id)}" data-label="${esc(who)}" data-src="${esc(p.coverFrameVideoUrl)}" data-ms="${frameTimestamp(p)}"${choice?.firstFrameCover ? " data-first-frame-cover" : ""}>` +
       `<span class="cvthumb frame">${frameThumb(p, 96)}</span><figcaption><b>TikTok · ${esc(who)}</b><span data-frame-label>${frameCoverLabel(p)}</span></figcaption>` +
-      (p.coverFrameEditable && (!TK.pubs.get(p.id)?.live || reconfirmReason(p)) ? `<button class="btn" type="button" data-frame-open aria-expanded="false" aria-label="给 ${esc(who)} 换一帧">换一帧</button>` : "") +
+      (canEditFrame(p) ? `<button class="btn" type="button" data-frame-open aria-expanded="false" aria-label="给 ${esc(who)} 换一帧">换一帧</button>` : "") +
       `<span class="cvbad" data-frame-reason role="status"${reason ? "" : " hidden"}>${esc(reason)}</span></figure>`;
   }
 
@@ -1904,7 +1911,10 @@ window.VKPanel = function createPanel(state) {
         t.live = live;
         t.waitingLong = waitingLong;
         const card = document.querySelector(`[data-tk-frame="${CSS.escape(id)}"]`);
-        if (row?.coverFrameVideoUrl && card) renderSavedFrame(card, frameTimestamp(row), frameFallbackReason(frameChoice(row)), frameCoverLabel(row));
+        if (row?.coverFrameVideoUrl && card) {
+          renderSavedFrame(card, frameTimestamp(row), frameFallbackReason(frameChoice(row)), frameCoverLabel(row));
+          if (!canEditFrame(row)) lockFramePicker(id, card);
+        }
         if (changed) tkRedraw(id);
         if (finished) return;
         await new Promise((resolve) => setTimeout(resolve, elapsed >= 240_000 ? 10_000 : 1200));
@@ -1914,6 +1924,11 @@ window.VKPanel = function createPanel(state) {
     }
   }
 
+  function lockFramePicker(id, card = document.querySelector(`[data-tk-frame="${CSS.escape(id)}"]`)) {
+    card?.querySelector("[data-frame-open]")?.remove();
+    if (picker?.card.dataset.tkFrame === id && !picker.saving) closePicker(false);
+  }
+
   function tkRedraw(id) {
     const box = document.querySelector(`[data-tk="${CSS.escape(id)}"]`);
     if (!box) return;
@@ -1921,8 +1936,6 @@ window.VKPanel = function createPanel(state) {
     const pub = { id, handle: box.dataset.handle, state: "pending_confirm", title: t.caption, error: null };
     const status = tkStatus(pub, t);
     if (!status) return;
-    document.querySelector(`[data-tk-frame="${CSS.escape(id)}"] [data-frame-open]`)?.remove();
-    if (picker?.card.dataset.tkFrame === id && !picker.saving) closePicker(false);
     const [cls, line, more] = status;
     box.className = `solo tkset ${cls}`;
     box.querySelectorAll(":scope > :not(.sh)").forEach((n) => n.remove());
@@ -1952,6 +1965,7 @@ window.VKPanel = function createPanel(state) {
       await VK.request(`/api/publishes/${encodeURIComponent(id)}/edit`, { method: "POST", body });
       const result = await VK.request(`/api/publishes/${encodeURIComponent(id)}/now`, { method: "POST", body: { publishId: id } });
       t.live = { state: "queued", mode: draft ? "draft" : "auto", error: null, url: null, waitingForLogin: Boolean(result.waitingForLogin), accountId: box.dataset.accountId };
+      lockFramePicker(id);
       tkRedraw(id);
       tkPoll(id);
     } catch (err) {

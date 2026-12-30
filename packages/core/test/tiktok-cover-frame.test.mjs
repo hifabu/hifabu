@@ -23,6 +23,8 @@ const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { createDispatcher, startDaemon } = await import("../src/daemon.mjs");
 const { findCommand } = await import("../src/commands.mjs");
 const { publishInputFor, publishSubmissionLedger } = await import("../src/publish-flow.mjs");
+const { buildHandlers } = await import("../src/adapters.mjs");
+const { createRunner } = await import("../src/runner.mjs");
 const { default: adapter } = await import("../../adapter-tiktok-api/src/index.mjs");
 const { writeTokens } = await import("../../adapter-tiktok-api/src/settings.mjs");
 
@@ -79,6 +81,141 @@ const approve = (publishId) => {
   edit(publishId);
   return store.approvePublishes({ publishId, when: "now" });
 };
+const schedule = (publishId) => {
+  const at = Date.now() + 3_600_000;
+  edit(publishId, { at });
+  store.approvePublishes({ publishId });
+  return store.getPublish(publishId).scheduled_at;
+};
+
+test("ACC-limit-04 已确认可换封面，排期不变，领取后用新封面发", async (t) => {
+  const mock = await startMock({ statusSequence: ["PUBLISH_COMPLETE"] });
+  t.after(() => mock.close());
+  process.env.TIKTOK_API_BASE = mock.base;
+  process.env.TIKTOK_AUTH_BASE = mock.base;
+  process.env.TIKTOK_CLIENT_KEY = mock.state.clientKey;
+  process.env.TIKTOK_CLIENT_SECRET = mock.state.clientSecret;
+  const ref = "tiktok-api/scheduled-cover.json";
+  writeTokens(ref, { access_token: "test-only", expires_at: Date.now() + 7_200_000 });
+  const groupId = store.addGroup({ name: "排期换封面" }).id;
+  const accountId = store.addAccount({ platform: "tiktok-api", handle: "@scheduled-cover", credentialRef: ref, groupId }).id;
+  const item = draft({ accountId });
+  const { publishId } = item;
+  await select(publishId, 100);
+  const at = schedule(publishId);
+  assert.ok(at > Date.now());
+  assert.equal(view(item).coverFrameEditable, true);
+  await assert.rejects(select(publishId, 700, sha(video(1000))), { code: "cover_frame_changed" });
+  await assert.rejects(select(publishId, 2000), { code: "cover_frame_out_of_range" });
+  const response = await fetch(`${base}/api/publishes/${publishId}/cover-frame`, {
+    method: "POST", headers: { "content-type": "application/json", "x-vk-origin": "web" },
+    body: JSON.stringify({ timestampMs: 700, assetSha256: sha(video()) }),
+  });
+  assert.deepEqual(await response.json(), { ok: true, publishId, timestampMs: 700 });
+  assert.equal(store.getPublish(publishId).state, "queued");
+  assert.equal(store.getPublish(publishId).scheduled_at, at);
+  assert.equal(view(item).covers[0].timestampMs, 700);
+
+  const runner = createRunner({ now: () => at, concurrency: 1,
+    handlers: buildHandlers([{ platform: adapter.platform, adapter, cover: adapter.capabilities.cover, draft: true }]),
+  });
+  assert.equal(await runner.tick(), 1);
+  assert.equal(store.getPublish(publishId).state, "published");
+  const init = mock.state.requests.find(({ path }) => path.endsWith("/init/"));
+  assert.equal(JSON.parse(init.body).post_info.video_cover_timestamp_ms, 700);
+});
+
+test("ACC-limit-04 投稿结果待核对的稿撤回并恢复后可以换封面", async () => {
+  const item = draft();
+  const { publishId } = item;
+  await select(publishId, 100);
+  approve(publishId);
+  core.transitionPublish(publishId, "auto_running");
+  const ledger = publishSubmissionLedger("tiktok-api");
+  assert.ok(ledger.reserve(publishId));
+  core.transitionPublish(publishId, "notify_pending", {
+    reason: "result_unconfirmed", patch: { error_code: "result_unconfirmed" },
+  });
+  await assert.rejects(select(publishId, 200), { code: "cover_frame_locked", message: "已经在发了，封面换不了" });
+
+  store.dropPublish({ publishId });
+  store.restorePublish({ publishId });
+  assert.equal(view(item).coverFrameEditable, true);
+  assert.match(view(item).reconfirmReason, /上次可能已经发出去了/);
+  assert.deepEqual(await select(publishId, 200), { publishId, timestampMs: 200 });
+  assert.deepEqual(selected(publishId), { timestampMs: 200, assetSha256: sha(video()) });
+  assert.equal(store.getPublish(publishId).state, "pending_confirm");
+  assert.equal(ledger.hasPublishClick(publishId), true);
+});
+
+test("ACC-limit-04 上传开始后统一提示已经在发了，手动发的稿沿用原提示", async () => {
+  for (const [running, state] of [
+    ["auto_running", "published_limited"],
+    ["draft_running", "draft_pending"],
+    ["auto_running", "notify_pending"],
+  ]) {
+    const item = draft();
+    const { publishId } = item;
+    approve(publishId);
+    core.transitionPublish(publishId, running);
+    if (state === "notify_pending") assert.ok(publishSubmissionLedger("tiktok-api").reserve(publishId));
+    core.transitionPublish(publishId, state);
+    assert.equal(view(item).coverFrameEditable, false);
+    await assert.rejects(select(publishId, 200), { code: "cover_frame_locked", message: "已经在发了，封面换不了" });
+  }
+
+  const { publishId } = draft();
+  store.publishManual({ publishId });
+  await assert.rejects(select(publishId, 200), { code: "cover_frame_locked", message: "这条稿当前不能换封面" });
+});
+
+test("ACC-limit-04 校验视频期间到点、被领取或有提交记录，保存时拒绝", async (t) => {
+  for (const block of ["due", "claimed", "submitted"]) {
+    const item = draft();
+    const { publishId, file } = item;
+    await select(publishId, 100);
+    const at = schedule(publishId);
+    // 让指纹缓存失效，确保第二次选帧会打开视频。
+    writeFileSync(file, Buffer.concat([video(), Buffer.alloc(8)]));
+    const entered = Promise.withResolvers();
+    const released = Promise.withResolvers();
+    const original = fs.open;
+    const open = t.mock.method(fs, "open", async (path, ...args) => {
+      const handle = await original(path, ...args);
+      if (path === file) {
+        entered.resolve();
+        await released.promise;
+      }
+      return handle;
+    });
+    syncBuiltinESMExports();
+    const save = select(publishId, 700);
+    try {
+      await Promise.race([entered.promise, save.then(() => assert.fail("换帧没有重新校验视频"))]);
+      if (block === "due") t.mock.method(Date, "now", () => at);
+      if (block === "claimed") {
+        // 领取机已到点，写入方的时间仍在预约之前。单独验证 run 的锁定作用。
+        const others = core.open().prepare("SELECT id FROM account WHERE id <> ?").all(store.getPublish(publishId).account_id);
+        const run = createRunner({ now: () => at, heldLanes: () => others.map(({ id }) => id) }).claim();
+        assert.equal(run?.target_id, publishId);
+      }
+      if (block === "submitted") publishSubmissionLedger("tiktok-api").recordPublishClick(publishId, Date.now());
+      assert.equal(store.getPublish(publishId).state, "queued");
+      assert.equal(view(item).coverFrameEditable, false);
+      released.resolve();
+      await assert.rejects(save, { code: "cover_frame_locked", message: "已经在发了，封面换不了" });
+      assert.equal(selected(publishId).timestampMs, 100);
+      const event = core.open().prepare("SELECT payload_json FROM event WHERE publish_id = ? AND type = 'publish.cover_frame_rejected'").get(publishId);
+      assert.deepEqual(JSON.parse(event.payload_json), { error_code: "cover_frame_locked", message: "已经在发了，封面换不了" });
+    } finally {
+      released.resolve();
+      await save.catch(() => {});
+      open.mock.restore();
+      if (block === "due") Date.now.mock.restore();
+      syncBuiltinESMExports();
+    }
+  }
+});
 
 test("ACC-cover-10 CLI 通过发布机保存毫秒值", async (t) => {
   const { publishId } = draft();
@@ -132,7 +269,7 @@ test("ACC-cover-05/10/13、ACC-covers-07 命令权限、逐稿存储、A/B/A、�
   approve(publishId);
   for (const state of ["auto_running", "published"]) {
     core.transitionPublish(publishId, state);
-    await assert.rejects(select(publishId, 100), { code: "cover_frame_locked" });
+    await assert.rejects(select(publishId, 100), { code: "cover_frame_locked", message: "已经在发了，封面换不了" });
   }
 });
 
@@ -165,7 +302,7 @@ test("ACC-cover-09/11 确认后重交仍预览冻结视频，丢失时不回退�
   await select(publishId, 100);
   approve(publishId);
   assert.equal(view(item).coverFrameEditable, false);
-  await assert.rejects(select(publishId, 200), { code: "cover_frame_locked", message: /先撤回/ });
+  await assert.rejects(select(publishId, 200), { code: "cover_frame_locked", message: "已经在发了，封面换不了" });
   const replacement = video(1000, 2);
   await handlers["work.add"](put(asset(replacement)));
   assert.equal(view(item).covers[0].timestampMs, 100);

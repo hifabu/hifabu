@@ -808,6 +808,22 @@ function receiptWorktree(receipt) {
   return receipt?.worktreeId ?? (receipt?.effects ?? []).find((e) => e.kind === "worktree")?.id;
 }
 
+/**
+ * worker-start 新建 worktree 时，Orca 会把带 orca.yaml 的 setup 降成跳过（传了 --setup run 也一样），
+ * 手动 worktree create 不会。这里按回执补装依赖（ACC-harness-orca-32）。
+ * 只看回执、不改 Orca 的批准状态；装不上只告警，worker 已经在跑，不能因此当成派工失败。
+ */
+export function installSkippedSetup(receipt, exec = spawnSync) {
+  const setup = (receipt?.effects ?? []).find((e) => e.kind === "setup");
+  if (setup?.requested !== "run" || setup.state !== "skipped") return null;
+  const path = receiptWorktree(receipt)?.split("::")[1];
+  if (!path || !existsSync(join(path, "package.json"))) return null;
+  const r = exec("npm", ["install", "--no-audit", "--no-fund"], { cwd: path, encoding: "utf8", timeout: 5 * 60 * 1000 });
+  if (r.status === 0) return { ok: true, path };
+  const why = r.error?.message ?? `${r.stderr ?? ""}`.trim().split("\n").pop();
+  return { ok: false, path, why: why || `退出码 ${r.status}` };
+}
+
 const STOP_CHECK_MS = 10_000;
 const STOP_POLL_MS = 500;
 const stopPoll = new Int32Array(new SharedArrayBuffer(4));
@@ -870,6 +886,8 @@ function startWorker(ctx, { taskId, placement, channel, label, dryRun, retryOf }
   const created = receiptWorktree(r);
   const eff = r.launch?.effective;
   log(`  ✓ ${label}：dispatch=${r.dispatchId}${eff ? `（${eff.agent}${eff.model ? `/${eff.model}` : ""}）` : ""}${created ? ` worktree=${created.split("::")[1] ?? created}` : ""}`);
+  const deps = placement.worktreeId || placement.terminal ? null : installSkippedSetup(r);
+  if (deps) log(deps.ok ? "  · Orca 跳过了 setup，已补装依赖" : `  ⚠ ${label}：Orca 跳过了 setup，补装依赖也失败：${deps.why}（${deps.path}）`);
   return { dispatchId: r.dispatchId, worktreeId: created ?? placement.worktreeId ?? null };
 }
 

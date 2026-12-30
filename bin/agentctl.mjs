@@ -571,7 +571,7 @@ function issueDependencies(body) {
  */
 function userLimitsMissing(issue) {
   const stated = markdownProseLines(issue.body).some((line) =>
-    /^(?:[-*+] {1,3})?\*{0,2}对用户的限制\*{0,2}\s*[：:]\s*\*{0,2}\s*[^\s*]/.test(line));
+    /^(?:(?:[-*+]|\d{1,9}[.)])(?: {1,4}|\t))?\*{0,2}对用户的限制\*{0,2}\s*[：:]\s*\*{0,2}\s*[^\s*]/.test(line));
   return stated ? null : "没写对用户的限制：正文顶格加一行「**对用户的限制**：不新增」，或逐项列出并写明平台依据、去掉的具体损害（ACC-harness-orca-33）";
 }
 

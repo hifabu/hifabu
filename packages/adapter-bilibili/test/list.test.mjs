@@ -175,11 +175,12 @@ function withAccountMid(t) {
   db().exec("DELETE FROM meta WHERE key = 'collect.followers_requested:a1'");
 }
 
-test("ACC-bi-01 B 站先扣账，每个账号每天最多取一次粉丝总数", async (t) => {
+test("ACC-bi-01 ACC-collect-robust-01 B 站先记账，同一天再次采集照常取粉丝总数，快照一天一行", async (t) => {
   withAccountMid(t);
   let at = Date.UTC(2026, 11, 5, 8);
   t.mock.timers.enable({ apis: ["Date"], now: at });
   const now = () => at;
+  const followers = [42, 43, 0];
   let requests = 0;
   t.mock.method(globalThis, "fetch", async (url) => {
     const request = new URL(url);
@@ -187,19 +188,20 @@ test("ACC-bi-01 B 站先扣账，每个账号每天最多取一次粉丝总数",
     assert.equal(request.pathname, "/x/relation/stat");
     assert.equal(request.searchParams.get("vmid"), "123");
     assert.equal(store.getCollectBudget("a1", store.collectBudgetDay("bilibili", at)).pages, 2);
-    return Response.json({ code: 0, data: { mid: 123, follower: requests++ === 0 ? 42 : 0 } });
+    return Response.json({ code: 0, data: { mid: 123, follower: followers[requests++] } });
   });
   const budgeted = await adapter.list({ accountId: "a1", since: 0, pageBudget: 1, beforeFollowers: () => assert.fail("没额度不能取粉丝") });
   assert.equal(Object.hasOwn(budgeted, "followersTotal"), false);
   await runList("a1", now);
-  await runList("a1", now);
-  assert.equal(requests, 1);
-  assert.equal(db().prepare("SELECT pages FROM collect_budget").get().pages, 1);
-  at += DAY;
+  at += 36e5;
   t.mock.timers.setTime(at);
   await runList("a1", now);
   assert.equal(requests, 2);
-  assert.deepEqual(db().prepare("SELECT followers_total FROM account_follower_snapshot ORDER BY day").all().map((row) => row.followers_total), [42, 0]);
+  at += DAY;
+  t.mock.timers.setTime(at);
+  await runList("a1", now);
+  assert.equal(requests, 3);
+  assert.deepEqual(db().prepare("SELECT followers_total FROM account_follower_snapshot ORDER BY day").all().map((row) => row.followers_total), [43, 0]);
 });
 
 for (const code of [-412, -352]) {

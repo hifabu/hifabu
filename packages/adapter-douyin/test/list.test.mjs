@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { runInNewContext } from "node:vm";
 
 const { createAdapter, parseWorkPage } = await import("../src/index.mjs");
 const { normaliseCapabilities } = await import("../../core/src/contract.mjs");
@@ -102,6 +103,137 @@ test("ACC-douyin-data-02 普通业务码不是登录失效；只有明确退出�
     await assert.rejects(run(fakeSite(options)).promise, { code: "auth" });
   }
   assert.equal(parseWorkPage({ status_code: 0 }), null, "没有列表的响应不当成一页");
+});
+
+/**
+ * 业务码 8、文字为空的假页面。screen(ms) 按第一次被拒后过去的时间给出页面上有什么：
+ * login = 整页扫码登录（dialog = 弹层登录），title = 有作品标题就叫「扫码登录」，risk = listPageState 认出的验证页。
+ * 登录判断跑真实的 loginShown。时间用模拟时钟走。
+ */
+function loginDom({ login, dialog, title }) {
+  const leaf = (inside) => ({
+    offsetParent: {}, children: [], innerText: "扫码登录", checkVisibility: () => true,
+    closest: (selector) => (inside && selector.split(", ").includes(inside) ? {} : null),
+  });
+  return [...(title ? [leaf(null)] : []), ...(login ? [leaf(dialog ? '[role="dialog"]' : '[id^="douyin_login_"]')] : [])];
+}
+async function rejected(t, screen, { before = [], options = {}, onTick } = {}) {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: SINCE });
+  const site = fakeSite({ responses: [...before, { status_code: 8, status_msg: "" }] });
+  const open = site.driver.openAccount;
+  let since = null;
+  const now = () => {
+    if (site.served <= before.length) return {};
+    since ??= Date.now();
+    return screen(Date.now() - since);
+  };
+  site.driver.openAccount = async (args) => {
+    const tab = await open(args);
+    return { ...tab, async eval(fn, ...rest) {
+      if (fn.name === "loginShown") {
+        const nodes = loginDom(now());
+        return runInNewContext(`(${fn})(...args)`, {
+          args: rest, location: { pathname: "/creator-micro/content/manage" }, document: { querySelectorAll: () => nodes },
+        });
+      }
+      if (fn.name === "listPageState") return now().risk ? "risk" : null;
+      return tab.eval(fn, ...rest);
+    } };
+  };
+  const { promise } = run(site, options);
+  let outcome;
+  promise.then((value) => (outcome = { value }), (error) => (outcome = { error }));
+  let elapsed = 0;
+  while (!outcome) {
+    await new Promise((resolve) => setImmediate(resolve));
+    if (outcome) break;
+    assert.ok(elapsed <= 15e3, "等待没有结束");
+    t.mock.timers.tick(250);
+    elapsed += 250;
+    onTick?.(elapsed);
+  }
+  return { ...outcome, elapsed };
+}
+
+const ordinary = (error) => error.code === "platform_reject" && error.platformCode === "douyin_work_list_8" && !error.pause;
+
+test("ACC-collect-robust-03 业务码 8、文字为空，页面稍后才显示扫码登录：报登录失效", async (t) => {
+  const { error, elapsed } = await rejected(t, (ms) => ({ login: ms >= 3000 }));
+  assert.equal(error.code, "auth");
+  assert.ok(elapsed >= 3000 && elapsed < 10e3, `认出登录就结束：${elapsed}`);
+});
+
+test("ACC-collect-robust-03 后面几页被拒时认登录弹层", async (t) => {
+  const before = [workPage([work("7000000000000000001", "2031-03-04T02:00:00Z")], { hasMore: true })];
+  const { error } = await rejected(t, (ms) => ({ login: ms >= 1000, dialog: true }), { before });
+  assert.equal(error.code, "auth");
+});
+
+test("ACC-collect-robust-03 地址不变、整页换成扫码登录：第几页被拒都报登录失效", async (t) => {
+  const before = [workPage([work("7000000000000000001", "2031-03-04T02:00:00Z")], { hasMore: true })];
+  const { error } = await rejected(t, (ms) => ({ login: ms >= 1000 }), { before });
+  assert.equal(error.code, "auth");
+});
+
+test("ACC-collect-robust-03 作品标题就叫「扫码登录」：第一页和后面几页都不当成登录失效", async (t) => {
+  const page1 = workPage([work("7000000000000000001", "2031-03-04T02:00:00Z")], { hasMore: true });
+  for (const before of [[], [page1]]) {
+    await t.test(`前面收到 ${before.length} 页`, async (t) => {
+      const { error } = await rejected(t, () => ({ title: true }), { before });
+      assert.ok(ordinary(error), error.message);
+    });
+  }
+});
+
+test("ACC-collect-robust-03 同样的业务码但页面正常：等满 10 秒后按普通业务拒绝", async (t) => {
+  const { error, elapsed } = await rejected(t, () => ({}));
+  assert.ok(ordinary(error), error.message);
+  assert.ok(elapsed >= 10e3 && elapsed <= 10_500, String(elapsed));
+});
+
+test("ACC-collect-robust-03 登录页带「验证码」字样：先认登录，不按风控", async (t) => {
+  const { error } = await rejected(t, () => ({ login: true, risk: true }));
+  assert.equal(error.code, "auth");
+});
+
+test("ACC-collect-robust-03 验证页按风控", async (t) => {
+  const { error } = await rejected(t, (ms) => ({ risk: ms >= 2000 }));
+  assert.equal(error.platformCode, "douyin_risk_control");
+  assert.ok(error.pause.until > SINCE);
+});
+
+test("ACC-collect-robust-03 页面读不出来不当成登录失效", async (t) => {
+  const { error } = await rejected(t, () => { throw new Error("Execution context was destroyed"); });
+  assert.ok(ordinary(error), error.message);
+});
+
+test("ACC-collect-robust-03 等待中被中止或要让路、到了会话总时限：立即结束", async (t) => {
+  for (const reason of ["abort", "yield", "deadline"]) {
+    await t.test(reason, async (t) => {
+      const controller = new AbortController();
+      let yielding = false;
+      const { value, elapsed } = await rejected(t, () => ({}), {
+        options: {
+          signal: controller.signal,
+          shouldYield: () => yielding,
+          ...(reason === "deadline" && { deadline: SINCE + 2000 }),
+        },
+        onTick: (ms) => {
+          if (ms < 2000) return;
+          if (reason === "abort") controller.abort();
+          if (reason === "yield") yielding = true;
+        },
+      });
+      assert.equal(value.stopReason, reason === "yield" ? "yield" : "deadline");
+      assert.equal(value.complete, false);
+      assert.ok(elapsed <= 2500, String(elapsed));
+    });
+  }
+});
+
+test("ACC-collect-robust-03 有明确文字的拒绝不额外等待", () => {
+  assert.ok(parseWorkPage({ status_code: 8 }).error.settleMs > 0);
+  assert.equal(parseWorkPage({ status_code: 2053, status_msg: "系统繁忙" }).error.settleMs, undefined);
 });
 
 const chrome = process.env.HIFABU_TEST_CHROME_BIN ?? driver.findChrome();

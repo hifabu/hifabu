@@ -1,8 +1,10 @@
+import timers from "node:timers/promises";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { listSinceReached } from "../../core/src/contract.mjs";
 import { openAccount } from "./index.mjs";
 
 const RESPONSE_TIMEOUT = 45e3;
+const SETTLE_POLL = 250;
 export const RISK_TEXT = new RegExp([
   "安全验证|当前访问存在风险|请完成验证",
   "(?:访问|操作|请求)(?:太|过于)?频繁",
@@ -74,6 +76,24 @@ export function createWebList({
       if (state === "auth") throw new AdapterError("auth", loginDetail);
     };
     const stop = async () => expired() ? "deadline" : await shouldYield?.() ? "yield" : null;
+    // 解析结果带 settleMs 时，拒绝前在同一页继续看登录和验证；返回非空表示该停了。
+    const settle = async (ms) => {
+      const end = Math.min(Date.now() + ms, deadline);
+      const pause = () => timers.setTimeout(Math.max(1, Math.min(SETTLE_POLL, end - Date.now())), undefined, { signal });
+      let reading = null;
+      for (;;) {
+        const reason = await stop();
+        if (reason) return reason;
+        // 页面可能迟迟读不出来。读取和计时一起等，不让它拖过时限或挡住让路。
+        reading ??= checkPage().then(() => ({}), (error) => ({ error }));
+        const seen = await Promise.race([reading, pause()]);
+        if (seen?.error) throw seen.error;
+        if (Date.now() >= end) return expired() ? "deadline" : null;
+        if (!seen) continue;
+        reading = null;
+        await pause();
+      }
+    };
     const finish = async (reason, complete) => {
       if (pages && !expired()) {
         await onTabEnd?.(tab, { checkPage, checkResponse, timeout });
@@ -95,6 +115,7 @@ export function createWebList({
         let page;
         let checked = 0;
         let held = false;
+        let stopped = null;
         // 观察响应要先接好，之后、发出请求之前让调用方最后确认一次。
         const request = async () => {
           if (beforeNavigate?.() === false) held = true;
@@ -111,13 +132,17 @@ export function createWebList({
               page ??= parsePage(response.body, response.url, pages + 1);
             }
             checked = found.length;
-            if (!expired()) await checkPage();
+            if (page?.error?.settleMs) {
+              stopped = await settle(page.error.settleMs);
+              if (stopped) return true;
+            } else if (!expired()) await checkPage();
             // 解析出的平台拒绝，等页面确认不是登录页或验证页后再抛。
             if (page?.error) throw page.error;
             return Boolean(page) || expired();
           },
         });
         if (held) return await finish("yield");
+        if (stopped) return result(stopped);
         if (expired()) return result("deadline");
         if (!page) throw new AdapterError("flaky_ui", `${label}第 ${pages + 1} 页没有等到作品列表响应`);
 

@@ -8,6 +8,7 @@ import { test } from "node:test";
 import tiktok, { createTikTokList } from "../../adapter-tiktok/src/index.mjs";
 import xiaohongshu, { createXiaohongshuList } from "../../adapter-xiaohongshu/src/index.mjs";
 import { normaliseCapabilities } from "../../core/src/contract.mjs";
+import { createWebList } from "../src/web-list.mjs";
 import { accountProfile, closeAllAccounts, findChrome, openAccount } from "../src/index.mjs";
 import { fixtureResponse, SINCE, TIKTOK_LIST, XHS_DETAIL, XHS_LIST } from "./fixtures/list-pages.mjs";
 
@@ -19,6 +20,66 @@ test("ACC-data-04: 作品列表可测，平台能力按 §8 分批开启（小�
   assert.equal(normaliseCapabilities(tiktok).list, "none");
   assert.equal(normaliseCapabilities(xiaohongshu).list, "web");
   assert.equal(normaliseCapabilities(xiaohongshu).collect, "none");
+});
+
+test("ACC-collect-robust-03: 只有带 settleMs 的拒绝才多看页面", async () => {
+  for (const settleMs of [undefined, 300]) {
+    let checks = 0;
+    const refused = new Error("refused");
+    const list = createWebList({
+      platform: "fixture", label: "假平台", url: "https://example.invalid/", responsePattern: /./,
+      parsePage: () => ({ posts: [], error: Object.assign(refused, { settleMs }) }),
+      signedOut: async () => { checks += 1; return false; },
+    }, {
+      open: async () => ({
+        goto: async () => {}, eval: async () => null, close: async () => {},
+        collectJson: async (_match, request, { until }) => { await request(); await until([{ body: {}, status: 200 }]); },
+      }),
+    });
+    const started = Date.now();
+    await assert.rejects(list({ accountId: "a" }), (error) => error.cause === refused);
+    if (settleMs) {
+      assert.ok(Date.now() - started >= settleMs);
+      assert.ok(checks > 1);
+    } else {
+      assert.equal(checks, 1);
+    }
+  }
+});
+
+test("ACC-collect-robust-03: 页面读不出来也不拖过总时限，不挡让路和中止", async () => {
+  for (const reason of ["deadline", "yield", "abort"]) {
+    let release;
+    const stuck = new Promise((resolve) => { release = resolve; });
+    const controller = new AbortController();
+    let yielding = false;
+    const list = createWebList({
+      platform: "fixture", label: "假平台", url: "https://example.invalid/", responsePattern: /./,
+      parsePage: () => ({ posts: [], error: Object.assign(new Error("refused"), { settleMs: 60e3 }) }),
+      signedOut: () => {
+        if (reason === "yield") yielding = true;
+        if (reason === "abort") setImmediate(() => controller.abort());
+        return stuck;
+      },
+    }, {
+      open: async () => ({
+        goto: async () => {}, eval: async () => null, close: async () => {},
+        collectJson: async (_match, request, { until }) => { await request(); await until([{ body: {}, status: 200 }]); },
+      }),
+    });
+    const guard = setTimeout(() => release(false), 20e3);
+    try {
+      const outcome = await Promise.race([
+        list({ accountId: "a", deadline: Date.now() + (reason === "deadline" ? 100 : 60e3), signal: controller.signal, shouldYield: () => yielding }),
+        stuck.then(() => "一直在等页面"),
+      ]);
+      assert.equal(outcome.stopReason, reason === "yield" ? "yield" : "deadline", reason);
+      assert.equal(outcome.complete, false);
+    } finally {
+      clearTimeout(guard);
+      release(false);
+    }
+  }
 });
 
 test("ACC-data-04: Studio 滚动和小红书翻页只读离线页面自身的响应", {

@@ -122,7 +122,7 @@ test("ACC-userfb-submit-01—05: packaged feedback uses short receipts, retry, p
   fixture.defer(() => close(google.server));
   const start = (policy = feedbackPolicyVersion) => createCloudServer({
     origin, dataDir, google: google.config, ownerEmail: "owner@example.test",
-    feedbackPolicyVersion: policy, feedbackQuotas: { burstCount: 2 },
+    feedbackPolicyVersion: policy, feedbackQuotas: { totalDailyCount: 2 },
   });
   service = start();
   fixture.defer(() => service.emit("close"));

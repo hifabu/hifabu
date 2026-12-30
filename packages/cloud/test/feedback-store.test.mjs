@@ -97,35 +97,19 @@ test("ACC-userfb-store-01 分库、私有截图、幂等、保留旧数据", (t)
   });
 });
 
-test("ACC-userfb-store-01 默认提交限额的精确边界及 UTC 日界线", (t) => {
+test("ACC-userfb-store-01 ACC-userfb-store-04 同一账号连续提交不限条数，全站每天 200 条", (t) => {
   const fixture = setup(t);
   const { store } = fixture;
   const dayStart = Date.UTC(2027, 11, 30);
   fixture.now = dayStart;
   store.submit(user, text("long", "例".repeat(4000)));
   assert.throws(() => store.submit(user, text("too-long", "例".repeat(4001))), { code: "feedback_invalid" });
-  store.submit(user, text("two"));
-  store.submit(user, text("three"));
-  fixture.now = dayStart + burst - 1;
-  assert.throws(() => store.submit(user, text("four")), { code: "feedback_rate_limited", details: { retryAt: dayStart + burst } });
-  for (let index = 4; index <= 10; index++) {
-    fixture.now = dayStart + Math.floor((index - 1) / 3) * burst;
-    store.submit(user, text(String(index)));
-  }
-  fixture.now = dayStart + day - 1;
-  assert.throws(() => store.submit(user, text("eleven")), { code: "feedback_rate_limited", details: { retryAt: dayStart + day } });
+  for (let index = 2; index <= 200; index++) store.submit(user, text(String(index)));
+  assert.equal(store.list(user, { limit: 100, offset: 100 }).feedback.length, 100);
+  assert.throws(() => store.submit(other, text("daily")), { code: "feedback_rate_limited", details: { retryAt: dayStart + day } });
   fixture.now = dayStart + day;
-  for (let index = 0; index < 10; index++) {
-    fixture.now = dayStart + day + Math.floor(index / 3) * burst;
-    store.submit(user, text(`second-${index}`));
-  }
-  fixture.now = dayStart + 2 * day;
-  assert.throws(() => store.submit(user, text("twenty-one")), { code: "feedback_full" });
-
-  for (let index = 0; index < 200; index++) store.submit(`demo-${index}`, text("daily"));
-  assert.throws(() => store.submit(other, text("daily")), { code: "feedback_rate_limited" });
-  fixture.now = dayStart + 3 * day;
   assert.ok(store.submit(other, text("daily")).id);
+  assert.ok(store.submit(user, text("next-day")).id);
 });
 
 test("ACC-userfb-store-01 第 201 条提交在同日删号和重启后仍拒绝，UTC 零点恢复额度", (t) => {
@@ -154,25 +138,17 @@ test("ACC-userfb-store-01 第 201 条提交在同日删号和重启后仍拒绝�
   });
 });
 
-test("ACC-userfb-store-01 撤回、删除材料和到期不退次数，撤回或结案释放未处理额度", (t) => {
-  const fixture = setup(t, { quotas: { accountDailyCount: 3, openCount: 1 } });
+test("ACC-userfb-store-01 撤回、删除材料和到期不退全站次数，重发不多计", (t) => {
+  const fixture = setup(t, { quotas: { totalDailyCount: 3 } });
   const { store } = fixture;
   const today = Date.UTC(2027, 11, 31);
-  const noon = today + day / 2;
   fixture.now = Date.UTC(2026, 11, 31, 12);
   const expired = store.submit(other, text("past")).id;
-  fixture.now = noon;
-  const first = store.submit(user, text("first")).id;
-  assert.throws(() => store.submit(user, text("second")), { code: "feedback_full" });
-  store.erase(user, first, { withdraw: true });
-  const second = store.submit(user, text("second")).id;
-  store.erase(user, second);
-  assert.throws(() => store.submit(user, text("third")), { code: "feedback_full" });
-  store.updateProgress(user, second, { status: "declined", revision: store.get(user, second).revision });
+  fixture.now = today + day / 2;
+  store.erase(user, store.submit(user, text("first")).id, { withdraw: true });
+  store.erase(user, store.submit(user, text("second")).id);
   const third = store.submit(user, text("third"));
   assert.deepEqual(store.submit(user, text("third")), third);
-  assert.throws(() => store.submit(user, text("fourth")), { code: "feedback_rate_limited", details: { retryAt: noon + burst } });
-  fixture.now = noon + burst;
   assert.throws(() => store.submit(user, text("fourth")), { code: "feedback_rate_limited", details: { retryAt: today + day } });
   store.cleanup();
   assert.equal(store.get(other, expired).body, null);
@@ -275,15 +251,15 @@ test("ACC-userfb-store-01 截图累计张数、单张字节和两级容量各自
   store.saveImage("demo-third", fourth, image("released-space"));
 });
 
-test("ACC-userfb-store-01 独立连接并发提交，账号和全站额度不会超扣", async (t) => {
+test("ACC-userfb-store-01 独立连接并发提交，同一请求只写一次，全站额度不会超扣", async (t) => {
   const fixture = setup(t);
   const script = `
     import { openFeedbackStore } from ${JSON.stringify(storeModule)};
-    const [dir, userId, prefix] = process.argv.slice(1);
+    const [dir, userId, prefix, count] = process.argv.slice(1);
     const store = openFeedbackStore(dir, { clock: () => ${start}, quotas: { totalDailyCount: 5 } });
     const results = [];
     try {
-      for (let index = 0; index < 8; index++) {
+      for (let index = 0; index < Number(count); index++) {
         const clientId = index === 0 ? "shared" : prefix + index;
         try {
           results.push(store.submit(userId, { clientId, body: "演示", policyVersion: "demo-v1" }).id);
@@ -295,15 +271,15 @@ test("ACC-userfb-store-01 独立连接并发提交，账号和全站额度不会
       store.close();
     }
     console.log(JSON.stringify(results));`;
-  async function send(account, prefix) {
-    const { stdout } = await exec(process.execPath, ["--input-type=module", "-e", script, fixture.dir, account, prefix]);
+  async function send(account, prefix, count) {
+    const { stdout } = await exec(process.execPath, ["--input-type=module", "-e", script, fixture.dir, account, prefix, count]);
     return JSON.parse(stdout);
   }
-  // Hit the per-account boundary before racing for the remaining global capacity.
-  const same = await Promise.all([send(user, "a"), send(user, "b")]);
+  // 同一账号先并发用掉 3 条，剩下的全站名额由两个账号并发争抢。
+  const same = await Promise.all([send(user, "a", 2), send(user, "b", 2)]);
   assert.equal(same[0][0], same[1][0]);
   assert.equal(new Set(same.flat()).size, 3);
-  const site = await Promise.all([send(other, "a"), send("demo-third", "b")]);
+  const site = await Promise.all([send(other, "a", 8), send("demo-third", "b", 8)]);
   assert.equal(new Set(site.flat()).size, 2);
   assert.deepEqual([...new Set([...same.flat(), ...site.flat()])].sort(), ["F-1", "F-2", "F-3", "F-4", "F-5"]);
   fixture.db((db) => {

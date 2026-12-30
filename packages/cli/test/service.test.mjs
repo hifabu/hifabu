@@ -1,15 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFile, spawnSync } from "node:child_process";
+import childProcess, { execFile, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { detectManager, probe, renderWindowsTask } from "../src/service.mjs";
+import { detectManager, install, probe, renderWindowsTask } from "../src/service.mjs";
 import { inspectRelease } from "../../core/src/update.mjs";
 
 const exec = promisify(execFile);
@@ -86,6 +87,78 @@ function close(server) {
   server.closeAllConnections();
   return new Promise((resolve) => server.close(resolve));
 }
+
+test("ACC-win-04 Windows install tolerates slow PowerShell and verifies PATH after a timeout", async (t) => {
+  const web = createServer((req, res) => res.writeHead(req.url === "/today" ? 200 : 404).end());
+  const port = await listen(web);
+  t.after(() => close(web));
+
+  const cases = [
+    { name: "finishes after the old 15-second deadline", duration: 20_000, written: true, calls: ["update"] },
+    { name: "times out after writing PATH", duration: 121_000, written: true, calls: ["update", "read"] },
+    { name: "times out before writing PATH", duration: 121_000, written: false, calls: ["update", "read"] },
+    { name: "times out and registry read fails", duration: 121_000, written: true, readFails: true, calls: ["update", "read"] },
+  ];
+
+  for (const scenario of cases) {
+    await t.test(scenario.name, async (t) => {
+      const home = mkdtempSync(join(tmpdir(), "hifabu-slow-powershell-"));
+      const oldHome = process.env.HIFABU_HOME;
+      const oldVkHome = process.env.VK_HOME;
+      process.env.HIFABU_HOME = process.env.VK_HOME = home;
+      const prefix = join(home, "安装 Hifabu");
+      const bin = join(prefix, "bin");
+      const calls = [];
+      let registryPath;
+      const ok = (stdout = "") => ({ status: 0, stdout, stderr: "" });
+      const fake = t.mock.method(childProcess, "spawnSync", (file, args, options) => {
+        assert.equal(file.endsWith("powershell.exe"), true);
+        assert.deepEqual(args.slice(0, -1), ["-NoProfile", "-NonInteractive", "-EncodedCommand"]);
+        assert.equal(options.timeout, 120_000);
+        const script = Buffer.from(args.at(-1), "base64").toString("utf16le");
+        if (script.includes("::SetAccessControl(") || script.includes(".RegisterTask(") || script.includes("$task.Run(")) return ok();
+        if (script.includes("GetCurrent().User.Value")) return ok("S-1-5-21-1000");
+        if (script.includes("[int]$task.State")) return ok("4");
+        assert.equal(options.env.HIFABU_TASK_BIN, bin);
+        if (script.includes("$key.SetValue('Path'")) {
+          calls.push("update");
+          if (scenario.written) registryPath = bin;
+          // Simulate elapsed time at the process boundary without waiting minutes in CI.
+          if (scenario.duration <= options.timeout) return ok();
+          return { status: null, stdout: "", stderr: "", error: Object.assign(new Error("spawnSync ETIMEDOUT"), { code: "ETIMEDOUT" }) };
+        }
+        assert.match(script, /CurrentUser\.OpenSubKey\('Environment'\)/);
+        assert.match(script, /\$key\.GetValue\('Path'/);
+        calls.push("read");
+        if (scenario.readFails) return { status: 1, stdout: "", stderr: "注册表读取失败" };
+        return ok(registryPath === bin ? "present" : "absent");
+      });
+      syncBuiltinESMExports();
+      try {
+        const result = install({ port, offline: true, env: { HIFABU_SERVICE_MANAGER: "schtasks", HIFABU_PREFIX: prefix } });
+        if (scenario.written && !scenario.readFails) {
+          assert.equal((await result).up, true);
+        } else {
+          await assert.rejects(result, (err) => {
+            assert.equal(err.code, "windows_service_failed");
+            assert.match(err.message, /更新当前用户 PATH：等待 PowerShell 超时.*120 秒.*重新运行安装命令/);
+            if (scenario.readFails) assert.match(err.message, /核对当前用户 PATH失败.*注册表读取失败/);
+            return true;
+          });
+        }
+        assert.deepEqual(calls, scenario.calls);
+      } finally {
+        fake.mock.restore();
+        syncBuiltinESMExports();
+        if (oldHome === undefined) delete process.env.HIFABU_HOME;
+        else process.env.HIFABU_HOME = oldHome;
+        if (oldVkHome === undefined) delete process.env.VK_HOME;
+        else process.env.VK_HOME = oldVkHome;
+        rmSync(home, { recursive: true, force: true });
+      }
+    });
+  }
+});
 
 function copyTree(source, dest) {
   mkdirSync(dest, { recursive: true });

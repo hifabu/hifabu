@@ -13,7 +13,7 @@ import { CLICK_LEDGERS, INTERNATIONAL_SUBMISSION_PLATFORMS, coverFrameProblem, c
 import {
   RANGE_DAYS, RANGE_MATURE_DAYS, RANK_WINDOW_DAYS, dailyCumulative, play24hWindow, postRatios, postValues, rankPosts, usualRange, withBaselines,
 } from "./baseline.mjs";
-import { collectWindow, DAILY_MS, isScheduledList, planCollectDetails } from "./collect-plan.mjs";
+import { DAILY_MS, LIST_DEEP, planCollectDetails } from "./collect-plan.mjs";
 import { planRules, takenTimes, takenSlots, blockingSlot, groupViolations, nearestAvailable, suggestGroup, violationAt, PUBLISH_EFFECTIVE_AT } from "./schedule-rules.mjs";
 import { TIME_SOURCES, timeSourceOf, timeUnset } from "./time-source.mjs";
 import { copyBlockers } from "./blockers.mjs";
@@ -562,16 +562,6 @@ export function collectBudgetDay(platform, at) {
   return new Date(at + offset).toISOString().slice(0, 10);
 }
 
-/** 额度已满的任务排在第二天 09:00，按账号平台的采集日历计算。 */
-export function nextCollectBudgetWindow(platform, at) {
-  const date = new Date(at);
-  if (LOCAL_COLLECT_DAYS.has(platform)) {
-    return new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1, 9).getTime();
-  }
-  const beijing = new Date(at + BEIJING_OFFSET);
-  return Date.UTC(beijing.getUTCFullYear(), beijing.getUTCMonth(), beijing.getUTCDate() + 1, 9) - BEIJING_OFFSET;
-}
-
 export function getCollectBudget(accountId, day) {
   return open().prepare("SELECT sessions, pages FROM collect_budget WHERE account_id=? AND day=?")
     .get(accountId, day) ?? { sessions: 0, pages: 0 };
@@ -586,38 +576,47 @@ export function recordCollectSession(accountId, day) {
 }
 
 /** 发请求前记账，失败的请求和中断都占用额度。 */
-export function reserveCollectPage(accountId, day, limit) {
+export function reserveCollectPage(accountId, day, limit = Number.MAX_SAFE_INTEGER) {
   return open().prepare(
     `INSERT INTO collect_budget (account_id, day, sessions, pages) VALUES (?, ?, 0, 1)
      ON CONFLICT(account_id, day) DO UPDATE SET pages=pages+1 WHERE pages < ?`,
   ).run(accountId, day, limit).changes === 1;
 }
 
-const listSessionKey = (accountId) => `collect.list_session:${accountId}`;
-
-/** 额度账本的当天读数，含限一次平台的列表会话数。 */
-export function collectUsage(accountId, day) {
-  const list = readMeta(listSessionKey(accountId));
-  return { ...getCollectBudget(accountId, day), listSessions: list?.day === day ? list.count : 0 };
+/** 兼容一次返回多页的适配器，按天记录该次预占页数。 */
+export function recordCollectPages(accountId, day, count) {
+  open().prepare(
+    `INSERT INTO collect_budget (account_id, day, sessions, pages) VALUES (?, ?, 0, ?)
+     ON CONFLICT(account_id, day) DO UPDATE SET pages=pages+excluded.pages`,
+  ).run(accountId, day, count);
 }
 
-/** 打开作品列表前记下这次会话和首页；失败、重启都不退。 */
-export function reserveListSession(accountId, day, pageLimit, sessionLimit) {
-  return inTransaction(() => {
-    const { listSessions } = collectUsage(accountId, day);
-    if (listSessions >= sessionLimit || !reserveCollectPage(accountId, day, pageLimit)) return false;
-    putMeta(listSessionKey(accountId), { day, count: listSessions + 1 });
-    return true;
-  }, { immediate: true });
+export const collectionQuotaKey = (id, at) => `collect.quota:${id}:${at}`;
+
+export function waitingForCollectionQuota(run, at) {
+  return run?.run_after > at && Boolean(open().prepare("SELECT 1 FROM event WHERE dedupe_key=?")
+    .get(collectionQuotaKey(run.id, run.run_after)));
 }
 
-/** 请求没有发出就让出时退回刚记的这一页；首页连同列表会话一起退。 */
-export function releaseListPage(accountId, day, releaseSession) {
-  inTransaction(() => {
-    open().prepare("UPDATE collect_budget SET pages=pages-1 WHERE account_id=? AND day=? AND pages>0").run(accountId, day);
-    const list = releaseSession && readMeta(listSessionKey(accountId));
-    if (list?.day === day && list.count > 0) putMeta(listSessionKey(accountId), { day, count: list.count - 1 });
-  }, { immediate: true });
+/** 请求没有发出就让出时退回刚记的页数。 */
+export function releaseListPage(accountId, day, count = 1) {
+  open().prepare("UPDATE collect_budget SET pages=MAX(0, pages-?) WHERE account_id=? AND day=?")
+    .run(count, accountId, day);
+}
+
+/** 调用方持有写事务。旧版可能给同一账号留下多条排队任务，优先保留运行中或已尝试的任务。 */
+export function pendingAccountList(accountId) {
+  const conn = open();
+  const scope = "(lane=? OR (lane IS NULL AND target_type='account' AND target_id=?)) AND kind IN ('list','list_head')";
+  const pending = conn.prepare(
+    `SELECT * FROM run WHERE ${scope} AND state IN ('running','queued')
+     ORDER BY state='running' DESC, (attempts>0 OR last_error IS NOT NULL) DESC, priority, run_after, created_at, rowid LIMIT 1`,
+  ).get(accountId, accountId);
+  if (pending) conn.prepare(
+    `UPDATE run SET state='canceled', last_error='已合并到同账号的列表任务'
+     WHERE ${scope} AND state='queued' AND id<>?`,
+  ).run(accountId, accountId, pending.id);
+  return pending;
 }
 
 /** 让出且什么都没访问的任务，退回领取时记的总会话。 */
@@ -635,14 +634,6 @@ export function reserveCollectDetail(accountId, day, pageLimit, detailLimit) {
     putMeta(key, { day, details: details + 1 });
     return true;
   }, { immediate: true });
-}
-
-const followerRequestKey = (accountId) => `collect.followers_requested:${accountId}`;
-
-export const followerRequestDay = (accountId) => readMeta(followerRequestKey(accountId));
-
-export function recordFollowerRequest(accountId, day) {
-  putMeta(followerRequestKey(accountId), day);
 }
 
 export function setAccountState(accountId, state) {
@@ -2473,7 +2464,7 @@ function listPublishMatches(conn, accountId, platform) {
 }
 
 /** Commit one page. All pages of a round share capturedAt, including any final empty page. */
-export function recordListPage(accountId, posts, { capturedAt = Date.now(), complete = false, oldestSeenAt = null, stopReason = null, followersTotal = null, markCollected = true } = {}) {
+export function recordListPage(accountId, posts, { capturedAt = Date.now(), complete = false, oldestSeenAt = null, stopReason = null, followersTotal = null, markCollected = true, collectedAt = capturedAt } = {}) {
   if (!Array.isArray(posts) || !Number.isSafeInteger(capturedAt) || capturedAt < 0) throw coded("invalid_list_page", "作品列表页或采集时间无效");
   if (followersTotal != null && (!Number.isSafeInteger(followersTotal) || followersTotal < 0)) {
     throw coded("invalid_followers_total", "适配器返回了无效的账号粉丝总数");
@@ -2527,7 +2518,7 @@ export function recordListPage(accountId, posts, { capturedAt = Date.now(), comp
            WHERE excluded.captured_at > account_follower_snapshot.captured_at`,
       ).run(accountId, collectBudgetDay(account.platform, capturedAt), capturedAt, followersTotal);
     }
-    if (markCollected) bumpCollection(conn, accountId, capturedAt, true);
+    if (markCollected) bumpCollection(conn, accountId, collectedAt, true);
     const completeKey = `collect.list_complete:${accountId}`;
     const previous = conn.prepare("SELECT value FROM meta WHERE key = ?").get(completeKey);
     if (complete === true && !INCOMPLETE_LIST_STOPS.has(stopReason)
@@ -2543,11 +2534,6 @@ export function recordListPage(accountId, posts, { capturedAt = Date.now(), comp
     }
     return { posts: posts.length, snapshots };
   }, { immediate: true });
-}
-
-/** 整轮采完才知道算不算成功的平台，最后记一次采集和登录检查时间。 */
-export function markListCollected(accountId, at) {
-  bumpCollection(open(), accountId, at, true);
 }
 
 const detailSeenKey = (postId) => `collect.detail_seen:${postId}`;
@@ -2840,19 +2826,13 @@ export function statsPushAccounts(now = Date.now()) {
 }
 
 export function statsPushCollectionDue(accountIds, now) {
-  const due = open().prepare(
-    `SELECT r.target_type, r.run_after, a.platform FROM run r JOIN account a ON a.id = r.lane
+  return Boolean(open().prepare(
+    `SELECT 1 FROM run r JOIN account a ON a.id = r.lane
       WHERE r.kind IN ('list', 'list_head', 'collect') AND r.state = 'queued'
         AND (r.run_after IS NULL OR r.run_after <= ?)
         AND (a.paused_until IS NULL OR a.paused_until <= ?) AND a.state NOT IN ('expired', 'banned')
-        AND r.lane IN (SELECT value FROM json_each(?))`,
-  ).iterate(now, now, JSON.stringify(accountIds));
-  for (const { target_type, run_after, platform } of due) {
-    if (!isScheduledList(target_type)) return true;
-    const { start, end } = collectWindow(platform, now);
-    if (run_after >= start && now < end) return true;
-  }
-  return false;
+        AND r.lane IN (SELECT value FROM json_each(?)) LIMIT 1`,
+  ).get(now, now, JSON.stringify(accountIds)));
 }
 
 export function statsPushPosts(accountIds, now) {
@@ -3929,6 +3909,30 @@ export function migrateShipinhaoDrafts(publishId = null, assertOwnership) {
 /** The account and its overdue jobs become runnable in the same transaction. */
 function rescheduleAfterRelogin(account, now) {
   const conn = open();
+  if (!account.is_manual && account.removed_at == null) {
+    const pending = pendingAccountList(account.id);
+    if (pending?.state === "queued" && pending.run_after > now && !waitingForCollectionQuota(pending, now)) {
+      conn.prepare("UPDATE run SET run_after=? WHERE id=?").run(now, pending.id);
+    } else if (!pending && postStorageReady(conn) &&
+        conn.prepare("SELECT 1 FROM run WHERE lane=? AND kind IN ('list','list_head') LIMIT 1").get(account.id)) {
+      conn.prepare(
+        `INSERT INTO run (id, kind, target_type, target_id, lane, priority, run_after, created_at)
+         VALUES (?, 'list', ?, ?, ?, 220, ?, ?)`,
+      ).run(newId("run"), LIST_DEEP, `list_relogin:${account.id}:${now}`, account.id, now, now);
+    }
+    conn.prepare(
+      `UPDATE run SET state='queued', run_after=?, last_error=NULL, attempts=0
+       WHERE lane=? AND kind='collect' AND state='failed' AND EXISTS (
+         SELECT 1 FROM publish WHERE id=run.target_id AND account_id=?
+       ) AND EXISTS (
+         SELECT 1 FROM event WHERE dedupe_key='run:' || run.id || ':failed'
+           AND json_extract(payload_json, '$.error_code')='auth'
+       ) AND NOT EXISTS (
+         SELECT 1 FROM run AS newer WHERE newer.kind='collect' AND newer.target_id=run.target_id
+           AND (newer.created_at > run.created_at OR (newer.created_at=run.created_at AND newer.rowid>run.rowid))
+       )`,
+    ).run(now, account.id, account.id);
+  }
   const overdue = conn.prepare(
     `SELECT p.id, p.overrides_json, r.id AS run_id, r.run_after, COALESCE(p.scheduled_at, r.run_after, r.created_at) AS at
        FROM publish p JOIN run r ON r.target_id = p.id

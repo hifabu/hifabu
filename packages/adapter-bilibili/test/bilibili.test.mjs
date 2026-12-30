@@ -1221,7 +1221,7 @@ test("collect 遇到登录失效抛 auth，不自己发事件", { skip: posixOnl
   assert.equal(db().prepare("SELECT COUNT(*) n FROM event").get().n, 0);
 });
 
-test("ACC-data-00 B 站每次翻页先扣账，耗尽不再发请求，任务顺延", async (t) => {
+test("ACC-data-00 ACC-collect-robust-01 B 站每次翻页先记账，当天已翻很多页也不挡，单次最多 20 页", async (t) => {
   const { accountId, publishId } = seed({ state: "published" });
   db().prepare("UPDATE publish SET external_id='BV_missing' WHERE id=?").run(publishId);
   const at = Date.UTC(2026, 11, 5, 8);
@@ -1230,19 +1230,17 @@ test("ACC-data-00 B 站每次翻页先扣账，耗尽不再发请求，任务顺
   t.mock.method(globalThis, "fetch", async (url) => {
     calls.push(new URL(url).searchParams.get("pn"));
     const page = db().prepare("SELECT pages FROM collect_budget WHERE account_id=?").get(accountId).pages;
-    assert.equal(page, 28 + calls.length, "请求前已经扣页");
+    assert.equal(page, 28 + calls.length, "请求前已经记账");
     const archives = Array.from({ length: 50 }, (_, i) => ({ Archive: { bvid: `BV${i}` }, stat: {} }));
     return Response.json({ code: 0, data: { arc_audits: archives } });
   });
   const id = queueCollect(publishId, accountId);
   const runner = createRunner({ now: () => at, handlers: buildHandlers([validateAdapter(singleCollect)]) });
   assert.equal(await runner.tick(), 1);
-  assert.deepEqual(calls, ["1", "2"]);
-  const run = db().prepare("SELECT state, attempts, run_after, last_error FROM run WHERE id=?").get(id);
+  assert.deepEqual(calls, Array.from({ length: 20 }, (_, i) => String(i + 1)));
+  const run = db().prepare("SELECT state, last_error FROM run WHERE id=?").get(id);
   assert.equal(run.state, "queued");
-  assert.equal(run.attempts, 0);
-  assert.equal(run.run_after, Date.UTC(2026, 11, 6, 1));
-  assert.match(run.last_error, /翻页额度已用完/);
+  assert.match(run.last_error, /找不到 BV_missing/);
 });
 
 for (const [status, code] of [[200, -412], [200, -352], [412, 412], [429, 429]]) {

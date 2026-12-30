@@ -11,8 +11,9 @@
 import { enqueue, emit, open, newId, transitionPublish, verifyEgressDeferral, EGRESS_PASS_ENDED, WAITING_FOR_QUOTA_RESET } from "./index.mjs";
 import { AdapterError, ERROR_CODES } from "./errors.mjs";
 import { checkSelectedPassRoute, pausedAccountIds, publishPassIds, refreshPublishPassRoutes } from "./egress.mjs";
-import { collectBudgetDay, isPublishDeleted, collectUsage, getCollectBudget, matchesInternationalExecution, recordInternationalExecution, nextCollectBudgetWindow, pauseForPlatformError, postStorageReady, expireAccountLogin, getAccount, hasAccountLoginEvidence, recordCollectSession, reserveCollectDetail, reserveCollectPage, reserveListSession, refundCollectSession, releaseListPage } from "./store.mjs";
-import { collectQuotaBlock, collectWindow, dailyCollectDetails, dailyCollectPages, dailyListSessions, isListKind, isListRejection, isScheduledList, LIST_HEAD_INTERVAL_MS, LIST_MANUAL } from "./collect-plan.mjs";
+import { collectionQuotaKey, waitingForCollectionQuota, recordCollectPages, collectBudgetDay, isPublishDeleted, matchesInternationalExecution, recordInternationalExecution, pauseForPlatformError, pendingAccountList, postStorageReady, expireAccountLogin, getAccount, hasAccountLoginEvidence, recordCollectSession, inTransaction, reserveCollectDetail, reserveCollectPage, refundCollectSession, releaseListPage } from "./store.mjs";
+import { dailyCollectDetails, dailyCollectPages, isListKind, isScheduledList, LIST_INTERVAL_MS, LIST_MANUAL } from "./collect-plan.mjs";
+import { nextPtMidnight } from "../../adapter-youtube/src/quota.mjs";
 import { listCheckedToday } from "./scheduler.mjs";
 import { applyPublishError, getPublishRow, ownsPublishLease, INTERNATIONAL_SUBMISSION_PLATFORMS, publishSubmissionLedger, submissionTransaction, usesSubmissionLedger } from "./publish-flow.mjs";
 
@@ -22,9 +23,24 @@ export const MAX_ATTEMPTS = 3;
 const BUDGETED_KINDS = new Set(["list", "list_head", "check", "collect"]);
 const isCollection = (kind) => isListKind(kind) || kind === "collect";
 const managedList = (run) => isScheduledList(run.target_type) || run.target_type === LIST_MANUAL;
-/** 限一次的平台，今天的列表会话已经用掉。 */
-const listSpent = (platform, accountId, at) => dailyListSessions(platform) != null &&
-  collectUsage(accountId, collectBudgetDay(platform, at)).listSessions >= dailyListSessions(platform);
+const collectionBackoff = (attempts) => BACKOFF_MS[attempts - 1] ?? 2 * 3600e3;
+
+function isCollectionRetryable(error, platform) {
+  if (/^douyin_work_list_-?\d+$/.test(error?.platformCode ?? "")) return platform === "douyin" && error.code === "platform_reject";
+  if (["network_unreachable", "timeout", "platform_reject"].includes(error?.code)) return true;
+  // Web list adapters wrap some Chrome errors in flaky_ui, including parse errors. Only
+  // recognise explicit driver failures rather than treating every flaky_ui as transient.
+  const seen = new Set();
+  for (let cause = error; cause && !seen.has(cause); cause = cause.cause) {
+    seen.add(cause);
+    if (cause instanceof DOMException && cause.name === "TimeoutError") return true;
+    if (["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "ENETUNREACH"].includes(cause.code)) return true;
+    if (platform === "youtube" && /^YouTube 服务端出错（HTTP 5\d{2}\b/.test(cause.message)) return true;
+    if (/\bnet::ERR_(?:NETWORK_CHANGED|INTERNET_DISCONNECTED|TIMED_OUT|CONNECTION_[A-Z_]+|PROXY_[A-Z_]+|TUNNEL_CONNECTION_FAILED|NAME_NOT_RESOLVED|ADDRESS_UNREACHABLE)\b/.test(cause.message) ||
+        /Chrome (?:启动失败：|启动即退出|没有在端口 \d+ 上启动|启动期间调试端口持续被占用)/.test(cause.message)) return true;
+  }
+  return false;
+}
 
 export function createRunner({
   handlers = {},
@@ -46,6 +62,12 @@ export function createRunner({
   onCollectionFinished = null,
   log = () => {},
 } = {}) {
+  handlers.setCollectionHoldLookup?.((accountId) => {
+    if (new Set(heldLanes()).has(accountId)) return "网络出口的位置变了，恢复后再采集";
+    if (new Set(heldCollectionLanes()).has(accountId)) return "由其他发布机负责采集，当前发布机暂不采集";
+    if (loginBusyLanes().includes(accountId)) return "账号正在登录，登录完成后再采集";
+    return null;
+  });
   const db = () => open();
   const active = new Map(); // runId -> {beat}
   let stopping = false;
@@ -67,11 +89,11 @@ export function createRunner({
       const stillCurrent = () => Boolean(db().prepare(
         "SELECT 1 FROM run WHERE id=? AND state='running' AND attempts=? AND heartbeat_at IS ? AND lease_until=?",
       ).get(r.id, r.attempts, r.heartbeat_at, r.lease_until));
-      const recoverRun = (state, attemptCount, errorMessage = null) => {
+      const recoverRun = (state, attemptCount, errorMessage = null, retryAt = null) => {
         const next = db().prepare(
-          `UPDATE run SET state=?, attempts=?, lease_until=NULL, last_error=?, run_after=NULL
+          `UPDATE run SET state=?, attempts=?, lease_until=NULL, last_error=?, run_after=?
             WHERE id=? AND state='running' AND attempts=? AND heartbeat_at IS ? AND lease_until=? RETURNING *`,
-        ).get(state, attemptCount, errorMessage, r.id, r.attempts, r.heartbeat_at, r.lease_until);
+        ).get(state, attemptCount, errorMessage, retryAt, r.id, r.attempts, r.heartbeat_at, r.lease_until);
         if (!next) return false;
         if (runnable && matchesInternationalExecution(r)) recordInternationalExecution(next);
         emit({
@@ -88,6 +110,11 @@ export function createRunner({
       }
       submissionTransaction(() => {
         if (!stillCurrent()) return;
+        if (isCollection(r.kind)) {
+          const attempts = r.attempts + 1;
+          recoverRun("queued", attempts, "租约过期（进程中断）", at + collectionBackoff(attempts));
+          return;
+        }
         const alreadyUnconfirmed = !runnable && publish?.error_code === "result_unconfirmed";
         const checkSubmission = runnable || alreadyUnconfirmed;
         const current = checkSubmission ? getPublishRow(r.target_id) : null;
@@ -100,7 +127,7 @@ export function createRunner({
         }
         if (submission?.recoveryUntil > Date.now()) return;
         const attemptCount = submission ? r.attempts : r.attempts + 1;
-        const terminal = managedList(r) || attemptCount >= maxAttempts;
+        const terminal = attemptCount >= maxAttempts;
         const recorded = runnable && (submission || terminal) ? handlers.recordedPublishError?.(current) : null;
         const unconfirmed = submission || recorded?.code === "result_unconfirmed";
         const state = unconfirmed ? "done" : terminal ? "failed" : "queued";
@@ -113,7 +140,7 @@ export function createRunner({
   }
 
   /**
-   * 领取和会话扣账一起提交。关机后即使要收回租约，已使用的预算仍然留在账本里。
+   * 领取和会话统计一起提交。
    */
   function duePasses() {
     const passes = publishPassIds();
@@ -182,32 +209,22 @@ export function createRunner({
         JSON.stringify([...passes.keys()]), JSON.stringify([...heldCollectionLanes(), ...loginBusyLanes()])];
       let run;
       for (let candidate = next.get(...args); candidate; candidate = next.get(...args)) {
-        const { id, kind, account_id: accountId, platform, target_type: targetType, run_after: runAfter } = candidate;
+        const { id, kind, account_id: accountId, platform, target_type: targetType } = candidate;
+        if (isListKind(kind) && accountId) {
+          const pending = pendingAccountList(accountId);
+          if (pending && pending.id !== id) continue;
+        }
         let skip;
         if (kind === "publish" && isPublishDeleted(candidate.target_id)) skip = "这条平台稿已经删除";
         else if (managedList(candidate) && (!accountId || candidate.removed_at != null || candidate.is_manual)) skip = "账号已移除或停止自动操作";
         else if (isScheduledList(targetType) && !hasAccountLoginEvidence(getAccount(accountId))) skip = "账号还没有登录";
-        else if (isListKind(kind) && accountId && listSpent(platform, accountId, at)) {
-          skip = collectQuotaBlock(platform, kind, collectUsage(accountId, collectBudgetDay(platform, at)));
-        } else if (isScheduledList(targetType)) {
-          const { start, end } = collectWindow(platform, at);
-          if (runAfter < start || at >= end) skip = "已过本次采集时段";
-        } else if (kind === "collect" && Object.hasOwn(handlers.listPlatforms ?? {}, platform) && postStorageReady(conn)) skip = "账号已改用作品列表采集";
+        else if (kind === "collect" && Object.hasOwn(handlers.listPlatforms ?? {}, platform) && postStorageReady(conn)) skip = "账号已改用作品列表采集";
         else if (kind === "check" && Object.hasOwn(handlers.listPlatforms ?? {}, platform) && listCheckedToday(candidate, at)) skip = "今天已通过采集检查登录";
         if (skip) {
           conn.prepare("UPDATE run SET state='canceled', last_error=? WHERE id=?").run(skip, id);
           continue;
         }
-        if (accountId && BUDGETED_KINDS.has(kind)) {
-          const day = collectBudgetDay(platform, at);
-          const blocked = collectQuotaBlock(platform, kind, collectUsage(accountId, day));
-          if (blocked) {
-            conn.prepare("UPDATE run SET run_after=?, last_error=? WHERE id=?")
-              .run(nextCollectBudgetWindow(platform, at), blocked, id);
-            continue;
-          }
-          recordCollectSession(accountId, day);
-        }
+        if (accountId && BUDGETED_KINDS.has(kind)) recordCollectSession(accountId, collectBudgetDay(platform, at));
         const claimedAt = kind === "publish" ? now() : at;
         run = conn.prepare(
           "UPDATE run SET state='running', lane=COALESCE(lane, ?), lease_until=?, heartbeat_at=? WHERE id=? RETURNING *",
@@ -233,43 +250,48 @@ export function createRunner({
     const { platform } = account;
     const limit = dailyCollectPages(platform);
     const detailLimit = isListKind(run.kind) ? dailyCollectDetails(platform) : 0;
-    const lists = isListKind(run.kind) ? dailyListSessions(platform) : null;
-    let listOpened = false;
-    let lastPage = null;
+    let pages = 0;
+    let lastDay = null;
     return {
-      pagesLeft: () => limit - getCollectBudget(run.lane, collectBudgetDay(platform, now())).pages,
+      pagesLeft: () => limit - pages,
       beforePage: () => {
+        if (pages >= limit) return false;
         const day = collectBudgetDay(platform, now());
-        const first = lists != null && !listOpened;
-        const reserved = first ? reserveListSession(run.lane, day, limit, lists) : reserveCollectPage(run.lane, day, limit);
-        if (reserved) lastPage = { day, first };
-        if (reserved && first) listOpened = true;
-        return reserved;
+        reserveCollectPage(run.lane, day);
+        lastDay = day;
+        pages++;
+        return true;
       },
       cancelPage: () => {
-        if (!lastPage) return;
-        releaseListPage(run.lane, lastPage.day, lastPage.first);
-        if (lastPage.first) listOpened = false;
-        lastPage = null;
+        if (lastDay == null) return;
+        releaseListPage(run.lane, lastDay);
+        lastDay = null;
+        pages--;
       },
       loginBusy: () => loginBusyLanes().includes(run.lane),
       ...(detailLimit && {
-        beforeDetail: () => reserveCollectDetail(run.lane, collectBudgetDay(platform, now()), limit, detailLimit),
+        beforeDetail: () => {
+          if (pages >= limit || !reserveCollectDetail(run.lane, collectBudgetDay(platform, now()), Number.MAX_SAFE_INTEGER, detailLimit)) return false;
+          pages++;
+          return true;
+        },
       }),
       holdPages: (count) => {
         const day = collectBudgetDay(platform, now());
-        const update = db().prepare("UPDATE collect_budget SET pages=pages+? WHERE account_id=? AND day=? AND pages+?<=?");
-        if (!update.run(count, run.lane, day, count, limit).changes) throw new AdapterError("quota", "账号今天的采集翻页额度已用完");
-        return (unused) => update.run(-unused, run.lane, day, -unused, limit);
+        recordCollectPages(run.lane, day, count);
+        pages += count;
+        return (unused) => {
+          if (!unused) return;
+          releaseListPage(run.lane, day, unused);
+          pages -= unused;
+        };
       },
       publishDue: () => Boolean(db().prepare(
         `SELECT 1 FROM run r JOIN publish p ON p.id=r.target_id
            WHERE r.kind='publish' AND r.state='queued' AND p.state='queued' AND p.account_id=?
              AND (r.run_after IS NULL OR r.run_after<=?) LIMIT 1`,
       ).get(run.lane, now())),
-      deferredError: () => Object.assign(new AdapterError("quota", "账号今天的采集翻页额度已用完，明天再运行"), {
-        retryAt: nextCollectBudgetWindow(platform, now()),
-      }),
+      deferredError: () => new AdapterError("unknown", "本次采集已用完翻页额度"),
     };
   }
 
@@ -300,8 +322,8 @@ export function createRunner({
     return beatTimer;
   }
 
-  function giveUp(run, error, message, attempts, paused = null) {
-    db().prepare("UPDATE run SET state='failed', attempts=?, lease_until=NULL, last_error=? WHERE id=?").run(attempts, message.slice(0, 500), run.id);
+  function giveUp(run, error, message, attempts, paused = null, runAfter = run.run_after) {
+    db().prepare("UPDATE run SET state='failed', attempts=?, lease_until=NULL, last_error=?, run_after=? WHERE id=?").run(attempts, message.slice(0, 500), runAfter, run.id);
     emit({
       type: "run.failed",
       severity: "critical",
@@ -325,46 +347,43 @@ export function createRunner({
 
   function finish(run, error) {
     if (!error) {
-      db().prepare("UPDATE run SET state='done', lease_until=NULL, last_error=NULL WHERE id=?").run(run.id);
+      db().prepare("UPDATE run SET state='done', lease_until=NULL, last_error=NULL, attempts=? WHERE id=?")
+        .run(isCollection(run.kind) ? 0 : run.attempts, run.id);
       log(`[runner] ✓ ${run.kind} ${run.target_id}`);
       return;
     }
     const policy = ERROR_CODES[error?.code] ?? null;
     const message = error instanceof Error ? error.message : String(error);
-    if (error?.loginDeferred) {
-      // 什么都还没访问：退回总会话，不计重试次数，过一会儿再领。
-      const account = db().prepare("SELECT platform FROM account WHERE id=?").get(run.lane);
-      if (account) refundCollectSession(run.lane, collectBudgetDay(account.platform, run.heartbeat_at));
-      db().prepare("UPDATE run SET state='queued', lease_until=NULL, last_error=?, run_after=? WHERE id=?")
-        .run(message.slice(0, 500), now() + BACKOFF_MS[0], run.id);
-      log(`[runner] ⏸ ${run.kind} ${run.target_id} ${message}`);
-      return;
-    }
-    const platform = managedList(run) && db().prepare("SELECT platform FROM account WHERE id=?").get(run.lane)?.platform;
-    if (isListRejection(platform, error)) {
-      // 平台的普通业务错误：只留错误码和事件，不重试，也不进失败队列。
-      db().prepare("UPDATE run SET state='done', lease_until=NULL, last_error=? WHERE id=?").run(message.slice(0, 500), run.id);
-      emit({
-        type: "collect.list_rejected", severity: "warn",
-        payload: { runId: run.id, accountId: run.lane, error_code: error.code, platform_error: error.platformCode, message },
-        dedupeKey: `run:${run.id}:list_rejected`,
-      });
-      log(`[runner] ✗ ${run.kind} ${run.target_id}: ${message}`);
-      return;
-    }
-    if (managedList(run)) {
-      const attempts = run.attempts + 1;
-      const retryAt = error?.retryAt ?? now() + BACKOFF_MS[0];
-      const account = db().prepare("SELECT platform FROM account WHERE id=?").get(run.lane);
-      const spent = account && listSpent(account.platform, run.lane, now());
-      const end = account ? collectWindow(account.platform, run.run_after).end : 0;
-      if (!spent && !error?.pagesCollected && (policy?.retryable !== false || error.code === "timeout")
-          && attempts < 2 && (run.target_type === LIST_MANUAL || retryAt < end)) {
-        db().prepare("UPDATE run SET state='queued', attempts=?, lease_until=NULL, last_error=?, run_after=? WHERE id=?")
-          .run(attempts, message.slice(0, 500), retryAt, run.id);
-        log(`[runner] ↻ ${run.kind} ${run.target_id} 未取到列表页，稍后再试：${message}`);
+    if (isCollection(run.kind)) {
+      const at = now();
+      const deferred = (attempts, retryAt, { type, dedupeKey } = {}) => {
+        inTransaction(() => {
+          db().prepare("UPDATE run SET state='queued', attempts=?, lease_until=NULL, last_error=?, run_after=? WHERE id=?")
+            .run(attempts, message.slice(0, 500), retryAt, run.id);
+          if (type) emit({
+            type, severity: "warn", dedupeKey,
+            payload: { component: "collect", runId: run.id, accountId: run.lane, error_code: error?.code ?? "unknown",
+              message, retryAt, attempts, ...(error?.platformCode != null && { platform_error: error.platformCode }) },
+          });
+        }, { immediate: true });
+        log(`[runner] ↻ ${run.kind} ${run.target_id}：${message}`);
+      };
+      if (error?.collectionYield) {
+        const account = error.beforeRequest && getAccount(run.lane);
+        if (account) refundCollectSession(run.lane, collectBudgetDay(account.platform, run.heartbeat_at));
+        deferred(run.attempts, at + BACKOFF_MS[0]);
+      } else if (policy?.countsAttempt === false || error?.platformCode === "quotaExceeded" && getAccount(run.lane)?.platform === "youtube") {
+        const retryAt = error.retryAt ?? error.pause?.until ?? (policy?.countsAttempt === false ? at + policy.delayMs : nextPtMidnight(at));
+        deferred(run.attempts, retryAt, { type: "component.failed", dedupeKey: collectionQuotaKey(run.id, retryAt) });
+      } else if (isCollectionRetryable(error, getAccount(run.lane)?.platform)) {
+        const attempts = run.attempts + 1;
+        const type = /^douyin_work_list_-?\d+$/.test(error.platformCode ?? "") ? "collect.list_rejected" : "component.failed";
+        deferred(attempts, at + collectionBackoff(attempts), { type, dedupeKey: `run:${run.id}:collect_retry:${attempts}` });
+      } else if (error?.code !== "auth" && run.kind === "collect") {
+        deferred(0, Math.max(at, run.heartbeat_at + LIST_INTERVAL_MS), { type: "component.failed" });
       } else {
-        giveUp(run, error, message, attempts);
+        const cooldown = error?.code === "auth" ? null : run.heartbeat_at + LIST_INTERVAL_MS;
+        giveUp(run, error, message, run.attempts + 1, null, cooldown);
       }
       return;
     }
@@ -521,14 +540,16 @@ export function createRunner({
         }
         return;
       }
-      if (run.lane && isListKind(run.kind)) {
-        const account = listAccount;
-        const paused = account && pauseForPlatformError(run.lane, account.platform, err, run.kind, now());
+      if (run.lane && isCollection(run.kind)) {
+        const account = listAccount ?? (run.kind === "collect" ? getAccount(run.lane) : null);
+        const platformError = run.kind === "collect" ? err?.cause ?? err : err;
+        const paused = account && err?.code !== "quota" &&
+          pauseForPlatformError(run.lane, account.platform, platformError, run.kind, now());
         if (paused) {
           giveUp(run, new AdapterError("platform_reject", paused.reason, { cause: err, evidence: err.evidence }), paused.reason, run.attempts + 1, paused);
           return;
         }
-        if (account && err?.code === "auth") {
+        if (listAccount && err?.code === "auth") {
           expireAccountLogin(run.lane, { source: "list", at: now(), checked: true, expected: account, error: err });
         }
       }
@@ -620,39 +641,21 @@ export function queueCollect(publishId, accountId, { priority = 200, runAfter = 
   return enqueue({ kind: "collect", targetType: "publish", targetId: publishId, lane: accountId, priority, runAfter });
 }
 
-/** Reuse a pending head job, but keep future checkpoints eligible at their original hour. */
+/** 手动刷新复用同账号的任务，保留已有的失败次数。 */
 export function queueListNow(account, at = Date.now()) {
   const conn = open();
   conn.exec("BEGIN IMMEDIATE");
   try {
-    const head = conn.prepare(
-      `SELECT id FROM run WHERE lane=? AND kind='list_head' AND state='running'`,
-    ).get(account.id);
-    const latest = conn.prepare(
-      `SELECT MAX(heartbeat_at) AS at FROM run WHERE lane=? AND kind='list_head' AND target_type=?`,
-    ).get(account.id, LIST_MANUAL).at;
-    const collectedAt = Math.max(account.last_collected_at ?? 0, latest ?? 0);
-    const limited = dailyListSessions(account.platform) != null;
-    const running = limited && conn.prepare("SELECT id FROM run WHERE lane=? AND kind='list' AND state='running'").get(account.id);
-    const blocked = limited && collectQuotaBlock(account.platform, "list_head",
-      collectUsage(account.id, collectBudgetDay(account.platform, at)));
+    const pending = pendingAccountList(account.id);
     let result;
-    if (running) result = { runId: running.id };
-    else if (blocked && !head) result = { message: blocked };
-    else if (head) result = { runId: head.id };
-    else if (collectedAt && at - collectedAt < LIST_HEAD_INTERVAL_MS) {
-      result = account.last_collected_at == null
-        ? { message: "30 分钟内已尝试采集，暂时没有新数据" }
-        : { collectedAt: account.last_collected_at, message: `30 分钟内刚取过，${new Date(account.last_collected_at).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}的数据` };
+    if (pending?.state === "running") {
+      result = { runId: pending.id };
+    } else if (waitingForCollectionQuota(pending, at)) {
+      result = { message: pending.last_error };
     } else {
-      const pending = conn.prepare(
-        `SELECT id, target_type, run_after FROM run WHERE lane=? AND kind='list_head' AND state='queued'
-           ORDER BY target_type=? DESC, run_after LIMIT 1`,
-      ).get(account.id, LIST_MANUAL);
       const targetId = `list_manual:${account.id}:${at}`;
-      const { start, end } = collectWindow(account.platform, at);
-      if (pending && (pending.target_type === LIST_MANUAL || pending.run_after > at || pending.run_after < start || at >= end)) {
-        conn.prepare("UPDATE run SET target_id=?, target_type=?, run_after=?, priority=180 WHERE id=?")
+      if (pending) {
+        conn.prepare("UPDATE run SET kind='list_head', target_id=?, target_type=?, run_after=?, priority=180 WHERE id=?")
           .run(targetId, LIST_MANUAL, at, pending.id);
       }
       result = { runId: pending?.id ?? enqueue({ kind: "list_head", targetType: LIST_MANUAL, targetId, lane: account.id, priority: 180, runAfter: at }) };

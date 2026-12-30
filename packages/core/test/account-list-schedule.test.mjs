@@ -13,7 +13,7 @@ const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { createRunner, BACKOFF_MS } = await import("../src/runner.mjs");
 const { dueAccounts, sweepAccountLists } = await import("../src/scheduler.mjs");
 const { AdapterError } = await import("../src/errors.mjs");
-const { getCollectBudget, recordAccountHealth, recordListPage } = await import("../src/store.mjs");
+const { getAccount, getCollectBudget, recordAccountHealth, recordListPage, statsPushCollectionDue } = await import("../src/store.mjs");
 const { matchRoute } = await import("../src/routes.mjs");
 const { executeAction } = await import("../src/notify.mjs");
 
@@ -58,87 +58,125 @@ const setup = (adapters, clock = {}) => {
   return { handlers, runner, sweep };
 };
 
-test("ACC-data-02 首次和每七天深翻，其余日轻翻；时段按平台且不补跑过夜队列", async () => {
-  at = Date.UTC(2026, 11, 5, 8);
-  const initial = at;
+test("ACC-collect-robust-01 半夜排程、睡醒合并巡检和检查点，20 小时轻翻、七天深翻", async () => {
+  at = Date.UTC(2026, 11, 5, 7);
+  const initial = at; // 本机与北京时间分属不同日期；两地都不看采集时段。
   account("cn");
   account("us", "youtube");
   const calls = [];
   const list = async (args) => { calls.push(args); return empty; };
   const { runner, sweep } = setup([adapter("bilibili", "web", list), adapter("youtube", "api", list)]);
   sweep();
-  assert.deepEqual(jobs("list").map((run) => run.run_after), [at, new Date(2026, 11, 5, 9).getTime()]);
+  assert.deepEqual(jobs("list").map((run) => run.run_after), [at, at]);
   assert.deepEqual(sweep(), []);
+  assert.equal(statsPushCollectionDue(["cn", "us"], at), true);
+  assert.equal(statsPushCollectionDue(["unknown"], at), false);
+  assert.equal(await runner.tick(), 1);
   assert.equal(await runner.tick(), 1);
   assert.equal(calls[0].since, at - 90 * DAY);
-  assert.ok(!dueAccounts({ now: at + 7 * HOUR }).some(({ id }) => id === "cn"), "同一天列表成功已算登录检查");
-  at = initial + DAY;
+  assert.ok(!dueAccounts({ now: at + HOUR }).some(({ id }) => id === "cn"), "同一天列表成功已算登录检查");
+  assert.equal(statsPushCollectionDue(["cn", "us"], at), false);
+
+  at = initial + 20 * HOUR - 1;
+  assert.deepEqual(sweep(), []);
+  at++;
   sweep();
+  const overdueIds = jobs("list").filter((run) => run.state === "queued").map(({ id }) => id);
+  publish("missed", "cn", at - HOUR);
+  at += 2 * DAY;
+  assert.deepEqual(sweep(), []);
   assert.equal(await runner.tick(), 1);
-  assert.equal(calls[1].since, at - 7 * DAY);
-  assert.equal(calls[1].pageBudget, 3);
-  assert.equal(jobs("list").find((run) => run.target_id === "list:us:2026-12-05").state, "canceled");
+  assert.equal(await runner.tick(), 1);
+  assert.equal(await runner.tick(), 0);
+  assert.deepEqual(sweep(), []);
+  assert.equal(calls.length, 4);
+  const recent = calls.find((call, i) => i >= 2 && call.accountId === "cn");
+  assert.equal(recent.since, at - 7 * DAY);
+  assert.equal(recent.pageBudget, 3);
+  assert.deepEqual(jobs("list").filter((run) => overdueIds.includes(run.id)).map(({ state }) => state), ["done", "done"]);
+
   at = initial + 7 * DAY;
   sweep();
   assert.equal(await runner.tick(), 1);
-  assert.equal(calls[2].since, at - 90 * DAY);
+  assert.equal(calls.at(-1).since, at - 90 * DAY);
 });
 
-test("ACC-data-02 24h 加密点合并只向后，浏览器无 1h 点，接口有", async () => {
+test("ACC-collect-robust-01 巡检在到期后十分钟内随机错开", async () => {
   account("cn");
+  const { handlers, runner } = setup([adapter("bilibili", "web", async () => empty)]);
+  const start = at;
+  const sweep = () => sweepAccountLists({ now: at, random: () => 0.75, listPlatforms: handlers.listPlatforms });
+  assert.equal(sweep().length, 1);
+  assert.equal(jobs("list")[0].run_after, start + 7.5 * MINUTE);
+  at += MINUTE;
+  publish("checkpoint", "cn", at - DAY);
+  assert.deepEqual(sweep(), []);
+  assert.equal(await runner.tick(), 0);
+  at = start + 7.5 * MINUTE;
+  assert.equal(await runner.tick(), 1);
+  assert.deepEqual(sweep(), []);
+});
+
+test("ACC-collect-robust-01 24h 加密点合并只向后，浏览器无 1h 点，接口有", async () => {
+  account("cn");
+  recordListPage("cn", [], { capturedAt: at - 10 * MINUTE });
   publish("first", "cn", at - DAY + 3 * MINUTE);
   publish("second", "cn", at - DAY + 22 * MINUTE);
   publish("third", "cn", at - DAY + 50 * MINUTE);
   publish("one-hour", "cn", at - HOUR + 2 * MINUTE);
-  const { sweep } = setup([adapter("bilibili", "web", async () => empty)]);
+  const { runner, sweep } = setup([adapter("bilibili", "web", async () => empty)]);
   const day = at;
   sweep();
   assert.deepEqual(jobs("list_head").map((run) => run.run_after), [day + 22 * MINUTE]);
-  at += 40 * MINUTE;
+  at = day + 3 * MINUTE;
+  assert.equal(await runner.tick(), 0);
+  at = day + 22 * MINUTE;
+  assert.equal(await runner.tick(), 1);
+  at = day + 40 * MINUTE;
   sweep();
   assert.deepEqual(jobs("list_head").map((run) => run.run_after), [day + 22 * MINUTE, day + 50 * MINUTE]);
   account("us", "youtube");
-  at = new Date(2026, 11, 5, 11).getTime();
+  recordListPage("us", [], { capturedAt: at });
   publish("api-one-hour", "us", at - HOUR + 2 * MINUTE);
   const api = setup([adapter("youtube", "api", async () => empty)]);
   api.sweep();
-  assert.equal(jobs("list_head").at(-1).run_after, at + 2 * MINUTE);
+  assert.equal(jobs("list_head").find((run) => run.lane === "us").run_after, at + 2 * MINUTE);
 });
 
-test("ACC-data-02 手动提前同一任务、保持未来加密点、每个账号只排一页并冷却 30 分钟", async () => {
+test("ACC-collect-robust-01 巡检、检查点和手动共用一条任务，手动随时只翻一页", async () => {
   account("cn");
-  account("xhs", "xiaohongshu");
   publish("first", "cn", at - DAY + 5 * MINUTE);
   publish("second", "cn", at - 30 * MINUTE);
-  const calls = [];
-  const list = async ({ accountId, pageBudget, beforePage, onPage }) => {
-    calls.push(accountId);
+  let calls = 0;
+  const list = async ({ pageBudget, beforePage, onPage }) => {
+    calls++;
     assert.equal(pageBudget, 1);
     assert.equal(await beforePage(), true);
     assert.equal(await beforePage(), false);
-    onPage([post(accountId)]);
-    return { ...empty, posts: [post(accountId)] };
+    onPage([post("cn")]);
+    return { ...empty, posts: [post("cn")] };
   };
-  const { handlers, runner, sweep } = setup([adapter("bilibili", "web", list), adapter("xiaohongshu", "web", list)]);
+  const { handlers, runner, sweep } = setup([adapter("bilibili", "web", list)]);
   sweep();
-  open().exec("DELETE FROM run WHERE kind='list'");
-  const future = jobs("list_head")[0];
+  const [future] = jobs("list");
   const manual = handlers["collect.now"]({});
-  assert.equal(manual.queued, 2);
-  assert.equal(manual.targets.find((target) => target.accountId === "cn").runId, future.id);
-  assert.equal(jobs("list_head").find((run) => run.id === future.id).run_after, at);
+  assert.equal(manual.queued, 1);
+  assert.equal(manual.targets[0].runId, future.id);
+  assert.equal(jobs("list_head")[0].run_after, at);
+  assert.deepEqual(sweep(), []);
   assert.equal(await runner.tick(), 1);
-  assert.equal(await runner.tick(), 1);
-  assert.deepEqual(calls.sort(), ["cn", "xhs"]);
   assert.equal(getCollectBudget("cn", "2026-12-05").pages, 1);
   const initial = at;
   at += MINUTE;
   sweep();
-  assert.ok(jobs("list_head").some((run) => run.state === "queued" && run.run_after === initial + 5 * MINUTE));
-  at += 28 * MINUTE;
-  assert.match(handlers["collect.now"]({ publishId: "first" }).message, /30 分钟内刚取过/);
+  const upcoming = jobs("list_head").find((run) => run.state === "queued");
+  assert.equal(upcoming.run_after, initial + 5 * MINUTE);
+  assert.equal(handlers["collect.now"]({ publishId: "first" }).targets[0].runId, upcoming.id);
+  assert.equal(await runner.tick(), 1);
   at += MINUTE;
   assert.equal(handlers["collect.now"]({ publishId: "second" }).queued, 1);
+  assert.equal(await runner.tick(), 1);
+  assert.equal(calls, 3);
 });
 
 test("ACC-data-02 分页前扣账和随机等待，全机串行，发布到点便留下已取页", async () => {
@@ -165,15 +203,18 @@ test("ACC-data-02 分页前扣账和随机等待，全机串行，发布到点�
   assert.deepEqual(delays, [4000]);
   const budget = getCollectBudget("cn", "2026-12-05");
   assert.deepEqual({ ...budget }, { sessions: 1, pages: 2 });
+  assert.equal(getAccount("cn").last_collected_at, null);
   assert.equal(runner.claim().kind, "publish");
 });
 
-test("ACC-data-02 10 分钟中止、已保存的页不重试，租约中断不从第一页再翻", async () => {
+test("ACC-collect-robust-01/02 10 分钟中止，已保存的页保留，成功时间等整轮重试成功", async () => {
   account("cn");
   let expire;
+  let calls = 0;
   const { runner, sweep } = setup([adapter("bilibili", "api", async ({ beforePage, onPage, deadline, signal }) => {
     assert.equal(deadline, at + 10 * MINUTE);
     assert.equal(await beforePage(), true);
+    if (calls++) return empty;
     onPage([post("saved")]);
     expire();
     assert.equal(signal.aborted, true);
@@ -181,51 +222,148 @@ test("ACC-data-02 10 分钟中止、已保存的页不重试，租约中断不�
   })], { setTimer: (fn) => { expire = fn; }, clearTimer: () => {} });
   sweep();
   assert.equal(await runner.tick(), 1);
-  assert.equal(jobs("list")[0].state, "done");
+  assert.equal(jobs("list")[0].state, "queued");
   assert.equal(open().prepare("SELECT external_id FROM post").get().external_id, "saved");
-  at += DAY;
-  sweep();
-  const claimed = runner.claim();
-  at = claimed.lease_until + 1;
-  const restarted = createRunner({ now, handlers: { list: () => assert.fail("中断的列表不能重翻") } });
-  assert.equal(await restarted.tick(), 0);
-  assert.equal(jobs("list").find((run) => run.id === claimed.id).state, "failed");
+  assert.equal(getAccount("cn").last_collected_at, null);
+  at += BACKOFF_MS[0];
+  assert.equal(await runner.tick(), 1);
+  assert.equal(jobs("list")[0].state, "done");
+  assert.equal(getAccount("cn").last_collected_at, at, "空列表也算成功");
 });
 
-test("ACC-data-02 零页只重试一次，次日仍排；登录过期沿用发布提醒，恢复后再排", async () => {
+test("ACC-collect-robust-02 退避跨重启和 100 次巡检，认证失效后重新登录立刻补采", async () => {
   account("cn");
   let error = new AdapterError("network_unreachable", "列表暂时连不上");
-  const { runner, sweep, handlers } = setup([adapter("bilibili", "api", async ({ beforePage }) => {
+  const visits = [];
+  const adapters = [adapter("bilibili", "api", async ({ beforePage, onPage }) => {
+    visits.push(at);
     assert.equal(await beforePage(), true);
-    throw error;
-  })]);
-  sweep();
-  await runner.tick();
-  at += BACKOFF_MS[0];
-  await runner.tick();
-  assert.deepEqual(jobs("list").map(({ state, attempts }) => [state, attempts]), [["failed", 2]]);
-  assert.deepEqual({ ...getCollectBudget("cn", "2026-12-05") }, { sessions: 2, pages: 2 });
+    if (error) throw error;
+    onPage([post("recovered")]);
+    return { ...empty, posts: [post("recovered")] };
+  })];
+  const { runner, sweep, handlers } = setup(adapters);
+  const [id] = sweep();
+  const getRun = () => jobs("list").find((run) => run.id === id);
+  assert.equal(await runner.tick(), 1);
+  const restarted = setup(adapters).runner;
+  for (const [attempts, delay] of [MINUTE, 5 * MINUTE, 30 * MINUTE, 2 * HOUR, 2 * HOUR].entries()) {
+    const due = at + delay;
+    assert.equal(getRun().run_after, due);
+    assert.equal(getRun().attempts, attempts + 1);
+    publish(`checkpoint-${attempts}`, "cn", at - DAY);
+    for (let i = 0; i < 100; i++) assert.deepEqual(sweep(), []);
+    at = due - 1;
+    assert.equal(await restarted.tick(), 0);
+    at++;
+    if (attempts === 4) error = null;
+    assert.equal(await restarted.tick(), 1);
+  }
+  assert.deepEqual(visits.map((time) => (time - START) / MINUTE), [0, 1, 6, 36, 156, 276]);
+  assert.equal(getRun().attempts, 0);
+  assert.equal(getRun().state, "done");
+  assert.equal(getAccount("cn").last_collected_at, at);
+  assert.equal(open().prepare("SELECT external_id FROM post").get().external_id, "recovered");
+
   at += DAY;
   error = new AdapterError("auth", "请重新登录");
   sweep();
-  await runner.tick();
-  assert.equal(jobs("list").at(-1).attempts, 1);
+  await restarted.tick();
   assert.equal(open().prepare("SELECT json_extract(payload_json, '$.source') AS source FROM event WHERE type='account.expired'").get().source, "list");
   assert.equal(handlers["collect.status"]({}).accounts[0].state, "expired");
-  at += DAY;
+  at += MINUTE;
   assert.deepEqual(sweep(), []);
+  assert.equal(await restarted.tick(), 0);
+  error = null;
   recordAccountHealth("cn", { state: "ok" }, at);
-  assert.equal(sweep().length, 1);
+  assert.deepEqual(sweep(), []);
+  assert.equal(await restarted.tick(), 1);
+  assert.equal(getAccount("cn").last_collected_at, at);
+  assert.equal(open().prepare("SELECT COUNT(*) AS n FROM event WHERE type='account.expired'").get().n, 1);
 });
 
-test("ACC-data-02 查询作品尊重账号组和天数，状态显示回填、账本和暂停", async () => {
+test("ACC-collect-robust-02 手动提前不重置退避，解析错误从尝试起等满 20 小时", async () => {
+  account("cn");
+  recordListPage("cn", [], { capturedAt: at - 2 * DAY });
+  let error = new Error("Chrome 启动即退出");
+  let visits = 0;
+  const { runner, sweep, handlers } = setup([adapter("bilibili", "web", async () => {
+    visits++;
+    if (error) throw error;
+    return empty;
+  })]);
+  const [id] = sweep();
+  assert.equal(await runner.tick(), 1);
+  at += 1000;
+  assert.equal(handlers["collect.now"]({}).targets[0].runId, id);
+  assert.equal(await runner.tick(), 1);
+  const [retry] = jobs("list_head");
+  assert.equal(retry.attempts, 2);
+  assert.equal(retry.run_after, at + 5 * MINUTE);
+  error = new SyntaxError("返回的列表无法解析");
+  at = retry.run_after;
+  const failedAt = at;
+  assert.equal(await runner.tick(), 1);
+  assert.equal(jobs("list_head")[0].state, "failed");
+  at = failedAt + 20 * HOUR - 1;
+  for (let i = 0; i < 100; i++) assert.deepEqual(sweep(), []);
+  assert.equal(await runner.tick(), 0);
+  assert.equal(visits, 3);
+  at++;
+  assert.equal(sweep().length, 1);
+  error = null;
+  assert.equal(await runner.tick(), 1);
+  assert.equal(getAccount("cn").last_collected_at, at);
+
+  at += 20 * HOUR;
+  error = Object.assign(new Error("无法写入采集数据"), { code: "SQLITE_IOERR" });
+  const [storageRun] = sweep();
+  assert.equal(await runner.tick(), 1);
+  assert.equal(jobs("list").find((run) => run.id === storageRun).state, "failed");
+  assert.deepEqual(sweep(), []);
+  at++;
+  error = null;
+  assert.equal(handlers["collect.now"]({}).queued, 1, "手动允许越过存储错误后的 20 小时等待");
+  assert.equal(await runner.tick(), 1);
+  assert.equal(getAccount("cn").last_collected_at, at);
+});
+
+test("ACC-collect-robust-01/02 YouTube 采到一半耗尽配额，手动保留太平洋时间重置点", async () => {
+  account("yt", "youtube");
+  let requests = 0;
+  const retryAt = Date.UTC(2026, 11, 5, 8);
+  const { runner, sweep, handlers } = setup([adapter("youtube", "api", async ({ beforePage, onPage }) => {
+    requests++;
+    if (at < retryAt) {
+      assert.equal(await beforePage(), true);
+      onPage([post("before-quota")]);
+      throw Object.assign(new AdapterError("platform_reject", "YouTube 的接口配额等待重置"), { platformCode: "quotaExceeded" });
+    }
+    return empty;
+  })]);
+  sweep();
+  assert.equal(await runner.tick(), 1);
+  assert.match(handlers["collect.now"]({}).message, /接口配额等待重置/);
+  assert.equal(jobs("list")[0].run_after, retryAt);
+  assert.equal(jobs("list")[0].attempts, 0);
+  assert.equal(getAccount("yt").last_collected_at, null);
+  assert.equal(open().prepare("SELECT external_id FROM post").get().external_id, "before-quota");
+  assert.deepEqual(sweep(), []);
+  assert.equal(await runner.tick(), 0);
+  assert.equal(requests, 1);
+  at = retryAt;
+  assert.equal(await runner.tick(), 1);
+  assert.equal(requests, 2);
+});
+
+test("ACC-data-02 查询作品尊重账号组和天数，状态显示回填和暂停", async () => {
   open().exec("INSERT INTO account_group VALUES ('group-a', 'A', 1), ('group-b', 'B', 2)");
   account("one", "bilibili", "group-a");
   account("two", "bilibili", "group-b");
-  recordListPage("one", [post("recent", at - DAY), post("older", at - 10 * DAY)], { capturedAt: at });
-  recordListPage("two", [post("elsewhere")], { capturedAt: at });
   const { handlers, sweep } = setup([adapter("bilibili", "web", async () => empty)]);
   sweep();
+  recordListPage("one", [post("recent", at - DAY), post("older", at - 10 * DAY)], { capturedAt: at });
+  recordListPage("two", [post("elsewhere")], { capturedAt: at });
   const until = at + 3 * DAY;
   open().prepare("UPDATE account SET paused_until=?, pause_reason='平台要求验证' WHERE id='one'").run(until);
   const status = handlers["collect.status"]({ group: "A" });
@@ -234,7 +372,7 @@ test("ACC-data-02 查询作品尊重账号组和天数，状态显示回填、�
   assert.equal(status.accounts[0].lastCollectedAt, at);
   assert.equal(status.accounts[0].pausedUntil, until);
   assert.equal(status.accounts[0].pauseReason, "平台要求验证");
-  assert.equal(status.accounts[0].budget.sessionLimit, 3);
+  assert.equal(Object.hasOwn(status.accounts[0], "budget"), false);
   const stats = handlers["stats.posts"]({ group: "A", account: "one", days: 7 });
   assert.deepEqual(stats.rows.map((row) => [row.externalId, row.publishId, row.latest.metrics.play]), [["recent", null, 41]]);
   assert.deepEqual(handlers["stats.posts"]({ group: "A", account: "two" }).rows, []);

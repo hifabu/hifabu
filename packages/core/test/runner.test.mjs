@@ -13,7 +13,8 @@ process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-runner-"));
 
 const core = await import("../src/index.mjs");
 const { createRunner, MAX_ATTEMPTS, BACKOFF_MS } = await import("../src/runner.mjs");
-const { collectBudgetDay, getCollectBudget, nextCollectBudgetWindow, pauseAccount, migrateInternationalSubmissions, recordTikTokSubmission } = await import("../src/store.mjs");
+const { AdapterError } = await import("../src/errors.mjs");
+const { collectBudgetDay, getCollectBudget, pauseAccount, migrateInternationalSubmissions, recordTikTokSubmission } = await import("../src/store.mjs");
 
 const { applyTerminalFailure, BilibiliUploadIncomplete, publishClickLedger, publishSubmissionLedger, INTERNATIONAL_SUBMISSION_PLATFORMS } = await import("../src/publish-flow.mjs");
 const { buildHandlers } = await import("../src/adapters.mjs");
@@ -187,7 +188,7 @@ test("ACC-data-00 风控和出口变化挡住所有任务，分别恢复，不�
   at = until;
   const state = () => db().prepare("SELECT paused_until, pause_reason, is_manual FROM account WHERE id=?").get(account1);
   assert.equal(state().paused_until, until);
-  // 四种任务共享三次会话；发布和其他任务可领。
+  // 账号恢复后，两种列表任务只保留一条。其他任务都可领。
   while (await runner.tick()) {}
   assert.deepEqual(calls.map(([lane]) => lane), Array(5).fill(account1));
   assert.deepEqual({ ...state() }, { paused_until: null, pause_reason: null, is_manual: 1 });
@@ -196,73 +197,66 @@ test("ACC-data-00 风控和出口变化挡住所有任务，分别恢复，不�
   assert.deepEqual(calls.slice(5).map(([lane]) => lane), Array(5).fill(account2));
 });
 
-test("ACC-data-00 重试和租约过期各占一次会话，额度满后等到北京时间次日 09:00", async () => {
-  let at = Date.UTC(2026, 11, 5, 15, 59);
+test("ACC-collect-robust-02 租约过期重启仍按原任务退避，账本不挡同一天的任务", async () => {
+  let at = Date.UTC(2026, 11, 5, 14);
   const id = core.enqueue({ kind: "list", targetType: "account", targetId: "a2" });
   let calls = 0;
   const options = {
     now: () => at,
     leaseMs: 100,
-    handlers: { list: async () => { calls++; throw new Error("临时断线"); } },
+    handlers: { list: async () => {
+      calls++;
+      throw new AdapterError("network_unreachable", "临时断线");
+    }, check: async () => {} },
   };
   const runner = createRunner(options);
   assert.equal(await runner.tick(), 1);
-  at += BACKOFF_MS[0] - 2000;
-  db().prepare("UPDATE run SET run_after=? WHERE id=?").run(at, id);
+  at += BACKOFF_MS[0];
   assert.equal(runner.claim().id, id, "第二次领取，进程随即中断");
   at += 200;
   const restarted = createRunner(options);
+  assert.equal(await restarted.tick(), 0);
+  const getRun = db().prepare("SELECT state, attempts, run_after FROM run WHERE id=?");
+  assert.deepEqual({ ...getRun.get(id) }, { state: "queued", attempts: 2, run_after: at + BACKOFF_MS[1] });
+  assert.deepEqual({ ...getCollectBudget("a2", "2026-12-05") }, { sessions: 2, pages: 0 });
+  at += BACKOFF_MS[1];
   assert.equal(await restarted.tick(), 1);
   assert.equal(calls, 2);
-  assert.deepEqual({ ...getCollectBudget("a2", "2026-12-05") }, { sessions: 3, pages: 0 });
-  const pending = core.enqueue({ kind: "check", targetType: "account", targetId: "a2" });
-  const getRun = db().prepare("SELECT state, attempts, run_after, last_error FROM run WHERE id=?");
-  const checkRunner = createRunner({ ...options, handlers: { check: async () => { calls++; } } });
-  assert.equal(await checkRunner.tick(), 0);
-  const deferral = getRun.get(pending);
-  const nextWindow = Date.UTC(2026, 11, 6, 1);
-  assert.equal(deferral.run_after, nextWindow);
-  assert.equal(deferral.attempts, 0);
-  assert.match(deferral.last_error, /采集额度已用完/);
-  at = nextWindow - 1;
-  assert.equal(await checkRunner.tick(), 0);
-  at++;
-  assert.equal(await checkRunner.tick(), 1);
-  assert.equal(getRun.get(pending).state, "done");
-  assert.deepEqual({ ...getCollectBudget("a2", "2026-12-06") }, { sessions: 1, pages: 0 });
+  const check = core.enqueue({ kind: "check", targetType: "account", targetId: "a2" });
+  assert.equal(await restarted.tick(), 1);
+  assert.equal(getRun.get(check).state, "done");
+  assert.deepEqual({ ...getCollectBudget("a2", "2026-12-05") }, { sessions: 4, pages: 0 });
 });
 
-test("ACC-data-00 小红书各次会话共用 12 页额度，满额后其他账号仍能领取", async () => {
+test("ACC-collect-robust-01 小红书每次会话最多 12 页，账本累计页数不挡其他账号", async () => {
   db().prepare("INSERT INTO account (id, platform, handle, created_at) VALUES ('xhs','xiaohongshu','@z',1)").run();
   const at = Date.UTC(2026, 11, 5, 4);
   db().prepare("INSERT INTO collect_budget VALUES ('xhs','2026-12-05',1,11)").run();
-  let pages = [];
+  let pages;
   const runner = createRunner({
     now: () => at,
     handlers: {
-      list: async (_run, { beforePage }) => { pages = [beforePage(), beforePage()]; },
+      list: async (_run, { beforePage }) => { pages = Array.from({ length: 13 }, beforePage); },
       check: async () => {},
     },
   });
   core.enqueue({ kind: "list", targetType: "account", targetId: "xhs" });
   assert.equal(await runner.tick(), 1);
-  assert.deepEqual(pages, [true, false]);
-  assert.deepEqual({ ...getCollectBudget("xhs", "2026-12-05") }, { sessions: 2, pages: 12 });
-  const held = core.enqueue({ kind: "check", targetType: "account", targetId: "xhs", priority: 1 });
-  const free = core.enqueue({ kind: "check", targetType: "account", targetId: "a2" });
-  assert.equal(await runner.tick(), 1);
-  const getRun = db().prepare("SELECT state, run_after FROM run WHERE id=?");
-  assert.equal(getRun.get(held).run_after, Date.UTC(2026, 11, 6, 1));
-  assert.equal(getRun.get(free).state, "done");
+  assert.deepEqual(pages, [...Array(12).fill(true), false]);
+  assert.deepEqual({ ...getCollectBudget("xhs", "2026-12-05") }, { sessions: 2, pages: 23 });
+  const same = core.enqueue({ kind: "check", targetType: "account", targetId: "xhs", priority: 1 });
+  const other = core.enqueue({ kind: "check", targetType: "account", targetId: "a2" });
+  assert.equal(await runner.tick(), 2);
+  const getRun = db().prepare("SELECT state FROM run WHERE id=?");
+  assert.equal(getRun.get(same).state, "done");
+  assert.equal(getRun.get(other).state, "done");
 });
 
-test("ACC-data-00 TikTok 和 YouTube 账本换日与顺延按本机日历", () => {
+test("ACC-data-00 TikTok 和 YouTube 统计账本仍按本机日历换日", () => {
   const at = new Date(2026, 11, 5, 23, 59).getTime();
-  const nextWindow = new Date(2026, 11, 6, 9).getTime();
   for (const platform of ["tiktok", "tiktok-api", "youtube"]) {
     assert.equal(collectBudgetDay(platform, at), "2026-12-05");
     assert.equal(collectBudgetDay(platform, at + 60_000), "2026-12-06");
-    assert.equal(nextCollectBudgetWindow(platform, at), nextWindow);
   }
 });
 

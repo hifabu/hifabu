@@ -14,7 +14,7 @@ const { close, migrate, open } = await import("../src/index.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { createRunner } = await import("../src/runner.mjs");
 const { dueAccounts, sweepAccountChecks, sweepAccountLists } = await import("../src/scheduler.mjs");
-const { collectBudgetDay, getCollectBudget, getAccount, collectUsage } = await import("../src/store.mjs");
+const { collectBudgetDay, getCollectBudget, getAccount } = await import("../src/store.mjs");
 const { activeLoginAccounts } = await import("../src/update.mjs");
 const { AdapterError } = await import("../src/errors.mjs");
 const { validateAdapter } = await import("../src/contract.mjs");
@@ -77,7 +77,7 @@ function setup(siteOptions = {}, runnerOptions = {}) {
 
 const runs = (kind) => open().prepare("SELECT * FROM run WHERE kind=? ORDER BY created_at, rowid").all(kind);
 const events = (type) => open().prepare("SELECT payload_json FROM event WHERE type=?").all(type).map((e) => JSON.parse(e.payload_json));
-const usage = (day = "2031-03-05") => collectUsage("dy", day);
+const usage = (day = "2031-03-05") => getCollectBudget("dy", day);
 
 test("ACC-douyin-data-01 每日巡检自动收，不是从 Hifabu 发的作品也存进现有作品数据", async () => {
   const { site, runner, sweep } = setup({ responses: [onePage()] });
@@ -93,37 +93,49 @@ test("ACC-douyin-data-01 每日巡检自动收，不是从 Hifabu 发的作品�
   assert.deepEqual(JSON.parse(row.metrics_json), { play: 120, like: 12, comment: 3, share: 2, fav: 5, forward: 1 });
 });
 
-test("ACC-douyin-data-02 手动和自动同时触发只打开一次列表，页面与后台看同一份额度", async () => {
+test("ACC-douyin-data-02 手动和自动同时触发只打开一次，同一天的后续刷新照常执行", async () => {
   const { site, handlers, runner, sweep } = setup({ responses: [onePage(), onePage()] });
-  sweep();
-  assert.equal(handlers["collect.now"]({ platform: "douyin" }).queued, 1);
-  while (await runner.tick()) at += 1000;
-  at += 11 * HOUR - 60e3;
-  await runner.tick();
-
+  const [id] = sweep();
+  const manual = handlers["collect.now"]({ platform: "douyin" });
+  assert.equal(manual.queued, 1);
+  assert.equal(manual.targets[0].runId, id);
+  assert.deepEqual(sweep(), []);
+  assert.equal(await runner.tick(), 1);
+  assert.equal(await runner.tick(), 0);
   assert.equal(site.gotos.length, 1);
   assert.equal(site.opened.length, 1);
-  assert.equal(usage().listSessions, 1);
   assert.equal(usage().pages, 1);
-  assert.equal(runs("list")[0].state, "canceled");
-  const again = handlers["collect.now"]({ platform: "douyin" });
-  assert.equal(again.queued, 0);
-  assert.match(again.message, /今天已经打开过一次作品列表/);
+  at += 1000;
+  assert.equal(handlers["collect.now"]({ platform: "douyin" }).queued, 1);
+  assert.equal(await runner.tick(), 1);
+  assert.equal(site.opened.length, 2);
   const [status] = handlers["collect.status"]().accounts;
-  assert.deepEqual([status.budget.listSessions, status.budget.listSessionLimit, status.budget.pageLimit], [1, 1, 12]);
-  assert.equal(status.budget.blocked, runs("list")[0].last_error);
+  assert.equal(Object.hasOwn(status, "budget"), false);
+  assert.equal(open().prepare("SELECT COUNT(*) AS n FROM meta WHERE key GLOB 'collect.list_session:*'").get().n, 0);
 });
 
-test("ACC-douyin-data-02 发布后不另排加密点", () => {
-  const { sweep } = setup();
+test("ACC-douyin-data-02 发布后和网页平台一样排 +6h、+24h、+3d、+7d 检查点", async () => {
+  const { runner, sweep } = setup({ responses: Array.from({ length: 5 }, () => onePage()) });
+  sweep();
+  await runner.tick();
+  const publishedAt = at;
   open().prepare("INSERT INTO work (id, title, asset_path, created_at) VALUES ('w', 'w', '/tmp/a.mp4', ?)").run(at);
   open().prepare("INSERT INTO publish (id, work_id, account_id, state, published_at, created_at, updated_at) VALUES ('p','w','dy','published',?,?,?)")
-    .run(at - 6 * HOUR, at, at);
-  sweep();
-  assert.equal(runs("list_head").length, 0);
+    .run(publishedAt, at, at);
+  for (const offset of [6 * HOUR, DAY, 3 * DAY, 7 * DAY]) {
+    const due = publishedAt + offset;
+    at = due - 2 * 60e3;
+    // 模拟较早的例行采集，确保这一轮独立验证发布检查点。
+    open().prepare("UPDATE account SET last_collected_at=? WHERE id='dy'").run(at - HOUR);
+    sweep();
+    assert.equal(runs("list_head").at(-1).run_after, due);
+    assert.equal(await runner.tick(), 0);
+    at = due;
+    assert.equal(await runner.tick(), 1);
+  }
 });
 
-test("ACC-douyin-data-02 登录检查不占掉列表那一次，三个总会话名额仍有效", async () => {
+test("ACC-douyin-data-02 三次登录检查后列表仍照常运行", async () => {
   const { site, handlers, runner, sweep } = setup({ responses: [onePage()] });
   let checks = 0;
   handlers.check = async () => { checks++; };
@@ -131,83 +143,90 @@ test("ACC-douyin-data-02 登录检查不占掉列表那一次，三个总会话�
     sweepAccountChecks({ now: at });
     await runner.tick();
   }
-  assert.equal(checks, 2, "给列表留着一个名额");
+  assert.equal(checks, 3);
   sweep();
   await runner.tick();
   assert.equal(site.gotos.length, 1);
-  assert.equal(getCollectBudget("dy", "2031-03-05").sessions, 3);
+  assert.equal(usage().sessions, 4);
   assert.equal(dueAccounts({ now: at + 7 * HOUR }).length, 0, "列表成功就算查过登录");
 });
 
-test("ACC-douyin-data-02 打开前已记账，中途失败、重启、换入口都拿不回来", async () => {
-  const { site, handlers, runner, restart, sweep } = setup({ responses: [] });
-  sweep();
-  const pending = runner.tick();
-  await pending;
+test("ACC-douyin-data-02 断网后重启，到退避时间才重新打开并补采", async () => {
+  const { site, runner, restart, sweep } = setup({ responses: [onePage()] });
+  const visits = [];
+  const openAccount = site.driver.openAccount;
+  site.driver.openAccount = async (...args) => {
+    visits.push(at);
+    if (visits.length === 1) throw new Error("打不开页面：net::ERR_NETWORK_CHANGED");
+    return openAccount(...args);
+  };
+  const [id] = sweep();
+  await runner.tick();
+  assert.deepEqual(visits, [START]);
+  assert.equal(runs("list")[0].run_after, START + 60e3);
+  const restarted = restart();
+  at = START + 59e3;
+  assert.deepEqual(sweep(), []);
+  assert.equal(await restarted.tick(), 0);
+  at = START + 60e3;
+  assert.equal(await restarted.tick(), 1);
+  assert.deepEqual(visits, [START, at]);
+  assert.equal(runs("list")[0].id, id);
+  assert.equal(runs("list")[0].state, "done");
   assert.equal(site.gotos.length, 1);
-  assert.deepEqual([usage().listSessions, usage().pages], [1, 1]);
-  assert.equal(runs("list")[0].state, "failed", "当天不重试");
-  at += HOUR;
-  assert.match(handlers["collect.now"]({ platform: "douyin" }).message, /今天已经打开过/);
-  await restart().tick();
-  assert.equal(site.opened.length, 1);
+  assert.equal(open().prepare("SELECT COUNT(*) n FROM post").get().n, 1);
 });
 
-test("ACC-douyin-data-02 打开页面前进程中断，账本也不返还", async () => {
-  const { handlers, runner } = setup();
-  let opened = 0;
-  handlers.list_head = async (_run, budget) => { if (await budget.beforePage()) opened++; };
-  handlers["collect.now"]({ platform: "douyin" });
-  await runner.tick();
-  open().exec("DELETE FROM run");
-  handlers["collect.now"]({ platform: "douyin" });
-  await runner.tick();
-  assert.equal(opened, 1);
-});
-
-test("ACC-douyin-data-02 手动进来也翻到第 12 页为止", async () => {
+test("ACC-douyin-data-02 自动深翻第 12 页停止，手动刷新只取一页", async () => {
   const responses = Array.from({ length: 15 }, (_, i) =>
     workPage([work(`70000000000000001${String(i).padStart(2, "0")}`, "2031-03-04T02:00:00Z")], { hasMore: true, cursor: i + 1 }));
-  const { site, handlers, runner } = setup({ responses });
-  handlers["collect.now"]({ platform: "douyin" });
+  const { site, handlers, runner, sweep } = setup({ responses });
+  sweep();
   await runner.tick();
   assert.equal(site.served, 12);
   assert.equal(site.scrolls, 11);
   assert.equal(usage().pages, 12);
   assert.equal(open().prepare("SELECT COUNT(*) n FROM post").get().n, 12);
+  at += 1000;
+  assert.equal(handlers["collect.now"]({ platform: "douyin" }).queued, 1);
+  await runner.tick();
+  assert.equal(site.served, 13);
+  assert.equal(site.scrolls, 11);
+  assert.equal(usage().pages, 13);
 });
 
-test("ACC-douyin-data-02 按北京时间跨日才有下一次", async () => {
-  at = Date.UTC(2031, 2, 5, 14); // 北京 22:00
-  const { site, handlers, runner, sweep } = setup({ responses: [onePage(), onePage()] });
-  handlers["collect.now"]({ platform: "douyin" });
+test("ACC-douyin-data-02 北京时间临近午夜和次日凌晨均可刷新", async () => {
+  at = Date.UTC(2031, 2, 5, 15, 59);
+  const { site, handlers, runner } = setup({ responses: [onePage(), onePage()] });
+  assert.equal(handlers["collect.now"]({ platform: "douyin" }).queued, 1);
   await runner.tick();
-  at = Date.UTC(2031, 2, 5, 15, 59); // 北京仍是 5 日，本机时区怎么算都不影响
-  assert.equal(handlers["collect.now"]({ platform: "douyin" }).queued, 0);
-  at = Date.UTC(2031, 2, 6, 1); // 北京 6 日 09:00
-  sweep();
+  at += 60e3;
+  assert.equal(handlers["collect.now"]({ platform: "douyin" }).queued, 1);
   await runner.tick();
   assert.equal(site.gotos.length, 2);
-  assert.equal(usage("2031-03-06").listSessions, 1);
+  assert.equal(usage("2031-03-05").pages, 1);
+  assert.equal(usage("2031-03-06").pages, 1);
 });
 
 test("ACC-douyin-data-02 账号暂停、出口检查暂停、发布或登录占着浏览器时不打开列表", async () => {
   for (const [name, options, arrange] of [
     ["账号暂停", {}, () => open().prepare("UPDATE account SET paused_until=?").run(at + DAY)],
     ["出口暂停", { heldLanes: () => ["dy"] }, () => {}],
+    ["其他发布机采集", { heldCollectionLanes: () => ["dy"] }, () => {}],
     ["登录中", { loginBusyLanes: () => ["dy"] }, () => {}],
     ["正在发布", {}, () => open().prepare(
       "INSERT INTO run (id, kind, target_type, target_id, lane, state, lease_until, created_at) VALUES ('busy','publish','publish','x','dy','running',?,?)")
       .run(at + DAY, at)],
   ]) {
     open().exec("DELETE FROM run; UPDATE account SET paused_until=NULL");
-    const { site, runner, sweep } = setup({ responses: [onePage()] }, options);
+    const { site, handlers, runner, sweep } = setup({ responses: [onePage()] }, options);
     sweep();
     if (!runs("list").length) assert.equal(name, "账号暂停");
     arrange();
+    if (name !== "正在发布") assert.ok(handlers["collect.now"]({ platform: "douyin" }).message, name);
     await runner.tick();
     assert.equal(site.opened.length, 0, name);
-    assert.equal(usage().listSessions, 0, name);
+    assert.equal(usage().sessions, 0, name);
   }
 });
 
@@ -234,7 +253,7 @@ test("ACC-douyin-data-02 明确风控：立即停、不重试、暂停到发布�
   assert.ok(failed.evidence.screenshot);
 });
 
-test("ACC-douyin-data-02 普通业务错误只留错误码和事件，不算登录失效，已收数据保留", async () => {
+test("ACC-douyin-data-02 普通业务错误留错误码和事件并重试，不算登录失效，已收数据保留", async () => {
   const { site, runner, sweep } = setup({ responses: [
     workPage([work("7000000000000000001", "2031-03-04T02:00:00Z")], { hasMore: true }), { status_code: 2053, status_msg: "系统繁忙" }] });
   sweep();
@@ -243,7 +262,8 @@ test("ACC-douyin-data-02 普通业务错误只留错误码和事件，不算登�
   assert.equal(open().prepare("SELECT COUNT(*) n FROM post").get().n, 1);
   assert.equal(getAccount("dy").state, "ok");
   assert.equal(getAccount("dy").paused_until, null);
-  assert.equal(runs("list")[0].state, "done");
+  assert.equal(runs("list")[0].state, "queued");
+  assert.equal(runs("list")[0].run_after, at + 60e3);
   assert.equal(events("run.failed").length, 0);
   assert.equal(events("account.expired").length, 0);
   assert.equal(events("collect.list_rejected")[0].platform_error, "douyin_work_list_2053");
@@ -308,9 +328,10 @@ function loginStartsDuring(stage) {
   return { ...ctx, busy, when };
 }
 
-test("ACC-douyin-data-02 领取之后才开始登录：让出，不发请求、不占列表机会，登录完再跑", async () => {
+test("ACC-douyin-data-02 领取之后才开始登录：让出，不发请求、不记一次会话，登录完再跑", async () => {
   for (const stage of ["claim", "open", "observe"]) {
-    open().exec("DELETE FROM run; DELETE FROM collect_budget; DELETE FROM post_snapshot; DELETE FROM post; DELETE FROM meta WHERE key GLOB 'collect.*'");
+    open().exec(`DELETE FROM run; DELETE FROM collect_budget; DELETE FROM post_snapshot; DELETE FROM post;
+      DELETE FROM meta WHERE key GLOB 'collect.*'; UPDATE account SET last_collected_at=NULL, last_checked_at=NULL;`);
     at = START;
     const { site, handlers, runner, busy, when, sweep } = loginStartsDuring(stage);
     if (stage === "claim") {
@@ -321,7 +342,7 @@ test("ACC-douyin-data-02 领取之后才开始登录：让出，不发请求、�
     await runner.tick();
     assert.equal(site.gotos.length, 0, stage);
     assert.equal(site.opened.length, stage === "claim" ? 0 : 1, stage);
-    assert.deepEqual(usage(), { sessions: 0, pages: 0, listSessions: 0 }, stage);
+    assert.deepEqual({ ...usage() }, { sessions: 0, pages: 0 }, stage);
     const [run] = runs("list");
     assert.deepEqual([run.state, run.attempts, run.run_after], ["queued", 0, at + 60e3], stage);
     assert.equal(events("run.failed").length, 0, stage);
@@ -331,11 +352,11 @@ test("ACC-douyin-data-02 领取之后才开始登录：让出，不发请求、�
     at += 60e3;
     await runner.tick();
     assert.equal(site.gotos.length, 1, stage);
-    assert.equal(usage().listSessions, 1, stage);
+    assert.equal(usage().sessions, 1, stage);
   }
 });
 
-test("ACC-douyin-data-02 翻页途中开始登录：停在已收的页，不再发请求，这次机会算用掉", async () => {
+test("ACC-douyin-data-02 翻页途中开始登录：停在已收的页，不再发请求，也不更新上次采集", async () => {
   const busy = new Set();
   const { site, runner, sweep } = setup({ responses: [
     workPage([work("7000000000000000001", "2031-03-04T02:00:00Z")], { hasMore: true }), onePage()] }, { loginBusyLanes: () => [...busy] });
@@ -347,8 +368,9 @@ test("ACC-douyin-data-02 翻页途中开始登录：停在已收的页，不再�
   sweep();
   await runner.tick();
   assert.equal(site.served, 1);
-  assert.equal(runs("list")[0].state, "done");
-  assert.deepEqual([usage().pages, usage().listSessions], [1, 1]);
+  assert.equal(runs("list")[0].state, "queued");
+  assert.deepEqual({ ...usage() }, { pages: 1, sessions: 1 });
+  assert.equal(getAccount("dy").last_collected_at, null);
 });
 
 test("ACC-douyin-data-02 登录占用不挡发布，其他账号照常采集", async () => {
@@ -370,7 +392,7 @@ test("ACC-douyin-data-02 被平台拒绝的一轮不更新采集时间，也不�
     const { runner, sweep } = setup({ responses: [...(pages ? [first] : []), { status_code: 2053 }] });
     sweep();
     await runner.tick();
-    assert.equal(runs("list")[0].state, "done");
+    assert.equal(runs("list")[0].state, "queued");
     assert.ok(runs("list")[0].last_error);
     const account = getAccount("dy");
     assert.equal(account.last_collected_at, null);

@@ -135,7 +135,11 @@ test("ACC-egress-probe-01/02 一轮只启动一个浏览器，忽略残留窗口
     const browser = await openProbeBrowser();
     t.after(() => browser.close());
     assert.equal(await browser.getText(domestic.backups[0]), ipip("11.0.113.24"));
+    // 系统计时器会比预定时刻早几毫秒触发。固定提前 20 毫秒，确认断开不靠对表。
+    const { setTimeout: realSetTimeout } = globalThis;
+    const early = t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => realSetTimeout(fn, ms > 500 ? ms - 20 : ms, ...args));
     await assert.rejects(browser.getText(domestic.echo, 1000));
+    early.mock.restore();
     await new Promise((resolve) => setImmediate(resolve));
     assert.ok(requestArrived, "回显超时前请求没有到达本地服务端，无法验证超时断开（浏览器 1 秒内没把请求发出去）");
     await disconnected.promise;

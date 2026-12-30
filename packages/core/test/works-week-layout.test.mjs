@@ -155,6 +155,8 @@ test("超过当天上限才在表头用红字提示，点了列出是哪几条�
   const rows = [row("a", 3, 10, { platform: "douyin" }), row("b", 3, 15, { platform: "douyin" })];
   const calm = await renderWeek(rows, { quota: [{ day: "2026-12-03", platform: "douyin", used: 2, cap: 2, over: false }] });
   assert.doesNotMatch(calm.list(), /qover|超了|2 \/ 2/);
+  const unlimited = await renderWeek(rows, { quota: [{ day: "2026-12-03", platform: "douyin", used: 30, cap: null, over: false }] });
+  assert.doesNotMatch(unlimited.list(), /qover|超了|每天最多/);
   const page = await renderWeek(rows, { quota: [{ day: "2026-12-03", platform: "douyin", used: 3, cap: 2, over: true }] });
   assert.match(grid(page.list()), /data-over="2026-12-03\|douyin" aria-expanded="false">抖音超了 1 条</);
   assert.doesNotMatch(page.list(), /qlist/);

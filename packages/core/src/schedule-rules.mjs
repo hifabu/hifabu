@@ -1,7 +1,7 @@
 // 平台排期规则：每个账号每日上限、两条之间的最小间隔（ACC-v2-confirm-06）。
 //
-// 默认每个账号每日 10 条。建议时间默认错开 10 分钟，人定的时间只执行配置里的间隔（ACC-user-time-05）。
-// 数字只在 DEFAULT_PLAN_RULES 里出现一次；要改写进 config.json，可按平台覆盖：
+// 每日上限默认不限（ACC-limit-01）。建议时间默认错开 10 分钟，人定的时间只执行配置里的间隔（ACC-user-time-05）。
+// 在 config.json 里可按平台覆盖：
 //   { "plan": { "rules": { "default": { "daily_cap": 10, "min_gap_minutes": 10 },
 //                          "platforms": { "xiaohongshu": { "daily_cap": 3, "min_gap_minutes": 60 } } } } }
 // 每日上限须为正整数；间隔允许写 0，表示连建议时间也不限。
@@ -12,7 +12,7 @@
 import { open } from "./index.mjs";
 import { readConfig } from "./config.mjs";
 
-export const DEFAULT_PLAN_RULES = Object.freeze({ daily_cap: 10, min_gap_minutes: 10 });
+export const DEFAULT_PLAN_RULES = Object.freeze({ daily_cap: null, min_gap_minutes: 10 });
 
 /** 不占名额的状态：人没打算发，或已经没发出去。 */
 export const SLOT_FREE_STATES = ["skipped", "canceled", "failed", "blocked", "expired"];
@@ -50,18 +50,26 @@ const nextDayStart = (t) => {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
 };
 
+function dailyCapViolation(at, taken, dailyCap) {
+  if (dailyCap == null) return null;
+  const from = dayStart(at);
+  const to = nextDayStart(at);
+  const count = taken.filter((t) => t >= from && t < to).length;
+  return count >= dailyCap ? { reason: "daily_cap", count } : null;
+}
+
+function minGapViolation(at, taken, minGapMs) {
+  if (minGapMs <= 0) return null;
+  const near = taken.filter((t) => Math.abs(t - at) < minGapMs);
+  return near.length ? { reason: "min_gap", conflictAt: near.sort((a, b) => Math.abs(a - at) - Math.abs(b - at))[0] } : null;
+}
+
 /**
  * 纯函数：时间 `at` 在已占用时间 `taken`（毫秒数组）旁边合不合规则。
  * 返回 null 表示合规，否则 { reason: "daily_cap" | "min_gap", ... }。
  */
 export function violationAt(at, taken, { dailyCap, minGapMs }) {
-  const near = taken.filter((t) => Math.abs(t - at) < minGapMs);
-  if (near.length) return { reason: "min_gap", conflictAt: near.sort((a, b) => Math.abs(a - at) - Math.abs(b - at))[0] };
-  const from = dayStart(at);
-  const to = nextDayStart(at);
-  const sameDay = taken.filter((t) => t >= from && t < to).length;
-  if (sameDay >= dailyCap) return { reason: "daily_cap", count: sameDay };
-  return null;
+  return minGapViolation(at, taken, minGapMs) ?? dailyCapViolation(at, taken, dailyCap);
 }
 
 /**
@@ -69,23 +77,28 @@ export function violationAt(at, taken, { dailyCap, minGapMs }) {
  * 可行区间的边界只会是「别的时间 ± 最小间隔」或自然日的边界，所以只试这些点。
  */
 export function nearestAvailable(at, taken, rules, now = Date.now()) {
-  const days = Math.ceil((taken.length + 1) / rules.dailyCap) + 2;
+  if (rules.dailyCap == null && rules.minGapMs === 0) return Math.max(at, Math.floor(now) + 1);
   const candidates = new Set([at]);
   for (const t of taken) {
     candidates.add(t + rules.minGapMs);
     candidates.add(t - rules.minGapMs);
   }
-  let d = dayStart(at);
-  for (let i = 0; i < days; i++) {
-    candidates.add(d);
-    candidates.add(d - 1);
-    d = nextDayStart(d);
-  }
-  d = dayStart(at);
-  for (let i = 0; i < days; i++) {
-    d = dayStart(d - 1);
-    candidates.add(d);
-    candidates.add(d - 1);
+  if (rules.dailyCap == null) {
+    candidates.add(Math.floor(now) + 1);
+  } else {
+    const days = Math.ceil((taken.length + 1) / rules.dailyCap) + 2;
+    let d = dayStart(at);
+    for (let i = 0; i < days; i++) {
+      candidates.add(d);
+      candidates.add(d - 1);
+      d = nextDayStart(d);
+    }
+    d = dayStart(at);
+    for (let i = 0; i < days; i++) {
+      d = dayStart(d - 1);
+      candidates.add(d);
+      candidates.add(d - 1);
+    }
   }
   let best = null;
   for (const c of candidates) {
@@ -105,15 +118,13 @@ export function placeRequestedTime(requestedAt, taken, rules, now) {
   let at = start;
   let reason = start === requestedAt ? null : "too_soon";
   while (Number.isFinite(at)) {
-    const day = dayStart(at);
-    const nextDay = nextDayStart(at);
-    if (taken.filter((t) => t >= day && t < nextDay).length >= rules.dailyCap) {
-      const next = new Date(nextDay);
+    if (dailyCapViolation(at, taken, rules.dailyCap)) {
+      const next = new Date(nextDayStart(at));
       at = next.setHours(clock.getHours(), clock.getMinutes(), clock.getSeconds(), clock.getMilliseconds());
       reason ??= "daily_cap";
       continue;
     }
-    const near = violationAt(at, taken, rules);
+    const near = minGapViolation(at, taken, rules.minGapMs);
     if (!near) return { suggestedAt: at, scheduleReason: reason };
     at = near.conflictAt + rules.minGapMs;
     reason ??= "min_gap";
@@ -243,7 +254,7 @@ export function dayUsage({ from, to, groupId = null, config } = {}) {
   return [...out.values()]
     .map((u) => {
       const { dailyCap } = planRules(u.platform, config);
-      return { ...u, cap: dailyCap, over: u.used > dailyCap };
+      return { ...u, cap: dailyCap, over: dailyCap != null && u.used > dailyCap };
     })
     .sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : a.platform < b.platform ? -1 : 1));
 }
@@ -291,12 +302,6 @@ function takenBeside(entries, ats, index) {
   return [...taken, ...ats.filter((_, i) => i !== index && entries[i].accountId === accountId)];
 }
 
-const fullDay = (at, taken, { dailyCap }) => {
-  const from = dayStart(at);
-  const to = nextDayStart(at);
-  return taken.filter((t) => t >= from && t < to).length >= dailyCap;
-};
-
 /**
  * 一组目标时间里不合规的条目。entries: [{ accountId, rules, at, moved, taken, wall? }]，
  * taken 是这次移动的稿以外的已占时间，wall 是调用方要的钟面（目标钟点不存在时和 at 不同）；只检查 moved 的条目，没动的条目只占时段。
@@ -309,12 +314,9 @@ export function groupViolations(entries, now) {
     if (!e.moved) return;
     const taken = takenBeside(entries, ats, index);
     if (e.at <= now) return out.push({ index, code: "E_TIME_PAST" });
-    if (fullDay(e.at, taken, e.rules)) {
-      const from = dayStart(e.at);
-      const to = nextDayStart(e.at);
-      return out.push({ index, code: "plan_daily_cap", count: taken.filter((t) => t >= from && t < to).length });
-    }
-    const v = violationAt(e.at, taken, e.rules);
+    const cap = dailyCapViolation(e.at, taken, e.rules.dailyCap);
+    if (cap) return out.push({ index, code: "plan_daily_cap", count: cap.count });
+    const v = minGapViolation(e.at, taken, e.rules.minGapMs);
     if (v) out.push({ index, code: "plan_min_gap", conflictAt: v.conflictAt });
   });
   return out;
@@ -343,7 +345,7 @@ export function suggestGroup(entries, now) {
     return out;
   };
 
-  if (entries.some((e, i) => e.moved && fullDay(e.at, takenBeside(entries, targets, i), e.rules))) {
+  if (entries.some((e, i) => e.moved && dailyCapViolation(e.at, takenBeside(entries, targets, i), e.rules.dailyCap))) {
     for (let k = 1; k <= SUGGEST_RANGE_DAYS; k++) {
       const shifted = entries.map((e) => {
         const [y, mo, d, h, mi, s, ms] = e.wall ?? wallOf(e.at);
@@ -351,7 +353,7 @@ export function suggestGroup(entries, now) {
       });
       if (shifted.some((x) => !x.exists)) continue;
       const base = shifted.map((x) => x.at);
-      if (base.some((at, i) => fullDay(at, takenBeside(entries, base, i), entries[i].rules))) continue;
+      if (base.some((at, i) => dailyCapViolation(at, takenBeside(entries, base, i), entries[i].rules.dailyCap))) continue;
       const deltas = [...edges(base, [1])].filter((d) => d >= 0).sort((a, b) => a - b);
       for (const delta of deltas) {
         const ats = base.map((at) => at + delta);

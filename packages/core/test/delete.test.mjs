@@ -1198,8 +1198,8 @@ test("ACC-delete-01/02 CLI、HTTP 结果一致：先看清单，带版本才删�
 });
 
 test("ACC-delete-05 成片确认和先不发的各出口保留原结果，只附加本成片的删除清单", async (t) => {
-  updateConfig({ plan: { rules: { default: { min_gap_minutes: 10 } } } });
-  t.after(() => updateConfig({ plan: { rules: { default: { min_gap_minutes: null } } } }));
+  updateConfig({ plan: { rules: { default: { min_gap_minutes: 10, daily_cap: 10 } } } });
+  t.after(() => updateConfig({ plan: { rules: { default: { min_gap_minutes: null, daily_cap: null } } } }));
   const now = Date.now();
   const at = now + 5 * 3600e3;
   const approve = ({ cutId }, args) => store.approvePublishes({ cutId, now, ...args });

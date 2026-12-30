@@ -67,7 +67,7 @@ async function openWorkPage(work, commands = {}) {
   return { main, click, edClick, edInput, toasts };
 }
 
-test("ACC-limit-04 作品页打开封面时，已确认但未到点的 TikTok 稿仍能换帧", async () => {
+test("ACC-limit-04 作品页的待确认稿和未到点的已确认 TikTok 稿仍能换帧", async () => {
   const scheduledAt = Date.now() + 3600e3;
   const publish = (id, state, time, coverFrameEditable) => ({
     id, platform: "tiktok-api", state, scheduledAt: time, coverFrameEditable, title: "平台稿",
@@ -77,6 +77,7 @@ test("ACC-limit-04 作品页打开封面时，已确认但未到点的 TikTok �
   const future = publish("future", "queued", scheduledAt, true);
   const cut = { id: "cut", title: "成片", versions: [{ id: "v1", language: "zh" }], publishes: [
     future,
+    { ...publish("restored", "pending_confirm", 1, true), reconfirmReason: "上次可能已经发出去了，先到 TikTok 里看一眼再确认" },
     publish("due", "queued", 1, false),
     publish("claimed", "queued", scheduledAt, false),
     publish("running", "auto_running", scheduledAt, false),
@@ -87,6 +88,7 @@ test("ACC-limit-04 作品页打开封面时，已确认但未到点的 TikTok �
 
   await click({ seeOpen: cut.id });
   assert.match(card("future"), /data-frame-open/);
+  assert.match(card("restored"), /data-frame-open/);
   for (const id of ["due", "claimed", "running", "sent"]) {
     assert.match(card(id), /data-frame-label>0:00\.7/);
     assert.doesNotMatch(card(id), /data-frame-open/);

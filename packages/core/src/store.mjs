@@ -1642,13 +1642,20 @@ async function inspectCoverVideo(asset, signal) {
 }
 
 function coverFrameLockReason(conn, row, now) {
-  if (RUNNING_STATES.includes(row.state)) return "已经在发了，封面换不了";
+  const started = "已经在发了，封面换不了";
+  if (RUNNING_STATES.includes(row.state) || PUBLISHED_STATES.has(row.state) || row.state === "draft_pending") {
+    return started;
+  }
+  if (row.state === "notify_pending" &&
+      (resultUnconfirmed(row) || submissionRecords(row).some((record) => record != null))) {
+    return started;
+  }
   if (row.removed_at != null || (!CONFIRMABLE_STATES.includes(row.state) && row.state !== "queued")) {
     return "这条稿当前不能换封面";
   }
-  if ((row.state === "queued" && !(row.scheduled_at > now)) || publishClaimed(conn, row.id) ||
-      submissionRecords(row).some((record) => record != null)) {
-    return "已经在发了，封面换不了";
+  if (row.state === "queued" && (!(row.scheduled_at > now) || publishClaimed(conn, row.id) ||
+      submissionRecords(row).some((record) => record != null))) {
+    return started;
   }
   return null;
 }

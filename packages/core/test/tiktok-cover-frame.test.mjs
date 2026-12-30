@@ -125,6 +125,50 @@ test("ACC-limit-04 已确认可换封面，排期不变，领取后用新封面�
   assert.equal(JSON.parse(init.body).post_info.video_cover_timestamp_ms, 700);
 });
 
+test("ACC-limit-04 投稿结果待核对的稿撤回并恢复后可以换封面", async () => {
+  const item = draft();
+  const { publishId } = item;
+  await select(publishId, 100);
+  approve(publishId);
+  core.transitionPublish(publishId, "auto_running");
+  const ledger = publishSubmissionLedger("tiktok-api");
+  assert.ok(ledger.reserve(publishId));
+  core.transitionPublish(publishId, "notify_pending", {
+    reason: "result_unconfirmed", patch: { error_code: "result_unconfirmed" },
+  });
+  await assert.rejects(select(publishId, 200), { code: "cover_frame_locked", message: "已经在发了，封面换不了" });
+
+  store.dropPublish({ publishId });
+  store.restorePublish({ publishId });
+  assert.equal(view(item).coverFrameEditable, true);
+  assert.match(view(item).reconfirmReason, /上次可能已经发出去了/);
+  assert.deepEqual(await select(publishId, 200), { publishId, timestampMs: 200 });
+  assert.deepEqual(selected(publishId), { timestampMs: 200, assetSha256: sha(video()) });
+  assert.equal(store.getPublish(publishId).state, "pending_confirm");
+  assert.equal(ledger.hasPublishClick(publishId), true);
+});
+
+test("ACC-limit-04 上传开始后统一提示已经在发了，手动发的稿沿用原提示", async () => {
+  for (const [running, state] of [
+    ["auto_running", "published_limited"],
+    ["draft_running", "draft_pending"],
+    ["auto_running", "notify_pending"],
+  ]) {
+    const item = draft();
+    const { publishId } = item;
+    approve(publishId);
+    core.transitionPublish(publishId, running);
+    if (state === "notify_pending") assert.ok(publishSubmissionLedger("tiktok-api").reserve(publishId));
+    core.transitionPublish(publishId, state);
+    assert.equal(view(item).coverFrameEditable, false);
+    await assert.rejects(select(publishId, 200), { code: "cover_frame_locked", message: "已经在发了，封面换不了" });
+  }
+
+  const { publishId } = draft();
+  store.publishManual({ publishId });
+  await assert.rejects(select(publishId, 200), { code: "cover_frame_locked", message: "这条稿当前不能换封面" });
+});
+
 test("ACC-limit-04 校验视频期间到点、被领取或有提交记录，保存时拒绝", async (t) => {
   for (const block of ["due", "claimed", "submitted"]) {
     const item = draft();
@@ -225,9 +269,7 @@ test("ACC-cover-05/10/13、ACC-covers-07 命令权限、逐稿存储、A/B/A、�
   approve(publishId);
   for (const state of ["auto_running", "published"]) {
     core.transitionPublish(publishId, state);
-    await assert.rejects(select(publishId, 100), state === "auto_running"
-      ? { code: "cover_frame_locked", message: "已经在发了，封面换不了" }
-      : { code: "cover_frame_locked" });
+    await assert.rejects(select(publishId, 100), { code: "cover_frame_locked", message: "已经在发了，封面换不了" });
   }
 });
 

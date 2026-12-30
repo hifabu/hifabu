@@ -252,17 +252,26 @@ async function checkScope(issue, dryRun, options) {
   }
 }
 
-/** 代码样例和隐藏注释不能充当口径或 PR 答案。 */
+/**
+ * 代码样例和隐藏注释不能充当口径或 PR 答案。
+ * 围栏可以直接写在列表项后面（`- ~~~`）；缩进退回列表项以外时，没写结尾的围栏也随列表项结束。
+ */
 function markdownProseLines(body) {
   let fence = null;
   return (body ?? "").replace(/<!--[\s\S]*?(?:-->|$)/g, "").split(/\r?\n/).filter((line) => {
-    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
     if (fence) {
-      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = null;
-      return false;
+      const leftItem = line.trim() && /^ */.exec(line)[0].length < fence.indent;
+      if (!leftItem) {
+        const close = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line.slice(fence.indent));
+        if (close && close[1][0] === fence.mark[0] && close[1].length >= fence.mark.length) fence = null;
+        return false;
+      }
+      fence = null;
     }
-    if (!marker) return true;
-    fence = marker[1];
+    const open = /^( {0,3}(?:(?:[-*+]|\d{1,9}[.)]) {1,4})*)(`{3,}|~{3,})(.*)$/.exec(line);
+    // 反引号围栏的说明文字里不能再有反引号，否则是行内代码。
+    if (!open || (open[2][0] === "`" && open[3].includes("`"))) return true;
+    fence = { mark: open[2], indent: /\S/.test(open[1]) ? open[1].length : 0 };
     return false;
   });
 }

@@ -37,8 +37,8 @@ const AUTO34 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAAECAIAAADETx
 const AUTO43 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAEElEQVR4nGPgkrgERww4OQDVzwtxwRxwxgAAAABJRU5ErkJggg==";
 const RESIZED34 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAYAAAAICAIAAABVpBlvAAAAEUlEQVR4nGP4bcKEhhgGgxAAKoc5MSF9JaYAAAAASUVORK5CYII=";
 
-// 迷你 DOM 没有浏览器图片解码和 Canvas。测试用单色、单 IDAT 的 RGB PNG，
-// 只模拟解码与画布缩放，卡片的图片选择、比例和像素比较都执行真实代码。
+// 迷你 DOM 没有浏览器图片解码和 Canvas。普通用例解码单色、单 IDAT 的 RGB PNG，
+// 细节封面用例读浏览器采样数据。卡片选择、比例和像素比较都执行真实代码。
 function decodeTestCover(image, source) {
   if (!source) return;
   const bytes = source.startsWith("data:") ? png(source.split(",")[1]) : readFileSync(source);
@@ -49,6 +49,17 @@ function decodeTestCover(image, source) {
 }
 
 class ChannelsMock extends BaseChannelsMock {
+  decodeCover(image, source) {
+    const sample = this.coverSamples?.get(source);
+    if (sample) {
+      image.naturalWidth = sample.width;
+      image.naturalHeight = sample.height;
+      image.sampledPixels = Buffer.from(sample.rgba, "base64");
+      return;
+    }
+    decodeTestCover(image, source);
+  }
+
   buildProcessed(body) {
     super.buildProcessed(body);
     const auto = [AUTO34, AUTO43];
@@ -56,26 +67,31 @@ class ChannelsMock extends BaseChannelsMock {
       const image = card.querySelector("img");
       const source = this.covers[index] ?? auto[index];
       image.currentSrc = image.attrs.src = source;
-      decodeTestCover(image, source);
+      this.decodeCover(image, source);
     }
   }
 
   get document() {
     const doc = super.document;
     if (this.path !== new URL(CREATE).pathname) return doc;
+    const page = this;
     return {
       ...doc,
       createElement(tag) {
         if (tag === "img") {
-          return { async decode() { decodeTestCover(this, this.src); } };
+          return { async decode() { page.decodeCover(this, this.src); } };
         }
         if (tag !== "canvas") return doc.createElement(tag);
         const canvas = {};
         canvas.getContext = () => {
-          let rgba;
+          let image;
           return {
-            drawImage(image) { rgba = image.rgba; },
-            getImageData() { return { data: Array.from({ length: canvas.width * canvas.height }, () => rgba).flat() }; },
+            drawImage(source) { image = source; },
+            getImageData() {
+              const data = image.sampledPixels
+                ?? Array.from({ length: canvas.width * canvas.height }, () => image.rgba).flat();
+              return { data };
+            },
           };
         };
         return canvas;
@@ -330,6 +346,33 @@ test("ACC-cover-01 自动预览一直空白也能继续，随后出现的首帧�
   assert.equal(page.editClicks, 2);
   assert.equal(page.covers[0], COVER34);
 });
+
+for (const firstFrame of [false, true]) {
+  test(`ACC-cover-01 细节封面缩成 810×1080 并重新压缩后可核对${firstFrame ? "，自动首帧仍触发重设" : ""}`, async () => {
+    // Chromium 离线绘制带细密条纹和文字的 1080×1440 封面，缩成 810×1080 后以质量 0.03 编码为 JPEG。
+    // 保存两张图经 16×16 Canvas 采样的浏览器原始 RGBA。平均差 7.77，6 个通道差值超过 32。
+    const { original, preview } = JSON.parse(readFileSync(new URL("./fixtures/resized-cover-samples.json", import.meta.url), "utf8"));
+    const uploadFile = file("detailed-cover.png", Buffer.from(original.rgba, "base64"));
+    const previewSource = "https://preview.invalid/resized-cover.jpg";
+    const page = new class extends ChannelsMock {
+      onCover(path) {
+        super.onCover(path);
+        this.covers[0] = firstFrame && this.editClicks === 1 ? AUTO34 : previewSource;
+        this.rebuild();
+      }
+    }();
+    page.coverSamples = new Map([
+      [uploadFile, original],
+      [`data:image/png;base64,${original.rgba}`, original],
+      [previewSource, preview],
+    ]);
+
+    const result = await run(page, plan({ covers: { profile: uploadFile } }));
+    assert.deepEqual(result.notes, []);
+    assert.equal(page.editClicks, firstFrame ? 2 : 1);
+    assert.equal(page.covers[0], previewSource);
+  });
+}
 
 for (const retrySucceeds of [true, false]) {
   test(`ACC-cover-01 填描述时首帧覆盖封面，重设${retrySucceeds ? "成功" : "失败"}后仍只发表一次`, async () => {

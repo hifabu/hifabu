@@ -122,12 +122,13 @@ function sampleCover(image) {
 function sameCover(actual, expected) {
   if (!actual || Math.abs(actual.ratio / expected.ratio - 1) > 0.02) return false;
   let total = 0;
+  let outliers = 0;
   for (const [index, pixel] of actual.pixels.entries()) {
     const difference = Math.abs(pixel - expected.pixels[index]);
-    if (difference > 32) return false;
+    if (difference > 32) outliers++;
     total += difference;
   }
-  return total <= 4 * actual.pixels.length;
+  return total <= 8 * actual.pixels.length && outliers <= 0.05 * actual.pixels.length;
 }
 
 async function expectedCover(tab, path) {

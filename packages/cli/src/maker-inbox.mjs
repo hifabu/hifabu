@@ -401,9 +401,10 @@ export function createMakerReschedule({ inbox, dataDir, connection, acquireLock,
     log(`[delivery.reschedule] ${code} ${message}`);
     throw scheduleError(code, message, detail);
   };
-  return async ({ id, publisher, requestId, items }) => {
+  return async ({ id, publisher, requestId, items, confirmedOk }) => {
     if (!/^dl_[0-9a-f]{12,32}$/.test(id) || (publisher != null && !identifier.test(publisher)) ||
         (items === undefined) !== (requestId === undefined) ||
+        (confirmedOk !== undefined && items === undefined) ||
         (items !== undefined && (!publisher || !items.length || items.length > 500 || !requestId.trim() || requestId.length > 200))) {
       throw scheduleError("E_BAD_REQUEST", "查询请指定投递和发布机，保存时还要给请求编号和逐条的新时间。");
     }
@@ -451,7 +452,7 @@ export function createMakerReschedule({ inbox, dataDir, connection, acquireLock,
     try {
       const pending = readPending(path);
       const previous = pending.find((row) => row.body.requestId === requestId);
-      const body = { requestId, items };
+      const body = { requestId, items, ...(confirmedOk !== undefined && { confirmedOk }) };
       if (previous && (previous.publisher !== publisher || previous.id !== id || JSON.stringify(previous.body) !== JSON.stringify(body))) {
         fail("E_REQUEST_REUSED", "这个请求编号已用于另一份改期内容，请用原来的内容查清结果。");
       }
@@ -477,8 +478,10 @@ export function createMakerReschedule({ inbox, dataDir, connection, acquireLock,
           if (result?.requestId !== requestId || !Array.isArray(result.moved) || !Array.isArray(result.unchanged)) {
             throw scheduleError("delivery_reschedule_reply", "没有收到完整的改期结果。");
           }
+          const message = Array.isArray(result.outcomes) && result.outcomes.some(({ state }) => state === "queued")
+            ? "改期已核对。" : "改期已核对，平台稿还要在 Hifabu 里确认才会发。";
           clear();
-          return { ...result, message: "改期已核对，平台稿还要在 Hifabu 里确认才会发。" };
+          return { ...result, message };
         } catch (err) {
           if (!mayHaveSaved && err.notSent) {
             clear();

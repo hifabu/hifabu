@@ -41,6 +41,7 @@ export const EVENTS = {
 
   // 改期不是状态迁移（状态不变，只动时间），但必须留痕：谁把哪个作品从几点挪到了几点。
   "schedule.moved": { severity: "info", required: false, internal: true },
+  "schedule.reschedule_recorded": { severity: "info", required: false, internal: true },
 
   // 确认前编辑或发出后确认手动修改：平台稿状态不变，操作留痕。
   "publish.edited": { severity: "info", required: false, internal: true },
@@ -66,6 +67,7 @@ export const EVENTS = {
   "publish.delete_rejected": { severity: "warn", required: false, internal: true },
   "work.delete_rejected": { severity: "warn", required: false, internal: true },
   "delivery.failed": { severity: "warn", required: false, internal: true },
+  "delivery.reschedule_failed": { severity: "warn", required: false, internal: true },
   "inbox.failed": { severity: "warn", required: false, internal: true },
   "relay.publisher_update_required": { severity: "warn", required: false, card: "system" },
   "relay.group_snapshot_failed": { severity: "warn", required: false, internal: true },

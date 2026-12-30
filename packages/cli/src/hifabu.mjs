@@ -1986,7 +1986,7 @@ async function cmdDelivery() {
   const sub = pos[1] ?? "list";
   if (sub === "reschedule") {
     const command = findCommand("delivery.reschedule");
-    const allowed = new Set(["--publisher", "--request-id", "--items", "--human", "--json", "--offline"]);
+    const allowed = new Set(["--publisher", "--request-id", "--items", "--confirmed-ok", "--human", "--json", "--offline"]);
     if (pos.length !== 3 || Object.keys(flags).some((flag) => !allowed.has(flag)) ||
         ["--publisher", "--request-id", "--items"].some((flag) => Object.hasOwn(flags, flag) && !val(flag))) {
       throw new Error(command.cli.usage);
@@ -1995,6 +1995,7 @@ async function cmdDelivery() {
     const data = await send(command.name, parseArgs(command, {
       id: pos[2], publisher: val("--publisher"), requestId: val("--request-id"),
       items: raw ? JSON.parse(existsSync(raw) ? readFileSync(raw, "utf8") : raw) : undefined,
+      confirmedOk: flags["--confirmed-ok"],
     }));
     if (human) console.log(formatDeliveryReschedule(data));
     else out(data);

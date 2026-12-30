@@ -126,16 +126,20 @@ test("ACC-data-06a: only changed content is uploaded, scoped to safe fields and 
   detail.run(id, now(), retention, sources);
   comments.run(id, now(), comment("想看下一期", now()));
   await create().pulse({ collected: true });
-  assert.equal(requests.length, 2, "重启和只有时间或百分位变化都不重传");
+  assert.equal(requests.length, 3, "指标不变的整轮成功只推账号时间");
+  assert.equal(requests[2].accounts[0].lastCollectedAt, now());
+  assert.equal(requests[2].posts, undefined);
+  await pusher.pulse({ collected: true });
+  assert.equal(requests.length, 3, "没有新的采集成功就不重复推");
 
   time += 1000;
   comments.run(id, now(), comment("喜欢这期", now()));
   await pusher.pulse({ collected: true });
-  assert.equal(requests.length, 3);
-  assert.equal(requests[2].posts, undefined);
-  assert.equal(requests[2].details, undefined);
-  assert.equal(requests[2].comments[0].comments[0].text, "喜欢这期");
-  assert.equal(requests[2].accounts[0].lastCollectedAt, now() - 1000);
+  assert.equal(requests.length, 4);
+  assert.equal(requests[3].posts, undefined);
+  assert.equal(requests[3].details, undefined);
+  assert.equal(requests[3].comments[0].comments[0].text, "喜欢这期");
+  assert.equal(requests[3].accounts[0].lastCollectedAt, now() - 1000);
 });
 
 test("network and 5xx retain pending content across restarts and honor backoff and receipt indexes", async () => {
@@ -229,20 +233,21 @@ test("401 attempts one refresh, 429 waits as directed, 409 stops, and logout or 
   assert.equal(statsPushState().retryAt, now() + 90e3);
   time += 89_999;
   await pusher.pulse();
-  assert.equal(requests.length, 4);
+  assert.equal(requests.length, 5);
+  assert.equal(requests[3].accounts[0].lastCollectedAt, now() - 89_999);
   mode = "deleting";
   time++;
   await pusher.pulse();
   assert.equal(statsPushState().blocked, true);
   time += hour;
   await pusher.pulse();
-  assert.equal(requests.length, 5);
+  assert.equal(requests.length, 6);
   mode = "revoked";
   signIn("login-two");
   await pusher.pulse();
   assert.equal(refreshed, 2);
   assert.equal(statsPushState().blocked, true);
-  assert.equal(requests.length, 7);
+  assert.equal(requests.length, 8);
   signIn(null);
   await pusher.pulse();
   assert.equal(statsPushHashes().size, 0);
@@ -250,7 +255,7 @@ test("401 attempts one refresh, 429 waits as directed, 409 stops, and logout or 
   mode = "ok";
   signIn("login-three");
   await pusher.pulse();
-  assert.equal(requests.length, 9);
+  assert.equal(requests.length, 10);
   assert.equal(requests.at(-1).posts[0].metrics.play, 20);
 });
 
@@ -439,4 +444,26 @@ test("stats transport exposes structured 400 errors and keeps a proxy's 413 stat
   const origin = `http://127.0.0.1:${server.address().port}`;
   await assert.rejects(callCloud(origin, "stats.push", { posts: [{}] }), { status: 400, record: { kind: "posts", index: 0 }, field: "url" });
   await assert.rejects(callCloud(origin, "stats.push", { posts: [{}, {}] }), { status: 413 });
+});
+
+
+test("ACC-collect-robust-04: an old cloud rejecting collectIssue still receives the complete roster", async () => {
+  const { requests, pusher, create } = fixture({ push(body) {
+    const index = body.accounts?.findIndex((account) => Object.hasOwn(account, "collectIssue"));
+    if (index >= 0) throw httpError(400, { record: { kind: "accounts", index }, field: "collectIssue" });
+    return reply(body);
+  } });
+  savePost();
+  time += 25 * hour;
+  open().prepare("INSERT INTO account (id, platform, handle, created_at, last_ok_at) VALUES (?, ?, ?, ?, ?)")
+    .run("other", "douyin", "demo", now(), now());
+  await pusher.pulse({ collected: true });
+  assert.equal(requests[0].accounts.length, 2);
+  assert.equal(requests[0].accounts[0].collectIssue, "no_recent_data");
+  assert.equal(requests[1].accounts.length, 2);
+  assert.equal(requests[1].accounts[0].lastCollectedAt, now() - 25 * hour);
+  for (const account of requests[1].accounts) assert.equal(Object.hasOwn(account, "collectIssue"), false);
+  assert.equal(requests[2].posts[0].metrics.play, 10);
+  await create().pulse();
+  assert.equal(requests.length, 3, "重启后扫描也不重复发送账号名单");
 });

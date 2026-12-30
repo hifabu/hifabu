@@ -21,7 +21,10 @@ allowed-tools: Bash(hifabu *) Read Glob Grep
    - 「比平时高还是低」看 `multiple`（24 小时播放相对这个账号平时的倍数，`multiplePlatform` 是最高的那个平台），各平台分别看 `posts[].multiple`、`checkpoints`（`h24`、`d3`、`d7`、`d30`）和 `playPercentile`。没有 `multiple` 就说还比不了。
    - 「收藏比点赞多」比较每项的 `fav` 和 `like`。
    - 选题和系列由项目内容决定：对照项目里的期和稿子归类，数据里没有这一栏。
-4. **说明新旧。** 有 `notice` 时先说用的是缓存和截至时间。`accounts[]` 里 `state` 不是 `ok` 的平台，说「<平台>数据停在 <lastCollectedAt 换成日期时间>」以及原因（`auth_expired` 登录过期，要到发布机上重新登录；`paused` 暂停中）。引用数字时带上各平台的采集时间。发布机关着不影响取数。
+4. **说明新旧。** 有 `notice` 时先说用的是缓存和截至时间。引用数字时带上各平台的采集时间。视频号说「视频号还没有接上数据采集」，`tiktok-api` 说「TikTok 官方接口还没有接上数据采集」。
+   - `lastCollectedAt` 距现在超过 24 小时，说「数据停在 <把 lastCollectedAt 换成日期时间>：<原因>」。
+   - `lastCollectedAt` 缺失且发布机给出 `collectIssue`，说「还没有采到数据：<原因>」。两个字段都缺时，只说「还没有采集数据」。
+   - 原因按 `collectIssue` 读：`network`「网络打不开，会自动再试」、`auth_expired`「要重新登录」、`verification`「平台要求验证」、`egress_changed`「网络出口的国家变了，先暂停」、`platform_no_data`「平台暂时没给数据，会自动再试」、`collect_error`「采集出错，我们会查」、`no_recent_data` 或没有可靠原因「暂时没有新数据」。`state` 表示登录状态。
 
 不往项目里写数据文件。
 

@@ -65,7 +65,12 @@ export function openStatsStore(filename, { clock = Date.now, onCleanupError = ()
     transaction(db, () => {
       const { application_id: id } = db.prepare("PRAGMA application_id").get();
       const { user_version: version } = db.prepare("PRAGMA user_version").get();
-      if (id === statsApplicationId && version === schemaVersion) return;
+      if (id === statsApplicationId && version === schemaVersion) {
+        if (!db.prepare("PRAGMA table_info(stat_account)").all().some(({ name }) => name === "collect_issue")) {
+          db.exec("ALTER TABLE stat_account ADD COLUMN collect_issue TEXT");
+        }
+        return;
+      }
       const hasObjects = db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get();
       if (id !== 0 || version !== 0 || hasObjects) throw new Error("文件不是受支持的 Hifabu 数据库。");
       db.exec(`${schema}\nPRAGMA application_id = ${statsApplicationId}; PRAGMA user_version = ${schemaVersion};`);
@@ -107,14 +112,18 @@ export function openStatsStore(filename, { clock = Date.now, onCleanupError = ()
     const findAccount = db.prepare("SELECT * FROM stat_account WHERE user_id = ? AND account_key = ?");
     const saveAccount = db.prepare(`
       INSERT OR REPLACE INTO stat_account
-        (user_id, account_key, platform, group_name, last_collected_at, state, paused_until, device_id, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (user_id, account_key, platform, group_name, last_collected_at, state, paused_until, collect_issue, device_id, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const listAccounts = db.prepare(`
       SELECT platform, account_key AS accountKey, group_name AS groupName, last_collected_at AS lastCollectedAt,
-        state, paused_until AS pausedUntil
+        state, paused_until AS pausedUntil, collect_issue AS collectIssue
       FROM stat_account WHERE user_id = $userId AND ($group IS NULL OR group_name = $group)
       ORDER BY platform, account_key
+    `);
+    const clearIssue = db.prepare(`
+      UPDATE stat_account SET collect_issue = NULL
+      WHERE user_id = ? AND account_key = ? AND device_id IS NOT ? AND collect_issue IS NOT NULL
     `);
     const bumpVersion = db.prepare(`
       INSERT INTO stat_version (user_id, version) VALUES (?, 1) ON CONFLICT (user_id) DO UPDATE SET version = version + 1
@@ -214,6 +223,8 @@ export function openStatsStore(filename, { clock = Date.now, onCleanupError = ()
           if (excess > 0) return { retryAfter: waitFor(rows, (row) => row.records, excess, dayMs, now) };
           if (size) addUsage.run(userId, deviceId, "records", now, size);
 
+          const previousKeys = batch.accounts ? deviceLogins.all(userId, deviceId).map(({ account_key }) => account_key) : [];
+
           // `accounts` is the publisher's full list of signed-in platform accounts when present.
           if (batch.accounts) {
             dropLogins.run(userId, deviceId);
@@ -233,26 +244,32 @@ export function openStatsStore(filename, { clock = Date.now, onCleanupError = ()
             candidates.sort((a, b) => rank(a)[0] - rank(b)[0] || rank(a)[1] - rank(b)[1] || a.device_id.localeCompare(b.device_id));
             return candidates[0]?.device_id;
           };
-          const collectFor = deviceLogins.all(userId, deviceId).map((row) => row.account_key)
-            .filter((key) => assigned(key) === deviceId);
+          const ownKeys = deviceLogins.all(userId, deviceId).map(({ account_key }) => account_key);
+          const owners = new Map([...new Set([...ownKeys, ...previousKeys])].map((key) => [key, assigned(key)]));
+          const collectFor = ownKeys.filter((key) => owners.get(key) === deviceId);
 
           let changed = false;
+          for (const [key, owner] of owners) {
+            if (clearIssue.run(userId, key, owner ?? null).changes) changed = true;
+          }
           const results = {};
           if (batch.accounts) {
             results.accounts = batch.accounts.map((next) => {
               const old = findAccount.get(userId, next.accountKey);
               // Another publisher's view must not replace the status reported by the one collecting.
-              if (old && !collectFor.includes(next.accountKey)) return "stale";
+              const isOwner = owners.get(next.accountKey) === deviceId;
+              if (old && !isOwner) return "stale";
               const collected = Math.max(next.lastCollectedAt ?? 0, old?.last_collected_at ?? 0) || null;
               const row = [
                 next.platform, next.groupName ?? old?.group_name ?? null, collected, next.state,
                 next.state === "paused" ? next.pausedUntil ?? old?.paused_until ?? null : null,
+                isOwner ? next.collectIssue ?? null : null,
               ];
-              const same = old && [old.platform, old.group_name, old.last_collected_at, old.state, old.paused_until]
+              const same = old && [old.platform, old.group_name, old.last_collected_at, old.state, old.paused_until, old.collect_issue]
                 .every((value, index) => value === row[index]);
-              if (!same) {
+              if (!same || old.device_id !== deviceId) {
                 saveAccount.run(userId, next.accountKey, ...row, deviceId, now);
-                changed = true;
+                changed ||= !same;
               }
               return "accepted";
             });
@@ -302,7 +319,8 @@ export function openStatsStore(filename, { clock = Date.now, onCleanupError = ()
         });
         const last = page.at(-1);
         return {
-          version, posts, accounts: listAccounts.all({ $userId: userId, $group: group ?? null }),
+          version, posts, accounts: listAccounts.all({ $userId: userId, $group: group ?? null })
+            .map(({ collectIssue, ...account }) => ({ ...account, ...(collectIssue && { collectIssue }) })),
           cursor: rows.length > queryPageSize ? [last.platform, last.external_id] : null,
         };
       },

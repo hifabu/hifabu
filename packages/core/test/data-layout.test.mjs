@@ -202,12 +202,12 @@ test("ACC-bi-03 选了平台：合计只算这个平台（按账号取再相加�
 
 test("ACC-bi-03 登录过期：看全部时写明合计里不含它；只看它时停更之后画斜纹", async () => {
   const lastDay = dayOf(NOW - 3 * DAY);
-  const status = [{ accountId: "a_youtube", platform: "youtube", state: "expired", lastCollectedAt: NOW - 3 * DAY, backfill: null, pausedUntil: null }];
+  const status = [{ accountId: "a_youtube", platform: "youtube", state: "expired", lastCollectedAt: NOW - 3 * DAY, collectionNote: "数据停在 2026-12-01 09:00：要重新登录", backfill: null, pausedUntil: null }];
   const accounts = [{ accountId: "a_youtube", platform: "youtube", state: "expired", lastDay }];
   const cur = period(Array.from({ length: 28 }, (_, i) => (i < 25 ? 10 : null)), 250);
   const daily = () => dailyBody({ current: cur, accounts });
   const page = await render(ROWS, [], { posts: POSTS, status, daily });
-  assert.match(page.html, /YouTube 登录过期，数据停在 [^<]+。合计里不含 YouTube 这之后的数字<\/span><a class="link" href="system\.html#tab=accounts&account=a_youtube">去登录/);
+  assert.match(page.html, /YouTube 数据停在 [^<]+：要重新登录。合计里不含 YouTube 这之后的数字<\/span><a class="link" href="system\.html#tab=accounts&account=a_youtube">去登录/);
   await page.click({ k: "play" });
   assert.doesNotMatch(page.html, /class="gap"/, "看全部时不画斜纹");
   await page.click({ pf: "youtube" });
@@ -424,13 +424,13 @@ test("ACC-data-08 回填、暂停、登录过期在顶部说清楚；没事就�
   const status = [
     { accountId: "a1", platform: "bilibili", state: "ok", backfill: { state: "running", posts: 120 }, pausedUntil: null },
     { accountId: "a2", platform: "xiaohongshu", state: "ok", backfill: null, pausedUntil: Date.now() + DAY, pauseReason: "出现了验证码" },
-    { accountId: "a3", platform: "youtube", state: "expired", lastCollectedAt: at, backfill: { state: "queued", posts: 3 }, pausedUntil: null },
+    { accountId: "a3", platform: "youtube", state: "expired", lastCollectedAt: at, collectionNote: "数据停在 2026-12-01 09:00：要重新登录", backfill: { state: "queued", posts: 3 }, pausedUntil: null },
     { accountId: "a4", platform: "tiktok", state: "ok", backfill: { state: "done", posts: 9 }, pausedUntil: Number.MAX_SAFE_INTEGER, pauseReason: "账号被限制" },
   ];
   const { html } = await render([], [], { status, timers: [] });
   assert.match(html, /正在取 B站 过去 90 天的作品，已取 120 条/);
   assert.match(html, /小红书 暂停到 明天 \d\d:\d\d：出现了验证码。合计里不含 小红书 这之后的数字/);
-  assert.match(html, /YouTube 登录过期，数据停在 [^<]+。合计里不含 YouTube 这之后的数字<\/span><a class="link" href="system\.html#tab=accounts&account=a3">去登录/);
+  assert.match(html, /YouTube 数据停在 [^<]+：要重新登录。合计里不含 YouTube 这之后的数字<\/span><a class="link" href="system\.html#tab=accounts&account=a3">去登录/);
   assert.match(html, /TikTok 暂停中，要手动恢复：账号被限制/);
   assert.equal((html.match(/data-note=/g) ?? []).length, 4);
   assert.doesNotMatch((await render(ROWS, [], { posts: POSTS })).html, /data-note=/);
@@ -669,9 +669,9 @@ test("ACC-bi-06 ② 作品少（少于 5 条）：数字照给，写「条数少
 
 test("ACC-bi-06 ③ 登录过期：写停在哪天，带「去登录」；只看这个平台时停更之后画斜纹、不连线", async () => {
   const stopped = Date.now() - 3 * DAY;
-  const status = [{ accountId: "a_tiktok", platform: "tiktok", state: "expired", lastCollectedAt: stopped, backfill: null, pausedUntil: null }];
+  const status = [{ accountId: "a_tiktok", platform: "tiktok", state: "expired", lastCollectedAt: stopped, collectionNote: "数据停在 2026-12-01 09:00：要重新登录", backfill: null, pausedUntil: null }];
   const page = await render(ROWS, [], { posts: POSTS, status, daily: (metric, account) => dailyBody({ current: period([5, 6, 7, null, null, null], 18), previous: period([1, 1, 1, 1, 1, 1], 6, 6), accounts: account ? [{ accountId: account, lastDay: dayOf(stopped) }] : [] }) });
-  assert.match(page.html, /data-note="expired"><span>TikTok 登录过期，数据停在 [^<]+。合计里不含 TikTok 这之后的数字<\/span><a class="link" href="system\.html#tab=accounts&account=a_tiktok">去登录<\/a>/);
+  assert.match(page.html, /data-note="expired"><span>TikTok 数据停在 [^<]+：要重新登录。合计里不含 TikTok 这之后的数字<\/span><a class="link" href="system\.html#tab=accounts&account=a_tiktok">去登录<\/a>/);
   await page.click({ pf: "tiktok" });
   await page.click({ k: "play" });
   assert.match(page.html, /class="gap"[^>]*title="登录过期或暂停/);
@@ -828,13 +828,14 @@ test("ACC-bi-08 曲线看发布后 14 天的有效日点，只有后页够三天
 test("ACC-bi-09 账号没有作品也能筛选，未接采集的提示随平台变化", async () => {
   const status = [
     { accountId: "dy", platform: "douyin", backfill: { state: "pending" } },
-    { accountId: "sph", platform: "shipinhao", backfill: null },
+    { accountId: "sph", platform: "shipinhao", state: "expired", backfill: null, collectionNote: "视频号还没有接上数据采集" },
     { accountId: "bili", platform: "bilibili", backfill: { state: "pending" } },
     { accountId: "tt", platform: "tiktok", backfill: { state: "pending" } },
   ];
   const page = await render([], [], { status });
   assert.match(page.html, /data-pf="douyin"[^>]*>抖音<\/button><button[^>]*data-pf="shipinhao"[^>]*>视频号/);
   assert.match(page.html, /视频号还没有接上数据采集，接上后自动出现。/);
+  assert.doesNotMatch(page.html, /视频号.*(?:正常|数据停在|登录过期)/);
   await page.click({ pf: "shipinhao" });
   assert.match(page.html, /这段时间还没有作品数据。<\/div><div class="cmd">视频号还没有接上数据采集/);
   await page.click({ pf: "tiktok" });

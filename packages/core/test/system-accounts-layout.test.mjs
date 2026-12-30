@@ -622,3 +622,20 @@ test("ACC-add-logo-01：正在安装组件时平台按钮禁用", async () => {
   await settle();
   assert.match(pickButton(ui), / disabled>/);
 });
+
+
+test("ACC-collect-robust-04/05: account rows display the server's collection note independently of login", async () => {
+  const ui = await openSystem({ accounts: [
+    { id: "sample", platform: "bilibili", state: "ok", displayState: "ok", last_ok_at: Date.now(),
+      collectionNote: "数据停在 2026-12-01 09:00：网络打不开，会自动再试" },
+    { id: "video", platform: "shipinhao", state: "ok", displayState: "ok", last_ok_at: Date.now(),
+      collectionNote: "视频号还没有接上数据采集" },
+  ] });
+  const rows = ui.html.split('<div class="acc-item');
+  const stale = rows.find((row) => row.includes('data-acc="sample"'));
+  const unsupported = rows.find((row) => row.includes('data-acc="video"'));
+  assert.match(stale, /数据停在 2026-12-01 09:00：网络打不开，会自动再试/);
+  assert.doesNotMatch(stale, /data-login=|正常/);
+  assert.match(unsupported, /视频号还没有接上数据采集/);
+  assert.doesNotMatch(unsupported, /数据停在|正常/);
+});

@@ -2,7 +2,7 @@
 import { gzipSync } from "node:zlib";
 import { DEFAULT_LANGUAGE, sha256, emit } from "./index.mjs";
 import {
-  resetStatsPush, saveStatsPushHashes, saveStatsPushState, statsPushAccounts, statsPushCollectionDue,
+  accountCollectIssue, resetStatsPush, saveStatsPushHashes, saveStatsPushState, statsPushAccounts, statsPushCollectionDue,
   statsPushHashes, statsPushPosts, statsPushState,
 } from "./store.mjs";
 
@@ -65,9 +65,11 @@ function accountsForPush(now) {
     const accountKey = platformAccountKey(row.platform, row.platform_uid, row.handle);
     if (!accountKey) continue;
     const state = row.state === "expired" ? "auth_expired" : row.paused_until > now ? "paused" : "ok";
+    const collectIssue = accountCollectIssue(row, now);
     const record = {
       platform: row.platform, accountKey, groupName: clip(row.group_name, 200),
       lastCollectedAt: row.last_collected_at, state, pausedUntil: state === "paused" ? row.paused_until : null,
+      ...(collectIssue && { collectIssue }),
     };
     accounts.set(row.id, record);
   }
@@ -75,7 +77,7 @@ function accountsForPush(now) {
 }
 
 function contentOf(key, value) {
-  if (key === "at" || key === "lastCollectedAt") return undefined;
+  if (key === "at") return undefined;
   if (!value || typeof value !== "object" || Array.isArray(value)) return value;
   return Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]));
 }
@@ -180,11 +182,28 @@ export function createStatsPusher({ access, now = Date.now, random = Math.random
       save([{ ...entry, rejected: true }]);
     }
 
+    let oldCloud = false;
+    let legacyCloud = state.legacyCloud ?? false;
+    async function push(body) {
+      if (!body.accounts?.some((account) => account.collectIssue)) return connection.push(body);
+      const legacy = () => connection.push({
+        ...body, accounts: body.accounts.map(({ collectIssue, ...account }) => account),
+      });
+      if (oldCloud) return legacy();
+      try {
+        return await connection.push(body);
+      } catch (err) {
+        if (!current() || err.status !== 400 || err.record?.kind !== "accounts" || err.field !== "collectIssue") throw err;
+        oldCloud = legacyCloud = true;
+        return legacy();
+      }
+    }
+
     async function send(body, entries) {
       if (!fits(body)) throw sizeError();
       let reply;
       try {
-        reply = await connection.push(body);
+        reply = await push(body);
       } catch (err) {
         if (!current() || err.status !== 401 || refreshed) throw err;
         refreshed = true;
@@ -195,7 +214,7 @@ export function createStatsPusher({ access, now = Date.now, random = Math.random
           throw err;
         }
         if (!current()) return;
-        reply = await connection.push(body);
+        reply = await push(body);
       }
       if (!current()) return;
       if (!Array.isArray(reply?.collectFor) || !reply.collectFor.every((key) => typeof key === "string")) throw responseError();
@@ -209,8 +228,9 @@ export function createStatsPusher({ access, now = Date.now, random = Math.random
         const results = reply.results?.[kind];
         return Array.isArray(results) && ["accepted", "stale"].includes(results[index]);
       });
+      if (body.accounts?.some((account) => account.collectIssue) && !oldCloud) legacyCloud = false;
       save(acknowledged);
-      saveStatsPushState(identity, { collectFor: reply.collectFor, checkedAt: now(),
+      saveStatsPushState(identity, { collectFor: reply.collectFor, checkedAt: now(), legacyCloud,
         ...(body.accounts && { roster: body.accounts.map(({ accountKey }) => accountKey).sort() }) });
       if (acknowledged.length !== entries.length) throw responseError();
     }
@@ -241,7 +261,9 @@ export function createStatsPusher({ access, now = Date.now, random = Math.random
         const combined = refreshAccountTimes && roster.length ? { accounts: roster.map(({ record }) => record), ...body } : null;
         const includeRoster = combined && fits(combined);
         try {
+          const previous = collectFor;
           await send(includeRoster ? combined : body, includeRoster ? [...roster, ...remaining] : remaining);
+          if (!includeRoster && current() && [...collectFor].some((key) => !previous?.has(key))) await sendRoster(roster);
           if (includeRoster) refreshAccountTimes = false;
           return;
         } catch (err) {
@@ -278,9 +300,15 @@ export function createStatsPusher({ access, now = Date.now, random = Math.random
       registering = !collectFor;
       await sendRoster(roster);
     } else if (roster.length && at - Math.max(state.checkedAt ?? 0, state.lastEmptyAt ?? 0) >= hour &&
-        statsPushCollectionDue([...accounts.keys()], at)) {
+        (legacyCloud || statsPushCollectionDue([...accounts.keys()], at))) {
       saveStatsPushState(identity, { lastEmptyAt: at });
-      await send({}, []);
+      const previous = collectFor;
+      if (legacyCloud && roster.some(({ record }) => record.collectIssue)) await sendRoster(roster);
+      else {
+        legacyCloud = false;
+        await send({}, []);
+        if (current() && [...collectFor].some((key) => !previous?.has(key))) await sendRoster(roster);
+      }
     }
     if (!current() || !collectFor || !canReadPosts()) return;
     if (!scanNeeded && !needsRoster) return;

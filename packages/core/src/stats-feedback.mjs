@@ -6,7 +6,17 @@ const BY = ["platform", "language", "format"];
 const SORTS = ["fans_delta", "play", "fav_rate", "share_rate", "exit_2s_rate"];
 const PLATFORM_NAMES = { bilibili: "B 站", douyin: "抖音", shipinhao: "视频号", tiktok: "TikTok", "tiktok-api": "TikTok", xiaohongshu: "小红书", youtube: "YouTube" };
 const LANGUAGE_NAMES = { zh: "中文", "zh-CN": "中文", en: "英文", "en-US": "英文" };
-const STATE_NAMES = { auth_expired: "登录过期", paused: "暂停中" };
+export const COLLECT_STALE_MS = 24 * 3600e3;
+const COLLECT_ISSUES = {
+  network: "网络打不开，会自动再试",
+  auth_expired: "要重新登录",
+  verification: "平台要求验证",
+  egress_changed: "网络出口的国家变了，先暂停",
+  platform_no_data: "平台暂时没给数据，会自动再试",
+  collect_error: "采集出错，我们会查",
+  no_recent_data: "暂时没有新数据",
+};
+export const COLLECT_ISSUE_CODES = Object.freeze(Object.keys(COLLECT_ISSUES));
 const SUMMED = ["play", "like", "comment", "fav", "share", "fans_delta"];
 
 const invalid = (message) => Object.assign(new Error(message), { code: "invalid_args" });
@@ -174,18 +184,32 @@ const percent = (value) => Number.isFinite(value) ? `${Math.round(value * 1000) 
 // 标题和评论是别人写的文字：压成一行，不让它改变表的结构。
 const cell = (value) => String(value ?? "").replace(/[\s|]+/g, " ").trim();
 
-const stoppedNote = (account) => account.state === "ok" ? ""
-  : `数据停在 ${feedbackTime(account.lastCollectedAt)}（${STATE_NAMES[account.state] ?? account.state}）`;
+export function collectionUnavailable(platform) {
+  if (platform === "shipinhao") return "视频号还没有接上数据采集";
+  if (platform === "tiktok-api") return "TikTok 官方接口还没有接上数据采集";
+  return "";
+}
+
+export function collectionNote({ platform, lastCollectedAt, collectIssue }, now = Date.now()) {
+  const unavailable = collectionUnavailable(platform);
+  if (unavailable) return unavailable;
+  const reason = Object.hasOwn(COLLECT_ISSUES, collectIssue) ? COLLECT_ISSUES[collectIssue] : null;
+  if (lastCollectedAt == null) return reason ? `还没有采到数据：${reason}` : "";
+  if (now - lastCollectedAt <= COLLECT_STALE_MS) return "";
+  return `数据停在 ${feedbackTime(lastCollectedAt)}：${reason ?? COLLECT_ISSUES.no_recent_data}`;
+}
 
 function accountLabel(account, accounts) {
   const same = accounts.filter(({ platform }) => platform === account.platform).length > 1;
   return `${platformName(account.platform)}${same && account.groupName ? `（${cell(account.groupName)}）` : ""}`;
 }
 
-function rowNotes(posts, accounts) {
+function rowNotes(posts, accounts, now) {
   const keys = new Set(posts.map(({ accountKey }) => accountKey));
-  const notes = accounts.filter((account) => keys.has(account.accountKey) && account.state !== "ok")
-    .map((account) => `${accountLabel(account, accounts)}${stoppedNote(account)}`);
+  const notes = accounts.filter((account) => keys.has(account.accountKey)).flatMap((account) => {
+    const note = collectionNote(account, now);
+    return note ? [`${accountLabel(account, accounts)} ${note}`] : [];
+  });
   if (posts.some(({ matchedByTitle }) => matchedByTitle)) notes.push("按标题对上的期");
   if (posts.some(({ gone }) => gone)) notes.push("有作品在平台上已删除");
   return notes.join("；");
@@ -223,22 +247,22 @@ function extraLines(row, options) {
   return lines.length ? ["", `「${cell(row.title)}」`, ...lines] : [];
 }
 
-function table(rows, report) {
+function table(rows, report, now) {
   const { options, accounts } = report;
   const head = ["标题", ...(options.by ? [{ platform: "平台", language: "语言", format: "画幅" }[options.by]] : []), ...columns];
   const lines = [tableRow(head), tableRow(head.map(() => "---"))];
   for (const row of rows) {
-    if (!options.by) lines.push(tableRow([cell(row.title), ...values(row, rowNotes(row.posts, accounts))]));
+    if (!options.by) lines.push(tableRow([cell(row.title), ...values(row, rowNotes(row.posts, accounts, now))]));
     else for (const part of row.breakdown) {
       const own = row.posts.filter(({ externalId }) => part.posts.includes(externalId));
-      lines.push(tableRow([cell(row.title), cell(part.label), ...values(part, rowNotes(own, accounts))]));
+      lines.push(tableRow([cell(row.title), cell(part.label), ...values(part, rowNotes(own, accounts, now))]));
     }
   }
   if (options.detail || options.comments) lines.push(...rows.flatMap((row) => extraLines(row, options)));
   return lines;
 }
 
-export function formatFeedback(report) {
+export function formatFeedback(report, now = Date.now()) {
   const { episodes, accounts, ranking, options } = report;
   const lines = report.notice ? [report.notice] : [];
   if (!episodes.length) lines.push(ranking?.unranked ? "这些作品都没有这项指标，排不了。" : "这个范围里还没有作品数据。");
@@ -246,18 +270,23 @@ export function formatFeedback(report) {
     for (const [side, label] of [["top", "前"], ["bottom", "后"]]) {
       if (!ranking[side]) continue;
       const rows = ranking[side].map((key) => episodes.find((row) => row.key === key));
-      lines.push(`按 ${ranking.sort} 排的${label} ${rows.length}`, ...table(rows, report), "");
+      lines.push(`按 ${ranking.sort} 排的${label} ${rows.length}`, ...table(rows, report, now), "");
     }
   } else if (options.group && !ranking) {
     const known = episodes.filter(({ workKey }) => workKey);
     const single = episodes.filter(({ workKey }) => !workKey);
-    if (known.length) lines.push(...table(known, report), "");
-    if (single.length) lines.push("没对上期的作品（按单条列）", ...table(single, report));
-  } else lines.push(...table(episodes, report));
+    if (known.length) lines.push(...table(known, report, now), "");
+    if (single.length) lines.push("没对上期的作品（按单条列）", ...table(single, report, now));
+  } else lines.push(...table(episodes, report, now));
   if (ranking?.unranked) lines.push(`另有 ${ranking.unranked} 行没有 ${ranking.sort}，没参与排序。`);
   if (episodes.length) lines.push("涨粉、播放是各平台相加；倍数取各平台里最高的那个。— 表示平台没给这项。");
   if (accounts.length) {
-    lines.push("各平台数据时间：" + accounts.map((account) => `${accountLabel(account, accounts)} ${stoppedNote(account) || feedbackTime(account.lastCollectedAt)}`).join(" · "));
+    lines.push("各平台数据时间：" + accounts.map((account) => {
+      const note = collectionNote(account, now);
+      if (collectionUnavailable(account.platform) && !accounts.some((other) => other !== account && other.platform === account.platform)) return note;
+      const label = accountLabel(account, accounts);
+      return `${label} ${note || (account.lastCollectedAt == null ? "还没有采集数据" : feedbackTime(account.lastCollectedAt))}`;
+    }).join(" · "));
   }
   return lines;
 }

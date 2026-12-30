@@ -16,6 +16,7 @@ import { createAdapter as createDouyin } from "../../adapter-douyin/src/index.mj
 import { createShipinhaoSample } from "../../adapter-shipinhao/src/index.mjs";
 import { json, mockBrowser } from "../../driver-browser/test/fixtures/sample-browser.mjs";
 import { ADAPTER_SAMPLE_REQUESTS } from "../../driver-browser/test/fixtures/sample-requests.mjs";
+import { checkAccount, setLoginHook } from "../src/adapters.mjs";
 import { cardCallbackValue } from "../src/commands.mjs";
 import { DAILY_MS } from "../src/collect-plan.mjs";
 import { createDispatcher } from "../src/daemon.mjs";
@@ -23,7 +24,7 @@ import { lineOf, recordProbe } from "../src/egress.mjs";
 import { AdapterError } from "../src/errors.mjs";
 import { createCoreHandlers } from "../src/handlers.mjs";
 import { close, ensureDirs, migrate, open, paths } from "../src/index.mjs";
-import { executeAction } from "../src/notify.mjs";
+import { deliverPending, executeAction } from "../src/notify.mjs";
 import { SAMPLE_LIMITS } from "../src/samples.mjs";
 import { collectBudgetDay, getAccount, getCollectBudget, pauseAccount, setEgressBaselines } from "../src/store.mjs";
 
@@ -849,21 +850,30 @@ const releaseHandlers = (sample, { access, offline } = {}) => createCoreHandlers
 });
 const setPlatform = (value) => open().prepare("UPDATE account SET platform = ?, state = 'ok' WHERE id = ?").run(value, account);
 
-test("ACC-sample-done-01: the release asks only for video channel samples", async () => {
-  let runs = 0;
-  const handlers = releaseHandlers(({ onResponse }) => {
-    runs++;
-    onResponse(request({ play: 1 }, wxPosts));
-  });
-  assert.deepEqual(list(handlers).platforms.map(({ platform }) => platform), ["shipinhao"]);
-  assert.deepEqual(list(handlers).done, ["bilibili", "douyin"]);
-  setPlatform("shipinhao");
-  assert.equal((await capture(handlers)).sample.platform, "shipinhao");
-  assert.equal(runs, 1);
+test("ACC-sample-done-02: the release asks for no more samples", () => {
+  const handlers = releaseHandlers(() => assert.fail("不应取样"));
+  assert.deepEqual(list(handlers), { platforms: [], done: ["bilibili", "douyin", "shipinhao"], samples: [] });
 });
 
-for (const platform of ["bilibili", "douyin"]) {
-  test(`ACC-sample-done-01: capturing ${platform} only says enough, without a browser or a budget entry`, async () => {
+test("ACC-sample-done-02: a stored sample diagnostic stays out of Today and Feishu", async () => {
+  const earlier = handlersFor(() => { throw new Error("failed"); });
+  await assert.rejects(capture(earlier), { code: "samples_capture_failed" });
+  assert.match(open().prepare("SELECT payload_json FROM event WHERE type = 'component.failed'").get().payload_json,
+    /samples_capture_failed/);
+
+  const handlers = releaseHandlers(() => assert.fail("不应取样"));
+  assert.doesNotMatch(JSON.stringify(handlers.today()), /样本|取样|samples\.capture|samples_capture_failed/);
+  const deliveries = await deliverPending({
+    channel: { channel: "feishu", send: async () => ({ messageId: "unexpected-sample-card" }) },
+    binding: { external_user_id: "owner" },
+    handlers,
+    now: time,
+  });
+  assert.deepEqual(deliveries, { sent: 0, considered: 0 });
+});
+
+for (const platform of ["bilibili", "douyin", "shipinhao"]) {
+  test(`ACC-sample-done-02: capturing ${platform} only says enough, without a browser or a budget entry`, async () => {
     setPlatform(platform);
     const sample = () => assert.fail("样本够了的平台不能打开浏览器");
     const rejected = async (options) => {
@@ -880,14 +890,21 @@ for (const platform of ["bilibili", "douyin"]) {
     assert.equal(open().prepare("SELECT COUNT(*) AS n FROM collect_budget").get().n, 0);
   });
 
-  test(`ACC-sample-done-01: an unsent ${platform} sample can still be seen, sent and deleted`, async () => {
+  test(`ACC-sample-done-02: an unsent ${platform} sample can still be seen, sent and deleted`, async () => {
     setPlatform(platform);
-    const host = platform === "bilibili" ? "api.bilibili.com" : dyHost;
+    const [host] = ADAPTER_SAMPLE_REQUESTS[platform].hosts;
     const earlier = handlersFor(({ onResponse }) => onResponse(request({ play: 1 }, `https://${host}/x/stats`)),
       { samplePlatform: platform });
     const { sample: first } = await capture(earlier);
     time++;
     const { sample: second } = await capture(earlier);
+    const failed = handlersFor(() => { throw new Error("failed"); }, { samplePlatform: platform });
+    await assert.rejects(capture(failed), { code: "samples_capture_failed" });
+    const recordedFailures = () => open().prepare(
+      "SELECT * FROM event WHERE type = 'component.failed' ORDER BY id",
+    ).all();
+    const previousFailures = recordedFailures();
+    assert.equal(previousFailures.length, 1);
     close();
 
     const uploads = [];
@@ -896,9 +913,43 @@ for (const platform of ["bilibili", "douyin"]) {
       return { id: payload.id, expiresAt: time + 30 * DAILY_MS };
     } }) });
     assert.deepEqual(list(handlers).samples, [second, first]);
+    assert.deepEqual(recordedFailures(), previousFailures);
+    assert.deepEqual(uploads, []);
     assert.equal((await handlers["samples.send"]({ id: first.id })).id, first.id);
     assert.deepEqual(uploads, [{ id: first.id, platform, capturedAt: first.capturedAt, responses: first.responses }]);
     assert.deepEqual(handlers["samples.delete"]({ id: second.id }), { id: second.id, deleted: true });
     assert.deepEqual(list(handlers).samples.map(({ id }) => id), [first.id]);
+  });
+}
+
+for (const platform of ["bilibili", "douyin", "shipinhao"]) {
+  test(`ACC-sample-done-02: successful ${platform} login does not capture, send or delete samples`, async (t) => {
+    setPlatform(platform);
+    const earlier = handlersFor(({ onResponse }) => {
+      onResponse(request({ play: 1 }, ADAPTER_SAMPLE_REQUESTS[platform].page));
+    }, { samplePlatform: platform });
+    const { sample: pending } = await capture(earlier);
+    open().prepare("UPDATE account SET state = 'expired' WHERE id = ?").run(account);
+    const logins = [];
+    setLoginHook((id) => logins.push(id));
+    t.after(() => setLoginHook(null));
+
+    let captures = 0;
+    let uploads = 0;
+    const adapters = [{ platform, adapter: {
+      check: async () => ({ state: "ok" }),
+      sample: () => { captures++; },
+    } }];
+    const handlers = createCoreHandlers({
+      adapters,
+      samples: { access: () => ({ pushSample: () => { uploads++; } }) },
+    });
+    const check = await checkAccount(adapters, account);
+    assert.equal(check.state, "ok");
+    assert.equal(getAccount(account).state, "ok");
+    assert.deepEqual(logins, [account]);
+    assert.equal(captures, 0);
+    assert.equal(uploads, 0);
+    assert.deepEqual(list(handlers).samples, [pending]);
   });
 }

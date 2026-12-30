@@ -1,9 +1,10 @@
-import { SAMPLE_REQUESTS } from "../../../core/src/samples.mjs";
-
-// The release no longer asks for Bilibili or Douyin samples, but their adapters can
-// still take them. Tests of that ability supply the former release entries.
+// Use the former release entries to exercise the adapters on test machines.
 export const ADAPTER_SAMPLE_REQUESTS = Object.freeze({
-  ...SAMPLE_REQUESTS,
+  shipinhao: Object.freeze({
+    page: "https://channels.weixin.qq.com/platform/post/list",
+    hosts: Object.freeze(["channels.weixin.qq.com"]),
+    purpose: "要补视频号作品的播放和互动数据，需要一份数据样本。",
+  }),
   bilibili: Object.freeze({
     page: "https://member.bilibili.com/platform/data-up/video",
     latestPost: true,

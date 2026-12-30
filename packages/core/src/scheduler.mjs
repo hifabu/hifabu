@@ -9,8 +9,8 @@
 
 import { open, enqueue, newId } from "./index.mjs";
 import { readConfig } from "./config.mjs";
-import { collectBudgetDay, nextCollectBudgetWindow, postStorageReady, hasAccountLoginEvidence, getAccount } from "./store.mjs";
-import { collectWindow, dailyListSessions, DAILY_MS, LIST_DAILY, LIST_DEEP, LIST_HEAD, LIST_HEAD_INTERVAL_MS, listHeadTimes } from "./collect-plan.mjs";
+import { collectBudgetDay, inTransaction, pendingAccountList, postStorageReady, hasAccountLoginEvidence, getAccount } from "./store.mjs";
+import { DAILY_MS, LIST_DAILY, LIST_DEEP, LIST_HEAD, LIST_HEAD_INTERVAL_MS, LIST_INTERVAL_MS, listHeadTimes } from "./collect-plan.mjs";
 
 export const CHECK_INTERVAL_MS = 6 * 3600e3;
 const SWEEP_INTERVAL_MS = 10 * 60e3;
@@ -229,62 +229,62 @@ export function sweepAccountLists({ now = Date.now(), random = Math.random, list
   const platforms = Object.keys(listPlatforms).filter((platform) => ["api", "web"].includes(listPlatforms[platform]));
   if (!platforms.length || !postStorageReady()) return [];
   const conn = open();
-  const accounts = conn.prepare(
-    `SELECT * FROM account WHERE removed_at IS NULL AND is_manual = 0
-       AND state IN ('ok','expiring') AND (paused_until IS NULL OR paused_until <= ?)
-       AND platform IN (SELECT value FROM json_each(?))`,
-  ).all(now, JSON.stringify(platforms)).filter(hasAccountLoginEvidence);
-  const insert = conn.prepare(
-    `INSERT INTO run (id, kind, target_type, target_id, lane, priority, run_after, created_at)
-     SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM run WHERE kind=? AND target_id=?)`,
-  );
-  const queued = [];
-  function add(accountId, kind, type, key, priority, at) {
-    const id = newId("run");
-    if (insert.run(id, kind, type, key, accountId, priority, at, now, kind, key).changes) queued.push(id);
-  }
-  const lastDeep = conn.prepare(
-    `SELECT MAX(heartbeat_at) AS at FROM run WHERE lane=? AND kind='list' AND target_type=?`,
-  );
-  const deferredDaily = conn.prepare(
-    `SELECT 1 FROM run WHERE lane=? AND kind='list' AND state='queued' AND run_after>=? AND run_after<?`,
-  );
-  const recentPublishes = conn.prepare(
-    `SELECT published_at FROM publish WHERE account_id=? AND state IN ('published','published_limited') AND published_at>=?`,
-  );
-  const mergeHead = conn.prepare(
-    `UPDATE run SET run_after=? WHERE kind='list_head' AND target_id=? AND target_type=? AND state='queued' AND run_after<?`,
-  );
-  for (const { id, platform } of accounts) {
-    const { start, end } = collectWindow(platform, now);
-    const day = collectBudgetDay(platform, now);
-    if (now < end && !deferredDaily.get(id, start, end)) {
-      const last = lastDeep.get(id, LIST_DEEP).at;
-      const deep = last == null || Date.parse(day) - Date.parse(collectBudgetDay(platform, last)) >= 7 * DAILY_MS;
-      const earliest = Math.max(now, start);
-      add(id, "list", deep ? LIST_DEEP : LIST_DAILY, `list:${id}:${day}`, 220, earliest + Math.floor(random() * (end - earliest)));
-    }
+  return inTransaction(() => {
+    const accounts = conn.prepare(
+      `SELECT * FROM account WHERE removed_at IS NULL AND is_manual = 0
+         AND state IN ('ok','expiring') AND (paused_until IS NULL OR paused_until <= ?)
+         AND platform IN (SELECT value FROM json_each(?))`,
+    ).all(now, JSON.stringify(platforms)).filter(hasAccountLoginEvidence);
+    const insert = conn.prepare(
+      "INSERT INTO run (id, kind, target_type, target_id, lane, priority, run_after, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    );
+    const lastDeep = conn.prepare(
+      "SELECT MAX(heartbeat_at) AS at FROM run WHERE lane=? AND target_type=? AND state='done'",
+    );
+    const coolingDown = conn.prepare(
+      `SELECT 1 FROM run WHERE lane=? AND kind IN ('list','list_head') AND state='failed'
+         AND heartbeat_at>=? AND run_after>? LIMIT 1`,
+    );
+    const recentPublishes = conn.prepare(
+      "SELECT published_at FROM publish WHERE account_id=? AND state IN ('published','published_limited') AND published_at>=?",
+    );
+    const queued = [];
+    for (const { id, platform, last_collected_at: lastCollected } of accounts) {
+      const pending = pendingAccountList(id);
+      // 只合并还没尝试的检查点。巡检、手动任务和已有退避时间的任务保持原样。
+      const mergeable = pending?.state === "queued" && pending.target_type === LIST_HEAD &&
+        pending.heartbeat_at == null && pending.last_error == null && pending.run_after > now;
+      if (pending && !mergeable) continue;
+      if (!pending && coolingDown.get(id, lastCollected ?? 0, now)) continue;
 
-    // 一天只开一次列表的平台不排发布后的加密点，由每日巡检那一次带上。
-    if (dailyListSessions(platform) != null) continue;
-    const through = now + SWEEP_INTERVAL_MS + LIST_HEAD_INTERVAL_MS;
-    const times = recentPublishes.all(id, now - 8 * DAILY_MS)
-      .flatMap(({ published_at }) => listHeadTimes(published_at, now - DAILY_MS, through, listPlatforms[platform]))
-      .map((time) => {
-        const window = collectWindow(platform, time);
-        return time >= window.end ? nextCollectBudgetWindow(platform, time) : Math.max(time, window.start);
-      })
-      .sort((a, b) => a - b);
-    for (let i = 0; i < times.length;) {
-      const first = times[i++];
-      let last = first;
-      const window = collectWindow(platform, first);
-      while (i < times.length && times[i] - first <= LIST_HEAD_INTERVAL_MS && times[i] < window.end) last = times[i++];
-      if (first > now + SWEEP_INTERVAL_MS || last < now - SWEEP_INTERVAL_MS || now >= window.end) continue;
-      const key = `list_head:${id}:${first}`;
-      mergeHead.run(last, key, LIST_HEAD, last);
-      add(id, "list_head", LIST_HEAD, key, 190, last);
+      let kind = "list";
+      let targetType;
+      let at;
+      if (!pending && (lastCollected == null || now - lastCollected >= LIST_INTERVAL_MS)) {
+        const last = lastDeep.get(id, LIST_DEEP).at;
+        targetType = last == null || now - last >= 7 * DAILY_MS ? LIST_DEEP : LIST_DAILY;
+        at = now + Math.floor(random() * SWEEP_INTERVAL_MS);
+      } else {
+        const from = Math.max(now - 7 * DAILY_MS, (lastCollected ?? 0) + 1);
+        const through = now + SWEEP_INTERVAL_MS + LIST_HEAD_INTERVAL_MS;
+        const times = recentPublishes.all(id, now - 8 * DAILY_MS)
+          .flatMap(({ published_at }) => listHeadTimes(published_at, from, through, listPlatforms[platform]))
+          .sort((a, b) => a - b);
+        const first = times[0];
+        if (first == null || first > now + SWEEP_INTERVAL_MS) continue;
+        // Missed checkpoints are covered together now. Future ones can only be merged later.
+        at = first < now ? now : times.findLast((time) => time <= first + LIST_HEAD_INTERVAL_MS);
+        if (pending) {
+          if (at > pending.run_after) conn.prepare("UPDATE run SET run_after=? WHERE id=?").run(at, pending.id);
+          continue;
+        }
+        kind = "list_head";
+        targetType = LIST_HEAD;
+      }
+      const runId = newId("run");
+      insert.run(runId, kind, targetType, `${targetType}:${id}:${at}`, id, kind === "list" ? 220 : 190, at, now);
+      queued.push(runId);
     }
-  }
-  return queued;
+    return queued;
+  }, { immediate: true });
 }

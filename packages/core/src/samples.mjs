@@ -2,7 +2,11 @@
 // by navigating directly to its detail page, without clicking in the creator center.
 import { emit, newId, open } from "./index.mjs";
 import { getAccount, collectBudgetDay, reserveCollectPage, pauseForPlatformError, recordAccountHealth } from "./store.mjs";
-import { dailyCollectPages, DAILY_MS } from "./collect-plan.mjs";
+import { DAILY_MS } from "./collect-plan.mjs";
+
+// 取样继续使用原有的每日账本和限额，独立于列表的单次会话页数。
+const sampleDailyPages = (platform) => ["douyin", "xiaohongshu"].includes(platform) ? 12 : 30;
+
 import { bilibiliLoginEvidence } from "./publish-flow.mjs";
 import { pausedAccountIds } from "./egress.mjs";
 import { SampleUploadError, uploadSample } from "./stats-push.mjs";
@@ -291,7 +295,7 @@ export function createSampleHandlers({
         if (account.state === "expired" || (!account.credential_ref && !account.last_ok_at)) throw needsLogin();
 
         const capturedAt = now();
-        if (!reserveCollectPage(accountId, collectBudgetDay(account.platform, capturedAt), dailyCollectPages(account.platform))) {
+        if (!reserveCollectPage(accountId, collectBudgetDay(account.platform, capturedAt), sampleDailyPages(account.platform))) {
           throw error("samples_daily_limit", "这个账号今天的采集额度已用完，明天再取。");
         }
         const payload = { id: newId("sample"), platform: account.platform, capturedAt, responses: [] };

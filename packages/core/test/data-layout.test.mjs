@@ -841,17 +841,15 @@ test("ACC-bi-09 账号没有作品也能筛选，未接采集的提示随平台�
   assert.doesNotMatch(page.html, /没有接上数据采集/);
 });
 
-test("ACC-douyin-data-02 数据页显示后台给的采集额度原因，随平台筛选", async () => {
-  const blocked = "今天已经打开过一次作品列表，明天再取";
+test("ACC-collect-robust-01 数据页在全部和各平台视图都不显示自设额度", async () => {
   const status = [
-    { accountId: "dy", platform: "douyin", budget: { blocked } },
-    { accountId: "tt", platform: "tiktok", budget: { blocked: null } },
+    { accountId: "dy", platform: "douyin", backfill: { state: "done" } },
+    { accountId: "tt", platform: "tiktok", backfill: { state: "done" } },
   ];
   const page = await render([], [], { status });
-  const note = `data-note="budget"><span>抖音 ${blocked}</span>`;
-  assert.ok(page.html.includes(note));
+  assert.doesNotMatch(page.html, /data-note="budget"/);
   await page.click({ pf: "douyin" });
-  assert.ok(page.html.includes(note));
+  assert.doesNotMatch(page.html, /data-note="budget"/);
   await page.click({ pf: "tiktok" });
   assert.doesNotMatch(page.html, /data-note="budget"/);
 });

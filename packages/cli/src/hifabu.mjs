@@ -2601,8 +2601,8 @@ async function cmdCollect() {
     if (human) {
       if (!data.accounts.length) console.log("这个账号组还没有账号");
       for (const account of data.accounts) {
-        const { budget, backfill, pausedUntil, pauseReason, lastCollectedAt } = account;
-        console.log(`${shownAccountById(account)} · ${budget.day} 会话 ${budget.sessions}/${budget.sessionLimit} · 翻页 ${budget.pages}/${budget.pageLimit}${budget.listSessionLimit ? ` · 作品列表 ${budget.listSessions}/${budget.listSessionLimit}` : ""}`);
+        const { backfill, pausedUntil, pauseReason, lastCollectedAt } = account;
+        console.log(shownAccountById(account));
         if (lastCollectedAt) console.log(`  最近采集 ${clock(lastCollectedAt)}`);
         if (account.state === "expired") console.log("  登录过期，重新登录后继续采集");
         if (pausedUntil) console.log(`  ${pausedUntil === Number.MAX_SAFE_INTEGER ? "等待手动恢复" : `暂停到 ${clock(pausedUntil)}`} · ${pauseReason}`);

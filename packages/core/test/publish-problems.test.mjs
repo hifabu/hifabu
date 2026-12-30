@@ -152,7 +152,7 @@ test("ACC-problems-06 知道了只作用于被锁成私享的稿，记时间、�
   assert.equal(db().prepare("SELECT COUNT(*) AS n FROM event WHERE publish_id = ? AND type = 'publish.acked'").get(limited).n, 1);
 });
 
-test("ACC-problems-04/05/06/11 CLI 和 HTTP 派生同样的重试、取消、知道了、不发和恢复", async () => {
+test("ACC-problems-04/05/06/11、ACC-aigc-05 CLI 和 HTTP 派生同样的重试、取消、知道了、不发和恢复", async () => {
   const f = fixture();
   const account = f.account("xiaohongshu");
   const replaced = f.publish(account);
@@ -166,6 +166,7 @@ test("ACC-problems-04/05/06/11 CLI 和 HTTP 派生同样的重试、取消、知
   const addFollowup = db().prepare("INSERT INTO followup (id, publish_id, kind) VALUES (?, ?, ?)");
   addFollowup.run(`${bili}:ai`, bili, "declare_ai_generated");
   addFollowup.run(`${bili}:collection`, bili, "add_to_collection");
+  core.migrate();
   const limited = f.publish(f.account("youtube"));
   setState(limited, "published_limited", "visibility_forced_private");
   const skip = f.publish(f.account("douyin"));
@@ -208,12 +209,15 @@ test("ACC-problems-04/05/06/11 CLI 和 HTTP 派生同样的重试、取消、知
     assert.equal((await command("ack", limited)).state, "published_limited");
     assert.equal((await post(`publishes/${limited}/ack`)).data.ackedAt, store.getPublish(limited).acked_at);
     const reminders = () => f.show().cuts[1].publishes.find(({ id }) => id === bili).followups;
-    assert.deepEqual(reminders().map(({ kind }) => kind), ["declare_ai_generated", "add_to_collection"]);
+    assert.deepEqual(reminders().map(({ kind }) => kind), ["add_to_collection"]);
+    assert.doesNotMatch(JSON.stringify(f.today()), /declare_ai_generated|已经勾好了/);
     await assert.rejects(() => runCli("publish", "ack", bili, "--followup-kind"), /publish ack.*--followup-kind/);
     const ai = await command("ack", bili, "--followup-kind", "declare_ai_generated");
     assert.equal(ai.followupKind, "declare_ai_generated");
     assert.deepEqual(reminders().map(({ kind }) => kind), ["add_to_collection"]);
     assert.deepEqual((await post(`publishes/${bili}/ack`, { followupKind: ai.followupKind })).data, ai);
+    assert.deepEqual({ ...db().prepare("SELECT state, done_at FROM followup WHERE id = ?").get(`${bili}:ai`) },
+      { state: "waived", done_at: ai.ackedAt });
     const collection = await post(`publishes/${bili}/ack`, { followupKind: "add_to_collection" });
     assert.equal(collection.status, 200);
     assert.equal(collection.data.followupKind, "add_to_collection");

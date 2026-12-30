@@ -334,10 +334,6 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
 
   const url = `https://www.bilibili.com/video/${bvid}/`;
   const followups = [];
-  // biliup 没有可核实的 AI 声明参数。旧作品未提供字段时按 AI 生成处理。
-  if ((meta.ai_generated ?? true) === true) {
-    followups.push({ kind: "declare_ai_generated", hint: "创作中心：勾选「AI 生成内容」声明" });
-  }
   if (overrides.collection) {
     followups.push({ kind: "add_to_collection", hint: `创作中心：加入合集「${overrides.collection}」`, verify: "collection" });
   }

@@ -11,6 +11,7 @@ import { randomUUID, createHash } from "node:crypto";
 import { eventForTransition, isKnownEvent } from "./events.mjs";
 import { CLICK_LEDGERS, publishClickLedger, publishSubmissionLedger, usesSubmissionLedger } from "./publish-flow.mjs";
 import { backfillTimeSource } from "./time-source.mjs";
+import { RETIRED_BILIBILI_AI_FOLLOWUP } from "./contract.mjs";
 import { frozenDeliveryOverrides, migrateAccountPosts, migrateDouyinPauses, migratePublishedEditBases, migrateRemovedAccountDrafts, migrateShipinhaoDrafts, recordPublishedPost } from "./store.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -114,7 +115,7 @@ export function migrate() {
   backfillApprovedNow(conn);
   backfillTimeSource(conn);
   unsnapshotGenericCopy(conn);
-  retireBilibiliCaptionFollowups();
+  retireBilibiliFollowups();
   cancelQueuedXiaohongshuCollections();
   migrateDouyinPauses();
   migrateRemovedAccountDrafts();
@@ -131,15 +132,18 @@ export function migrate() {
   return p;
 }
 
-/** 已经挂着的 B 站字幕提醒随升级关闭，保留历史记录。 */
-export function retireBilibiliCaptionFollowups() {
+/** 已经挂着的 B 站字幕和 AI 声明提醒随升级关闭，保留历史记录。 */
+function retireBilibiliFollowups() {
   open().prepare(
     `UPDATE followup SET state = 'waived', done_at = ?
-      WHERE kind = 'upload_captions' AND state = 'open' AND publish_id IN (
+      WHERE kind IN ('upload_captions', ?) AND state = 'open' AND publish_id IN (
         SELECT p.id FROM publish p JOIN account a ON a.id = p.account_id WHERE a.platform = 'bilibili'
       )`,
-  ).run(Date.now());
+  ).run(Date.now(), RETIRED_BILIBILI_AI_FOLLOWUP);
 }
+
+// 旧 CLI 的 serve 入口仍用这个名字执行启动清理。
+export { retireBilibiliFollowups as retireBilibiliCaptionFollowups };
 
 /** 小红书指标采集暂停：升级时取消未领取的采集，保留任务记录。 */
 export function cancelQueuedXiaohongshuCollections() {

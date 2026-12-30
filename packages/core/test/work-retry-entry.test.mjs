@@ -70,7 +70,7 @@ test("ACC-cover-01 封面警告出现在作品经过中，发布状态与经过�
   assert.doesNotMatch(main.innerHTML, /class="note bad"|没发出去|再试一次/);
 });
 
-test("ACC-aigc-04 作品页只收起点过的 B 站提醒", async () => {
+test("ACC-aigc-05 作品页隐藏旧 AI 提醒并保留合集确认", async () => {
   const publish = {
     id: "bili", platform: "bilibili", state: "published", title: "B 站稿",
     followups: [{ kind: "declare_ai_generated" }, { kind: "add_to_collection", hint: "创作中心：加入合集「出海」" }],
@@ -79,20 +79,17 @@ test("ACC-aigc-04 作品页只收起点过的 B 站提醒", async () => {
   const { main, click, toasts } = await renderWork(work, {
     async ackPublish(id, { followupKind }) {
       assert.equal(id, publish.id);
+      assert.equal(followupKind, "add_to_collection");
       publish.followups = publish.followups.filter(({ kind }) => kind !== followupKind);
       return { message: "已确认" };
     },
   });
-  assert.match(main.innerHTML, /给这条勾上 AI 生成声明[\s\S]+已经勾好了/);
+  assert.doesNotMatch(main.innerHTML, /AI 生成声明|已经勾好了|declare_ai_generated/);
   assert.match(main.innerHTML, /加入合集「出海」[\s\S]+已经加好了/);
-  click({ ack: publish.id, followupKind: "declare_ai_generated" });
-  await new Promise(setImmediate);
-  assert.doesNotMatch(main.innerHTML, /已经勾好了/);
-  assert.match(main.innerHTML, /已经加好了/);
-  assert.equal(toasts.at(-1), "已确认");
   click({ ack: publish.id, followupKind: "add_to_collection" });
   await new Promise(setImmediate);
   assert.doesNotMatch(main.innerHTML, /已经加好了/);
+  assert.equal(toasts.at(-1), "已确认");
   assert.match(main.innerHTML, /已发布/);
 });
 

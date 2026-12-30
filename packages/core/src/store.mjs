@@ -27,12 +27,12 @@ import { mp4DurationSeconds } from "../../adapter-tiktok-api/src/mp4.mjs";
 import { readConfig } from "./config.mjs";
 import { XHS_VERIFICATION_TIMEOUT } from "./events.mjs";
 import { COLLECT_STALE_MS, collectionUnavailable } from "./stats-feedback.mjs";
+import { RETIRED_BILIBILI_AI_FOLLOWUP } from "./contract.mjs";
 
 export { checkWorkPlan, COPY_LIMITS, copyFor, copyPlatformOf, copyViolations, effectiveCopy, normaliseCopy, unverifiedCopyPlatforms } from "./plan-rules.mjs";
 
 export const PUBLISH_MODES = ["auto", "draft", "notify", "manual"];
 export const PUBLISH_VISIBILITIES = ["public", "private", "friends", "private_then_public"];
-export const BILIBILI_MANUAL_FOLLOWUP_KINDS = ["declare_ai_generated", "add_to_collection"];
 const YOUTUBE_VISIBILITIES = ["public", "friends", "private"];
 
 /** 旧稿可能在平台参数或素材元数据里设置了 YouTube 的可见范围。 */
@@ -1900,9 +1900,9 @@ export function showWork(workId, { coverAdapters = new Map(), preflightDraft } =
   const followups = conn.prepare(
     `SELECT f.publish_id, f.kind, f.verify_hint AS hint
        FROM followup f JOIN publish p ON p.id = f.publish_id JOIN account a ON a.id = p.account_id
-      WHERE p.work_id = ? AND a.platform = 'bilibili' AND f.state = 'open' AND f.kind IN (?, ?)
+      WHERE p.work_id = ? AND a.platform = 'bilibili' AND f.state = 'open' AND f.kind = 'add_to_collection'
       ORDER BY f.rowid`,
-  ).all(workId, ...BILIBILI_MANUAL_FOLLOWUP_KINDS);
+  ).all(workId);
   const byPublish = new Map();
   for (const { publish_id, kind, hint } of followups) {
     const kinds = byPublish.get(publish_id) ?? new Map();
@@ -4634,9 +4634,35 @@ export function listDroppedPublishes(groupId) {
   }));
 }
 
+function retiredBilibiliAiFollowup(row) {
+  if (row?.platform !== "bilibili" || !PUBLISHED_STATES.has(row.state)) return null;
+  const { done_at: ackedAt } = open().prepare(
+    "SELECT MIN(done_at) AS done_at FROM followup WHERE publish_id = ? AND kind = ? AND state IN ('waived', 'done')",
+  ).get(row.id, RETIRED_BILIBILI_AI_FOLLOWUP);
+  if (ackedAt == null) return null;
+  return {
+    publishId: row.id,
+    state: row.state,
+    ackedAt,
+    followupKind: RETIRED_BILIBILI_AI_FOLLOWUP,
+    message: "B 站的 AI 生成声明提醒已关闭。",
+  };
+}
+
+export function getRetiredBilibiliAiFollowup(publishId) {
+  if (isPublishDeleted(publishId)) return null;
+  return retiredBilibiliAiFollowup(getPublish(publishId));
+}
+
 function ackBilibiliFollowup(row, followupKind) {
-  if (row.platform !== "bilibili" || !PUBLISHED_STATES.has(row.state) || !BILIBILI_MANUAL_FOLLOWUP_KINDS.includes(followupKind)) {
-    throw coded("not_acknowledgeable", "这里可以关闭 B 站已发稿的 AI 声明或合集提醒");
+  if (row.platform !== "bilibili" || !PUBLISHED_STATES.has(row.state) ||
+      (followupKind !== "add_to_collection" && followupKind !== RETIRED_BILIBILI_AI_FOLLOWUP)) {
+    throw coded("not_acknowledgeable", "这里可以关闭 B 站已发稿的合集提醒");
+  }
+  if (followupKind === RETIRED_BILIBILI_AI_FOLLOWUP) {
+    const retired = retiredBilibiliAiFollowup(row);
+    if (retired) return retired;
+    throw coded("followup_not_found", "这条稿没有这个提醒");
   }
   const conn = open();
   const now = Date.now();
@@ -4647,7 +4673,7 @@ function ackBilibiliFollowup(row, followupKind) {
     "SELECT MIN(done_at) AS done_at FROM followup WHERE publish_id = ? AND kind = ? AND state = 'done'",
   ).get(row.id, followupKind).done_at;
   if (ackedAt == null) throw coded("followup_not_found", "这条稿没有这个提醒");
-  const message = followupKind === "declare_ai_generated" ? "已记下：这条稿已勾选 AI 生成声明。" : "已记下：这条稿已加入合集。";
+  const message = "已记下：这条稿已加入合集。";
   if (changes) {
     emit({
       type: "publish.acked",

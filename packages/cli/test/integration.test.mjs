@@ -75,7 +75,7 @@ function writeFakeBiliupCredential(file, cookies) {
   }));
 }
 
-test("一条素材从 CLI 到 B站适配器：published + BV 号 + followup + 采集任务", { skip: posixOnly }, async () => {
+test("ACC-aigc-05 一条 AI 素材从 CLI 到 B站适配器：published + BV 号 + 无提醒 + 采集任务", { skip: posixOnly }, async () => {
   core.migrate();
   const { log } = fakeBiliup();
 
@@ -85,7 +85,7 @@ test("一条素材从 CLI 到 B站适配器：published + BV 号 + followup + �
   writeFileSync(asset, "fake video");
 
   const { id: accountId } = store.addAccount({ platform: "bilibili", handle: "@e2e", credentialRef: cred, groupId: newGroup() });
-  const work = store.createWork({ title: "端到端第一条", assetPath: asset, meta: { description: "描述", tags: ["AI"] } });
+  const work = store.createWork({ title: "端到端第一条", assetPath: asset, meta: { description: "描述", tags: ["AI"], ai_generated: true } });
   const { id: publishId } = store.createPublish({ timeSource: "user", workId: work.id, accountId });
   store.approvePublishes({ publishId }); // 人确认后才进队列（#146）
 
@@ -99,7 +99,8 @@ test("一条素材从 CLI 到 B站适配器：published + BV 号 + followup + �
     assert.match(row.external_url, /bilibili\.com\/video\/BV1yy411c7mF/);
 
     const followups = db().prepare("SELECT kind FROM followup WHERE publish_id=? ORDER BY kind").all(publishId).map((r) => r.kind);
-    assert.deepEqual(followups, ["declare_ai_generated"]);
+    assert.deepEqual(followups, []);
+    assert.equal(db().prepare("SELECT COUNT(*) n FROM event WHERE publish_id=? AND type='publish.needs_followup'").get(publishId).n, 0);
 
     // B站声明了 list：不再给单条发布排 collect，改由账号列表排程翻页。
     assert.equal(db().prepare("SELECT COUNT(*) n FROM run WHERE kind='collect'").get().n, 0);

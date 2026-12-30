@@ -657,12 +657,12 @@ test("publish 返回 BV 号与 published，但自己不落库", { skip: posixOnl
   assert.equal(db().prepare("SELECT COUNT(*) n FROM run WHERE target_id=?").get(publishId).n, 0, "排采集也是 core 的事");
 });
 
-test("ACC-aigc-03 AI 作品和旧作品提醒勾声明，非 AI 作品无提醒", { skip: posixOnly }, async () => {
-  for (const [aiGenerated, expected] of [[true, ["declare_ai_generated"]], [undefined, ["declare_ai_generated"]], [false, []]]) {
+test("ACC-aigc-05 AI、非 AI 和旧作品均无声明或字幕提醒", { skip: posixOnly }, async () => {
+  for (const aiGenerated of [true, undefined, false]) {
     const { publishId } = seed({ aiGenerated });
     const res = await adapter.publish({ publishId });
     assert.equal(res.state, "published");
-    assert.deepEqual(res.followups.map((f) => f.kind), expected);
+    assert.deepEqual(res.followups, []);
   }
   assert.equal(db().prepare("SELECT COUNT(*) n FROM followup").get().n, 0);
   assert.equal(db().prepare("SELECT COUNT(*) n FROM event").get().n, 0);
@@ -672,9 +672,9 @@ test("合集是可选 followup：配置了才返回，并带核实方式", { ski
   const { publishId } = seed();
   db().prepare("UPDATE publish SET overrides_json=? WHERE id=?").run(JSON.stringify({ collection: "出海合规" }), publishId);
   const res = await adapter.publish({ publishId });
-  const collection = res.followups.find((f) => f.kind === "add_to_collection");
-  assert.ok(collection);
-  assert.equal(collection.verify, "collection");
+  assert.deepEqual(res.followups, [{
+    kind: "add_to_collection", hint: "创作中心：加入合集「出海合规」", verify: "collection",
+  }]);
 });
 
 test("延时发布不足 4 小时就不传 --dtime（平台怪癖归适配器）", async () => {

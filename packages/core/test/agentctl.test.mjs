@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
-import { TRANSITIONS, canTransition, issueAccIds, parseVerdict, planQueueRelease, validateScope } from "../../../bin/agentctl.mjs";
+import { TRANSITIONS, canTransition, issueAccIds, parseVerdict, planQueueRelease, userLimitsMissing, validateScope } from "../../../bin/agentctl.mjs";
 
 const exec = promisify(execFile);
 
@@ -698,7 +698,7 @@ test("ACC-harness-arch-01：tick 和 claim 都挡住口径缺六问的核心工�
     coreIssue("packages/core/src/commands.mjs", ""),
     coreIssue("packages/core/src/commands.mjs"),
     coreIssue("bin/agentctl.mjs", ""),
-  ].map((body, index) => ({ number: index + 1, labels: ["s:ready"], body }));
+  ].map((body, index) => ({ number: index + 1, labels: ["s:ready"], body: `${body}\n\n**对用户的限制**：不新增` }));
   const run = await mockAgentctl(t, new Map([["issues", issues], ["pulls", []]]));
 
   const { rows } = await run("tick");
@@ -826,7 +826,7 @@ test("ACC-harness-void-01/03：只识别同一 head 上最新且已正式作废�
 //
 // 假 GitHub（本地 http mock），不碰真实 GitHub / orca（ACC-harness-codex-07）。
 
-const okBody = (extra = "") => `## 验收口径\n- [ACC-harness-queue-01]\n\n## 涉及与不可动\n- 改：\`bin/cycle.sh\`\n${extra}`;
+const okBody = (extra = "") => `## 验收口径\n- [ACC-harness-queue-01]\n\n## 涉及与不可动\n- 改：\`bin/cycle.sh\`\n\n**对用户的限制**：不新增\n${extra}`;
 const queuedIssue = (number, { body = okBody(), labels = [] } = {}) => ({
   number, title: `单 ${number}`, body, labels: ["s:queued", ...labels], updated_at: "2026-11-22T00:00:00Z",
 });
@@ -874,6 +874,49 @@ async function queueRun(t, issues, args, { env } = {}) {
   const run = await mockAgentctl(t, routes, env);
   return { result: await run("release-queued", ...args), calls };
 }
+
+test("ACC-harness-orca-33：对用户的限制只认写了内容的散文行", () => {
+  for (const body of ["**对用户的限制**：不新增", "对用户的限制: 不新增", "- **对用户的限制：** 每条最多 3 张图，平台规定"]) {
+    assert.equal(userLimitsMissing({ body }), null, body);
+  }
+  for (const body of ["", null, "**对用户的限制**：", "**对用户的限制：**  ", "没提对用户的限制：不新增",
+    "```\n**对用户的限制**：不新增\n```", "<!-- **对用户的限制**：不新增 -->",
+    "    **对用户的限制**：不新增", "\t**对用户的限制**：不新增", "-     **对用户的限制**：不新增"]) {
+    assert.match(userLimitsMissing({ body }), /没写对用户的限制/, String(body));
+  }
+});
+
+test("ACC-harness-orca-33：没写就不放行、不认领、不能开工；返工和在途单不受影响", async (t) => {
+  const bare = "## 验收口径\n- [ACC-harness-queue-01]\n";
+  const { released, skipped } = planQueueRelease([queuedIssue(1, { body: bare }), queuedIssue(2)]);
+  assert.equal(released.number, 2);
+  assert.match(skipped[0].why, /没写对用户的限制/);
+
+  const issues = ["ready", "changes", "review"].map((state, i) => ({ ...queuedIssue(i + 1, { body: bare }), labels: [`s:${state}`] }));
+  const pulls = [2, 3].map((n) => ({ number: n + 100, body: `Closes #${n}`, head: { sha: verdictHead } }));
+  const tick = await (await mockAgentctl(t, new Map([["issues", issues], ["pulls", pulls]])))("tick");
+  const by = Object.fromEntries(tick.rows.map((r) => [r.number, r]));
+  assert.match(by[1].why, /没写对用户的限制/);
+  for (const n of [2, 3]) assert.doesNotMatch(by[n].why ?? "", /对用户的限制/);
+
+  const claim = await (await mockAgentctl(t, new Map([["issues", issues.slice(0, 1)], ["pulls", []]])))("claim", "--role", "engineer", "--dry-run");
+  assert.equal(claim.claimed ?? null, null);
+  assert.match(JSON.stringify(claim), /没写对用户的限制/);
+
+  for (const state of ["triage", "queued", "ready"]) {
+    const run = await mockAgentctl(t, new Map([["issues/1", { ...issues[0], labels: [`s:${state}`] }], ["pulls", []]]));
+    await assert.rejects(run("set", "--issue", "1", "--to", "doing", "--force"), /没写对用户的限制/, state);
+  }
+
+  // 列表里还有这一行、认领时重读已被删掉：不动标签。
+  const listed = { ...queuedIssue(1), labels: ["s:ready"] };
+  const raced = await (await mockAgentctl(t, new Map([
+    ["issues", [listed]], ["pulls", []], ["issues/1", { ...listed, body: bare }],
+    ["DELETE issues/1/labels/s%3Aready", () => assert.fail("不应改标签")],
+  ])))("claim", "--role", "engineer");
+  assert.equal(raced.claimed ?? null, null);
+  assert.match(JSON.stringify(raced), /没写对用户的限制/);
+});
 
 test("release-queued：ready 空、lane 有空 → 放行排第一的，日志写前面跳过了谁", async (t) => {
   const issues = [
@@ -1002,7 +1045,7 @@ test("ACC-harness-orca-29：首次 set 或 claim 的 DELETE 被拒绝时，重�
   ];
   for (const [name, status, args] of cases) {
     await t.test(name, async (t) => {
-      const issue = { ...queuedIssue(50), body: "ACC-harness-orca-29", labels: ["s:ready"] };
+      const issue = { ...queuedIssue(50), body: "ACC-harness-orca-29\n**对用户的限制**：不新增", labels: ["s:ready"] };
       let denied = true;
       const writes = [];
       const route = new Map([
@@ -1033,7 +1076,7 @@ test("ACC-harness-orca-29：首次 set 或 claim 的 DELETE 被拒绝时，重�
       assert.equal((await record()).baseline, undefined);
 
       denied = false;
-      issue.body = "ACC-harness-orca-30";
+      issue.body = "ACC-harness-orca-30\n**对用户的限制**：不新增";
       await run();
       assert.deepEqual(writes, ["DELETE", "DELETE", "POST"]);
       assert.deepEqual(issue.labels, ["s:doing"]);
@@ -1050,7 +1093,7 @@ test("ACC-harness-orca-29：添加 doing 标签明确失败时撤回基线，提
   ];
   for (const [name, status, args] of cases) {
     await t.test(name, async (t) => {
-      const issue = { ...queuedIssue(50), body: "ACC-harness-orca-29", labels: ["s:ready"] };
+      const issue = { ...queuedIssue(50), body: "ACC-harness-orca-29\n**对用户的限制**：不新增", labels: ["s:ready"] };
       const route = new Map([
         ["issues", [issue]], ["pulls", []], ["issues/50", issue],
         ["DELETE issues/50/labels/s%3Aready", () => {

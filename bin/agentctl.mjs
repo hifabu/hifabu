@@ -517,6 +517,16 @@ function issueDependencies(body) {
   return nums;
 }
 
+/**
+ * 正文「**对用户的限制**：…」写了没有（ACC-harness-orca-33）。写了返回 null，没写返回原因。
+ * 缩进四格或 Tab 是代码块，不算。只查有没有写，理由够不够由架构师和验收判断。只管开工前，返工和在途单不查，所以不放进 validateScope。
+ */
+function userLimitsMissing(issue) {
+  const stated = markdownProseLines(issue.body).some((line) =>
+    /^ {0,3}(?:[-*+] {1,3})?\*{0,2}对用户的限制\*{0,2}\s*[：:]\s*\*{0,2}\s*[^\s*]/.test(line));
+  return stated ? null : "没写对用户的限制：正文加一行「**对用户的限制**：不新增」，或逐项列出并写明平台依据、去掉的具体损害（ACC-harness-orca-33）";
+}
+
 /** 还没完成的 issue 号：open 且不是 s:done。不在 open 列表里的（已关闭）算完成。 */
 function unfinishedIssueNumbers(issues) {
   return new Set((issues ?? []).filter((i) => readState(i).state !== "done").map((i) => i.number));
@@ -529,7 +539,7 @@ function queueSkipReason(issue, unfinished) {
   // 与 ACC-harness-arch-01 同一套检查，不另写一份。
   const scope = validateScope(issue);
   if (!scope.ok) return scope.why;
-  return null;
+  return userLimitsMissing(issue);
 }
 
 /** 排队顺序：prio:high 在前，其余按 issue 号从小到大。 */
@@ -734,6 +744,10 @@ function decide(issue, pulls, { now = Date.now(), unfinished = null } = {}) {
   if (state === "ready" || (state === "changes" && requiresArchitectureChecklist(issue.body))) {
     const scope = validateScope(issue);
     if (!scope.ok) return { actor: "human", action: "补口径", why: scope.why, blocked: true };
+  }
+  if (state === "ready") {
+    const why = userLimitsMissing(issue);
+    if (why) return { actor: "human", action: "补口径", why, blocked: true };
   }
 
   // s:queued 是「口径已写好、排队等循环放行」。放行前的检查与派工同一套（validateScope），
@@ -1072,6 +1086,9 @@ async function guardedClaim(repo, issue, pull, from) {
   return withFlowRecord(issue.number, false, async (record, save) => {
     const { data: currentIssue } = await api(`/repos/${repo.full}/issues/${issue.number}`);
     if (readState(currentIssue).state !== from || readState(currentIssue).hold) return { ok: false, why: "状态已变更" };
+    // 列表和认领之间正文可能被改，按刚读到的再查一次。
+    const limits = from === "ready" ? userLimitsMissing(currentIssue) : null;
+    if (limits) return { ok: false, why: limits };
     const current = pull ? (await api(`/repos/${repo.full}/pulls/${pull.number}`)).data : null;
     if (pull && (current.state !== "open" || current.head?.sha !== pull.head.sha)) return { ok: false, why: "PR 状态或 head 已变更" };
     const comments = current ? await listComments(repo, current.number) : [];
@@ -1344,6 +1361,11 @@ async function cmdClaim(repo, { role, milestone, json, dryRun }) {
         skipped.push({ number: issue.number, title: issue.title, why: scope.why });
         continue;
       }
+      const limits = userLimitsMissing(issue);
+      if (limits) {
+        skipped.push({ number: issue.number, title: issue.title, why: limits });
+        continue;
+      }
 
       if (activeScope.unknown != null) {
         // 已有一个 s:doing 的 issue 没写「涉及」：文件边界未知，只能串行。
@@ -1546,6 +1568,11 @@ async function cmdSet(repo, { issue, to, json, force }) {
   }
   if (from && !canTransition(from, to) && force) {
     process.stderr.write(`⚠ 强制迁移 #${issue}: s:${from} → s:${to}（不在合法迁移表内）\n`);
+  }
+  // 开工前必须写明对用户的限制；--force 只放宽迁移表，不放宽这一条。
+  if (to === "doing" && INITIAL_STATES.includes(from)) {
+    const why = userLimitsMissing(cur.data);
+    if (why) throw new Error(`#${issue} ${why}`);
   }
 
   async function transition(beforeAdd) {
@@ -2914,6 +2941,7 @@ export {
   validateScope,
   issueDependencies,
   planQueueRelease,
+  userLimitsMissing,
   queueOrder,
   decide,
   voidedCommentIds,

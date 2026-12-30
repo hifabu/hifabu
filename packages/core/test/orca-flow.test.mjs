@@ -20,7 +20,7 @@ const {
   hasAcceptTask, inboxVerdict, lastJson, implSpec, reworkSpec, acceptSpec,
   orphanDispatch, buildingIssues, transcribeAgentctl, projectName, projectRules, hasLabel, flowConfig, coordinatorNotes, reasonText, settledReworks,
   linkedIssueOf, cleanupCandidates, dirtyReason, isActiveIssue, reworkPlacement,
-  codexExhaustion, codexCooldown, rerouteExhaustedCodex, chooseChannel,
+  codexExhaustion, codexCooldown, rerouteExhaustedCodex, chooseChannel, installSkippedSetup,
 } = await import("../../../bin/orca-flow.mjs");
 const { issueAccIds, parseVerdict } = await import("../../../bin/agentctl.mjs");
 if (originalLog === undefined) delete process.env.FLOW_LOG;
@@ -41,6 +41,23 @@ test("Task 标题是脚本和 Orca 之间唯一的对应：能写能读，别的
   assert.deepEqual(parseTaskTitle("vk#7 实现"), { issue: 7, kind: "impl", extra: "" });
   assert.equal(parseTaskTitle("issue #356 实现（Orca 原生试跑）"), null);
   assert.equal(parseTaskTitle(undefined), null);
+});
+
+test("orca-32：Orca 跳过 setup 时在新 worktree 补装依赖，失败只返回原因", () => {
+  const dir = mkdtempSync(join(testState, "setup-"));
+  const receipt = (setup) => ({ effects: [{ kind: "worktree", id: `repo::${dir}` }, { kind: "setup", requested: "run", ...setup }] });
+  const calls = [];
+  const exec = (result) => (cmd, args, opts) => { calls.push([cmd, args[0], opts.cwd]); return result; };
+  assert.equal(installSkippedSetup(receipt({ state: "skipped" }), exec({ status: 0 })), null, "没有 package.json 不装");
+  writeFileSync(join(dir, "package.json"), "{}");
+  assert.equal(installSkippedSetup(receipt({ state: "running" }), exec({ status: 0 })), null, "Orca 自己在装就不重复");
+  assert.equal(installSkippedSetup(receipt({ requested: "skip", state: "skipped" }), exec({ status: 0 })), null, "本来就要求跳过");
+  assert.equal(installSkippedSetup({ effects: [] }, exec({ status: 0 })), null, "回执没有 setup");
+  assert.deepEqual(calls, []);
+  assert.deepEqual(installSkippedSetup(receipt({ state: "skipped" }), exec({ status: 0 })), { ok: true, path: dir });
+  assert.deepEqual(calls, [["npm", "install", dir]]);
+  assert.deepEqual(installSkippedSetup(receipt({ state: "skipped" }), exec({ status: 1, stderr: "npm error x\nnpm error 断网\n" })), { ok: false, path: dir, why: "npm error 断网" });
+  assert.equal(installSkippedSetup(receipt({ state: "skipped" }), exec({ status: null, error: new Error("ETIMEDOUT") })).why, "ETIMEDOUT");
 });
 
 test("并行名额只算没结算、没被证实退出的 worker；验收与实现分开数", () => {

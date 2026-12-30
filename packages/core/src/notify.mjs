@@ -36,7 +36,8 @@ import { getPublishRow, resolvePublishCopy } from "./publish-flow.mjs";
 import { approvalPath, baseUrl } from "./approval.mjs";
 import { readConfig } from "./config.mjs";
 import { readEnv } from "./env.mjs";
-import { BILIBILI_MANUAL_FOLLOWUP_KINDS, getAccount, getFeishuSettings, getFeishuDelivery, patchFeishuDelivery, postStorageReady, getBinding, getChannelBoundary, getRelayState, inTransaction, withPublishWriteLock, confirmationCardVersions } from "./store.mjs";
+import { getAccount, getFeishuSettings, getFeishuDelivery, getRetiredBilibiliAiFollowup, patchFeishuDelivery, postStorageReady, getBinding, getChannelBoundary, getRelayState, inTransaction, withPublishWriteLock, confirmationCardVersions } from "./store.mjs";
+import { RETIRED_BILIBILI_AI_FOLLOWUP } from "./contract.mjs";
 import { confirmChoice, deletedDrafts, isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopyOfRow, publishBlockers, confirmationBlockers, blockedSentences, missingPlatformSettings, suggestedSchedule, youtubeVisibilityOf } from "./store.mjs";
 import { activePublishVerification } from "./overview.mjs";
 import { aiGeneratedOfWork } from "./plan-rules.mjs";
@@ -109,7 +110,8 @@ function renderEventCard(event, context, options) {
   const { publish } = context;
   if (event.type === "publish.needs_followup" && publish) {
     const { kind } = event.payload ?? {};
-    if (publish.platform === "bilibili" && BILIBILI_MANUAL_FOLLOWUP_KINDS.includes(kind) && !open().prepare(
+    if (publish.platform === "bilibili" && kind === RETIRED_BILIBILI_AI_FOLLOWUP) return null;
+    if (publish.platform === "bilibili" && kind === "add_to_collection" && !open().prepare(
       "SELECT 1 FROM followup WHERE publish_id = ? AND kind = ? AND state = 'open' LIMIT 1",
     ).get(publish.id, kind)) return null;
     context = { ...context, publish: { ...publish, title: resolvePublishCopy(publish.id).title } };
@@ -901,6 +903,17 @@ export async function handleCardEvent({ evt, channel, binding, handlers = {}, lo
     return gate;
   }
 
+  // 已过期的旧按钮只读停用记录，其余操作仍走原来的过期判断。
+  if (gate.code === "expired" && Number.isFinite(gate.parsed.exp) && cmd === "publish.ack" &&
+      gate.parsed.args?.followupKind === RETIRED_BILIBILI_AI_FOLLOWUP && typeof gate.parsed.args.publishId === "string") {
+    const result = getRetiredBilibiliAiFollowup(gate.parsed.args.publishId);
+    if (result) {
+      await updateCard(channel, evt, resultCard("已处理", result.message, { ok: true }), log);
+      return { ok: true, message: result.message, result };
+    }
+  }
+
+  // 旧卡上的已移除操作只刷新卡片，避免修改用户文案。
   const removedAction = gate.ok && isStripLinks(cmd, gate.parsed.args);
   const expired = gate.code === "expired" && Number.isFinite(gate.parsed.exp);
   const tryExpired = expired && VERSIONED_COMMANDS.has(cmd) && gate.parsed.review;

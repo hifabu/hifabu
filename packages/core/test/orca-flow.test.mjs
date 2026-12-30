@@ -495,7 +495,7 @@ function boardIssue(number, state, file = null) {
   const scope = file ? `\n## 涉及\n- 改：\`${file}\`\n` : "";
   return {
     number, title: `工单 ${number}`, updated_at: new Date().toISOString(),
-    body: `## 验收口径\n- [ACC-harness-route-06]\n${scope}`,
+    body: `**对用户的限制**：不新增\n## 验收口径\n- [ACC-harness-route-06]\n${scope}`,
     labels: [{ name: `s:${state}` }],
   };
 }

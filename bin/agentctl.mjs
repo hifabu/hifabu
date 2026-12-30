@@ -252,19 +252,67 @@ async function checkScope(issue, dryRun, options) {
   }
 }
 
-/** 代码样例和隐藏注释不能充当口径或 PR 答案。 */
+/**
+ * 代码样例和隐藏注释不能充当口径或 PR 答案。
+ * 逐行扫一遍，谁先出现谁生效：围栏里的 `<!--` 是文字，注释里的围栏也是文字，`<pre>`、`<code>` 里的内容按代码处理，
+ * 见到标签名就算开始，属性写到下一行也一样。
+ * 围栏可以直接写在列表项后面（`- ~~~`）；缩进退回列表项以外时，没写结尾的围栏也随列表项结束。
+ */
 function markdownProseLines(body) {
-  let fence = null;
-  return (body ?? "").replace(/<!--[\s\S]*?(?:-->|$)/g, "").split(/\r?\n/).filter((line) => {
-    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+  const out = [];
+  let fence = null; // { mark, indent }
+  let until = null; // 正在跨行的注释或 HTML 代码块，值是它的结束标记
+  let inList = 0; // 列表项正文的缩进；0 表示不在列表里
+  let prev = "blank"; // blank | code | text
+  for (const line of (body ?? "").split(/\r?\n/)) {
     if (fence) {
-      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = null;
-      return false;
+      const leftItem = line.trim() && /^ */.exec(line)[0].length < fence.indent;
+      if (!leftItem) {
+        const close = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line.slice(fence.indent));
+        if (close && close[1][0] === fence.mark[0] && close[1].length >= fence.mark.length) fence = null;
+        continue;
+      }
+      fence = null;
     }
-    if (!marker) return true;
-    fence = marker[1];
-    return false;
-  });
+    if (!until) {
+      if (!line.trim()) { prev = "blank"; out.push(line); continue; }
+      const indented = /^(?: {4}| {0,3}\t)/.test(line);
+      const spaces = /^ */.exec(line)[0].length;
+      if (indented && spaces < (inList || 99) && prev !== "text") { prev = "code"; out.push(line); continue; }
+      const base = inList && spaces >= inList ? inList : 0;
+      const open = /^( {0,3}(?:(?:[-*+]|\d{1,9}[.)]) {1,4})*)(`{3,}|~{3,})(.*)$/.exec(line.slice(base));
+      if (open && !(open[2][0] === "`" && open[3].includes("`"))) {
+        fence = { mark: open[2], indent: base + (/\S/.test(open[1]) ? open[1].length : 0) };
+        inList = fence.indent;
+        prev = "blank";
+        continue;
+      }
+      const item = /^ {0,3}(?:[-*+]|\d{1,9}[.)]) {1,4}(?=\S)/.exec(line.slice(base));
+      if (item) inList = base + item[0].length;
+      else if (spaces < inList && prev === "blank") inList = 0;
+      prev = "text";
+    }
+    let rest = line;
+    let kept = "";
+    while (rest) {
+      if (until) {
+        const end = until.exec(rest);
+        if (!end) break;
+        rest = rest.slice(end.index + end[0].length);
+        until = null;
+        continue;
+      }
+      // 行内代码和转义的尖括号是字面文字，跳过；先遇到哪个算哪个。
+      const hit = /\\[\\`<]|(`+)(?!`).*?[^`]\1(?!`)|<!--|<(pre|code|script|style|textarea)(?=[\s>]|$)/i.exec(rest);
+      if (!hit) { kept += rest; break; }
+      const literal = hit[0][0] !== "<";
+      kept += rest.slice(0, hit.index + (literal ? hit[0].length : 0));
+      rest = rest.slice(hit.index + hit[0].length);
+      if (!literal) until = hit[2] ? new RegExp(`</${hit[2]}\\s*>`, "i") : /-->/;
+    }
+    if (kept.trim()) out.push(kept);
+  }
+  return out;
 }
 
 /** headingPattern 的第一组是标题的 #，同级或上级标题结束该节。 */
@@ -517,6 +565,16 @@ function issueDependencies(body) {
   return nums;
 }
 
+/**
+ * 正文「**对用户的限制**：…」写了没有（ACC-harness-orca-33）。写了返回 null，没写返回原因。
+ * 必须顶格（可带列表符号）：缩进的行可能落在列表里的代码块，不去猜。只查有没有写，理由够不够由架构师和验收判断。只管开工前，返工和在途单不查，所以不放进 validateScope。
+ */
+function userLimitsMissing(issue) {
+  const stated = markdownProseLines(issue.body).some((line) =>
+    /^(?:(?:[-*+]|\d{1,9}[.)])(?: {1,4}|\t))?\*{0,2}对用户的限制\*{0,2}\s*[：:]\s*\*{0,2}\s*[^\s*]/.test(line));
+  return stated ? null : "没写对用户的限制：正文顶格加一行「**对用户的限制**：不新增」，或逐项列出并写明平台依据、去掉的具体损害（ACC-harness-orca-33）";
+}
+
 /** 还没完成的 issue 号：open 且不是 s:done。不在 open 列表里的（已关闭）算完成。 */
 function unfinishedIssueNumbers(issues) {
   return new Set((issues ?? []).filter((i) => readState(i).state !== "done").map((i) => i.number));
@@ -529,7 +587,7 @@ function queueSkipReason(issue, unfinished) {
   // 与 ACC-harness-arch-01 同一套检查，不另写一份。
   const scope = validateScope(issue);
   if (!scope.ok) return scope.why;
-  return null;
+  return userLimitsMissing(issue);
 }
 
 /** 排队顺序：prio:high 在前，其余按 issue 号从小到大。 */
@@ -734,6 +792,10 @@ function decide(issue, pulls, { now = Date.now(), unfinished = null } = {}) {
   if (state === "ready" || (state === "changes" && requiresArchitectureChecklist(issue.body))) {
     const scope = validateScope(issue);
     if (!scope.ok) return { actor: "human", action: "补口径", why: scope.why, blocked: true };
+  }
+  if (state === "ready") {
+    const why = userLimitsMissing(issue);
+    if (why) return { actor: "human", action: "补口径", why, blocked: true };
   }
 
   // s:queued 是「口径已写好、排队等循环放行」。放行前的检查与派工同一套（validateScope），
@@ -1072,6 +1134,9 @@ async function guardedClaim(repo, issue, pull, from) {
   return withFlowRecord(issue.number, false, async (record, save) => {
     const { data: currentIssue } = await api(`/repos/${repo.full}/issues/${issue.number}`);
     if (readState(currentIssue).state !== from || readState(currentIssue).hold) return { ok: false, why: "状态已变更" };
+    // 列表和认领之间正文可能被改，按刚读到的再查一次。
+    const limits = from === "ready" ? userLimitsMissing(currentIssue) : null;
+    if (limits) return { ok: false, why: limits };
     const current = pull ? (await api(`/repos/${repo.full}/pulls/${pull.number}`)).data : null;
     if (pull && (current.state !== "open" || current.head?.sha !== pull.head.sha)) return { ok: false, why: "PR 状态或 head 已变更" };
     const comments = current ? await listComments(repo, current.number) : [];
@@ -1344,6 +1409,11 @@ async function cmdClaim(repo, { role, milestone, json, dryRun }) {
         skipped.push({ number: issue.number, title: issue.title, why: scope.why });
         continue;
       }
+      const limits = userLimitsMissing(issue);
+      if (limits) {
+        skipped.push({ number: issue.number, title: issue.title, why: limits });
+        continue;
+      }
 
       if (activeScope.unknown != null) {
         // 已有一个 s:doing 的 issue 没写「涉及」：文件边界未知，只能串行。
@@ -1546,6 +1616,11 @@ async function cmdSet(repo, { issue, to, json, force }) {
   }
   if (from && !canTransition(from, to) && force) {
     process.stderr.write(`⚠ 强制迁移 #${issue}: s:${from} → s:${to}（不在合法迁移表内）\n`);
+  }
+  // 开工前必须写明对用户的限制；--force 只放宽迁移表，不放宽这一条。
+  if (to === "doing" && INITIAL_STATES.includes(from)) {
+    const why = userLimitsMissing(cur.data);
+    if (why) throw new Error(`#${issue} ${why}`);
   }
 
   async function transition(beforeAdd) {
@@ -2914,6 +2989,7 @@ export {
   validateScope,
   issueDependencies,
   planQueueRelease,
+  userLimitsMissing,
   queueOrder,
   decide,
   voidedCommentIds,

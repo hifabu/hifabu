@@ -741,6 +741,12 @@ test("ACC-v2-card-03 纯函数：groupName 为空不带前缀，有值才带", (
   assert.equal(cards.buildXhsCard({ publishId: "p", workTitle: "w", cutTitle: "c", title: "t", at: null, groupName: "旅行号" }).header.title.content, "旅行号 · 小红书，要你单独确认");
 });
 
+test("ACC-limit-01 飞书确认卡忽略不限额度，配置额度用尽时仍显示 0 条", () => {
+  const draft = { publishId: "p", workTitle: "w", cutTitle: "c", title: "t", at: null };
+  assert.doesNotMatch(JSON.stringify(cards.buildXhsCard({ ...draft, quotaLeft: null })), /今天还能发/);
+  assert.match(JSON.stringify(cards.buildXhsCard({ ...draft, quotaLeft: 0 })), /今天还能发 0 条/);
+});
+
 // ---------------------------------------------------------------- 工具函数
 
 test("时间选择器：只校验格式，认本机时区与显式偏移，拒绝不存在的日期", () => {

@@ -678,7 +678,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     try {
       const data = await read;
       if (!stillVisible()) return;
-      state.overQuota = (data.quota ?? []).filter((q) => q.over);
+      state.overQuota = (data.quota ?? []).filter((q) => q.cap != null && q.over);
       // 范围外的行只用来合卡：卡放在最早时间那里，不在眼前这段就不出现。
       state.rows = data.rows;
       const cards = cardsOf(data.rows);

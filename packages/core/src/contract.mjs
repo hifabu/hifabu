@@ -13,7 +13,9 @@ export const VISIBILITIES = ["public", "private", "friends"];
 /** What an adapter may return instead of publishing. `failed` is never a result — it is an error. */
 export const PUBLISH_RESULT_STATES = ["published", "published_limited", "draft_pending", "notify_pending"];
 
-export const FOLLOWUP_KINDS = ["declare_ai_generated", "upload_captions", "add_to_collection", "set_visibility_public"];
+// 只用于识别旧记录和卡片回调，适配器不再返回这个 kind。
+export const RETIRED_BILIBILI_AI_FOLLOWUP = "declare_ai_generated";
+export const FOLLOWUP_KINDS = ["upload_captions", "add_to_collection", "set_visibility_public"];
 export const VERIFIERS = ["collection", "captions", "visibility"];
 
 export class AdapterContractError extends Error {

@@ -17,6 +17,11 @@ const enforceTenMinuteGap = (t) => {
   t.after(() => updateConfig({ plan: { rules: { default: { min_gap_minutes: null } } } }));
 };
 
+const enforceTenItemCap = (t) => {
+  updateConfig({ plan: { rules: { default: { daily_cap: 10 } } } });
+  t.after(() => updateConfig({ plan: { rules: { default: { daily_cap: null } } } }));
+};
+
 const h = createCoreHandlers({ adapters: [{ platform: "tiktok" }, { platform: "bilibili" }], log: () => {} });
 const MIN = 60e3;
 const H = 3600e3;
@@ -41,11 +46,11 @@ const tomorrow = () => {
 const rulesOf = (platform) => planRules(platform);
 const edit = (publishId, at) => h["publish.edit"]({ publishId, at });
 
-test("ACC-user-time-05 默认每日 10 条、强制间隔不限、系统建议错开 10 分钟", () => {
-  assert.deepEqual({ ...DEFAULT_PLAN_RULES }, { daily_cap: 10, min_gap_minutes: 10 });
+test("ACC-limit-01 默认每日不限、强制间隔不限、系统建议错开 10 分钟", () => {
+  assert.deepEqual({ ...DEFAULT_PLAN_RULES }, { daily_cap: null, min_gap_minutes: 10 });
   for (const p of ["tiktok", "bilibili", "xiaohongshu"]) {
     const r = rulesOf(p);
-    assert.equal(r.dailyCap, 10);
+    assert.equal(r.dailyCap, null);
     assert.equal(r.minGapMs, 0);
     assert.equal(planRules(p, undefined, { suggested: true }).minGapMs, 10 * MIN);
   }
@@ -66,6 +71,28 @@ test("ACC-user-time-05 间隔按平台、别名、默认依次读取，显式 0 
   assert.equal(planRules("tiktok-api", config).minGapMinutes, 20);
   rules.platforms.tiktok.min_gap_minutes = "20";
   assert.equal(planRules("tiktok-api", config).minGapMinutes, 10);
+});
+
+test("ACC-limit-01 只拦配置了 3 条上限的平台，第 4 条有原因和建议", (t) => {
+  const now = new Date(2030, 0, 20, 9).getTime();
+  t.mock.timers.enable({ apis: ["Date"], now });
+  updateConfig({ plan: { rules: { platforms: { bilibili: { daily_cap: 3 }, tiktok: { daily_cap: 0 } } } } });
+  t.after(() => updateConfig({ plan: { rules: { platforms: { bilibili: null, tiktok: null } } } }));
+  for (const platform of ["bilibili", "tiktok"]) {
+    const { accountId } = account(platform);
+    const ids = Array.from({ length: 4 }, () => pub(accountId, now + H));
+    for (const id of ids.slice(0, 3)) h["publish.approve"]({ publishId: id });
+    if (platform === "bilibili") {
+      assert.throws(() => h["publish.approve"]({ publishId: ids[3] }), {
+        code: "plan_daily_cap",
+        message: /每日上限 3 条.*最早/,
+        suggestedAt: new Date(2030, 0, 21).getTime(),
+      });
+      assert.equal(store.getPublish(ids[3]).state, "pending_confirm");
+    } else {
+      assert.equal(h["publish.approve"]({ publishId: ids[3] }).approved[0].scheduledAt, now + H);
+    }
+  }
 });
 
 test("ACC-confirm-fb-11：现在发和预约发都忽略待确认稿，确认后才占最小间隔", (t) => {
@@ -150,7 +177,8 @@ test("间隔不足被拒，建议时间满足两条规则", (t) => {
   assert.equal(edit(other, base + 20 * MIN).scheduledAt, base + 20 * MIN);
 });
 
-test("超每日上限被拒，建议时间满足两条规则（且不在已满的那天）", () => {
+test("超每日上限被拒，建议时间满足两条规则（且不在已满的那天）", (t) => {
+  enforceTenItemCap(t);
   const { accountId } = account();
   const day = tomorrow() + 24 * H; // 后天
   const dayStart = new Date(day).setHours(0, 0, 0, 0);
@@ -179,7 +207,8 @@ test("超每日上限被拒，建议时间满足两条规则（且不在已满�
   assert.equal(edit(mine, s).scheduledAt, s);
 });
 
-test("自己不占名额：已满的一天里，把自己挪到同一天合规的位置没问题", () => {
+test("自己不占名额：已满的一天里，把自己挪到同一天合规的位置没问题", (t) => {
+  enforceTenItemCap(t);
   const { accountId } = account();
   const dayStart = tomorrow() + 3 * 24 * H;
   const ids = [];
@@ -209,7 +238,7 @@ test("按平台覆盖：config 里改了就用改后的数，没改的平台仍�
   try {
     assert.equal(rulesOf("bilibili").minGapMs, 60 * MIN);
     assert.equal(rulesOf("bilibili").dailyCap, 2);
-    assert.equal(rulesOf("tiktok").dailyCap, 10);
+    assert.equal(rulesOf("tiktok").dailyCap, null);
     const { accountId } = account("bilibili");
     const base = tomorrow() + 10 * H;
     pub(accountId, base);
@@ -225,7 +254,7 @@ test("按平台覆盖：config 里改了就用改后的数，没改的平台仍�
     updateConfig({ plan: { rules: { platforms: { bilibili: { min_gap_minutes: 0, daily_cap: "x" } } } } });
     assert.equal(rulesOf("bilibili").minGapMs, 0);
     assert.equal(planRules("bilibili", undefined, { suggested: true }).minGapMs, 0);
-    assert.equal(rulesOf("bilibili").dailyCap, 10);
+    assert.equal(rulesOf("bilibili").dailyCap, null);
   } finally {
     updateConfig({ plan: { rules: { platforms: { bilibili: null } } } });
   }

@@ -2215,9 +2215,10 @@ async function cmdPlan() {
     for (const r of data.rows) console.log(`  ${r.label.padEnd(14)}→ ${r.platforms.map((p) => p.name).join("、") || "（还没有接入平台）"}  ${r.rhythm}`);
     console.log("平台规则（每个账号）：");
     for (const r of data.rules) {
+      const cap = r.dailyCap == null ? "每日条数不限" : `每天最多 ${r.dailyCap} 条`;
       const gap = r.minGapMinutes > 0 ? `两条至少隔 ${r.minGapMinutes} 分钟` : "间隔不限";
       const suggestion = r.gapIsDefault ? `，系统排建议时间会错开 ${r.suggestedGapMinutes} 分钟` : "";
-      console.log(`  ${r.name.padEnd(10)}每天最多 ${r.dailyCap} 条，${gap}${suggestion}${r.isDefault ? "（默认值）" : ""}`);
+      console.log(`  ${r.name.padEnd(10)}${cap}，${gap}${suggestion}${r.isDefault ? "（默认值）" : ""}`);
     }
   };
   if (sub === "show" || sub === "set" || sub === "reset") {
@@ -2397,7 +2398,10 @@ async function cmdPublish() {
       // 日历口径（作品页的周 / 月视图同一份数据）：时间、状态、平台、作品·成片。
       for (const r of data.rows) console.log(`${fmtTime(r.at).padEnd(22)}${r.calLabel.padEnd(8)}${r.platform.padEnd(12)}${r.state === "pending_confirm" && r.timeSource === "system" ? "建议时间，还没定  " : ""}${r.title}${r.cutCount > 1 && r.cutTitle ? ` · ${r.cutTitle}` : ""}`);
       if (!data.rows.length) console.log("这段时间没有安排");
-      for (const q of data.quota) console.log(`额度 ${q.day} ${q.platform} ${q.used} / ${q.cap}${q.over ? "  超了" : ""}`);
+      for (const q of data.quota) {
+        const cap = q.cap == null ? "不限" : `${q.used} / ${q.cap}${q.over ? "  超了" : ""}`;
+        console.log(`额度 ${q.day} ${q.platform} ${cap}`);
+      }
     } else if (human) {
       for (const r of data.rows) console.log(`${r.id.padEnd(16)}${r.platform.padEnd(10)}${r.state.padEnd(18)}${String(r.title).slice(0, 30)}`);
       if (!data.rows.length) console.log("还没有发布：hifabu publish <素材> --to <平台>");

@@ -31,7 +31,8 @@ const group = () => store.addGroup({ name: `组 ${++seq}` }).id;
 
 test("ACC-acctname-04：系统账号行只在平台昵称与账号名不同的时候加说明", () => {
   const html = readFileSync(new URL("../../web/public/system.html", import.meta.url), "utf8");
-  const [source] = html.match(/function accountRow\(a,[^\n]+\) \{[\s\S]*?\n  \}/);
+  const source = html.match(/function accountRow\(a\) \{[\s\S]*?\n  \}/)?.[0];
+  assert.ok(source, "找得到系统页的账号行渲染函数");
   const render = new Function("VK", "ui", "esc", "NOTE", "credsMissing", "credsUnknown", "pfBadge", "pfName", "publisherOffline", "OFFLINE_SAY", "statusCell", "accountActions", "accSub", `${source}; return accountRow;`)(
     { loginState: () => ({ key: "ok" }), current: () => ({ id: "g1", name: "测试组" }) }, { login: {}, switchedTo: {} },
     (s) => String(s).replace(/</g, "&lt;").replace(/>/g, "&gt;"), {}, () => false, () => false, () => "", String, () => false, "发布机不在线", () => "", () => "", (h) => h,
@@ -40,6 +41,8 @@ test("ACC-acctname-04：系统账号行只在平台昵称与账号名不同的�
   assert.match(render({ ...account, platform_name: "频道 <官方>" }), /主号.*<div class="sub">平台上叫 频道 &lt;官方&gt;<\/div>/);
   for (const platform_name of [null, "主号"]) assert.doesNotMatch(render({ ...account, platform_name }), /平台上叫|@old/);
   assert.doesNotMatch(render({ ...account, display_name: null }), /@old/);
+  assert.doesNotMatch(render({ ...account, quota: { cap: null, used: 30, left: null } }), /今天还能发|每天最多/);
+  assert.match(render({ ...account, quota: { cap: 3, used: 3, left: 0 } }), /今天还能发 0 条，每天最多 3 条/);
 });
 
 function pub(accountId, scheduledAt) {
@@ -56,12 +59,12 @@ test("今天还能发 = 生效的 daily_cap 减去今天已发和已排；别的
   const tomorrow = noon.getTime() + 24 * 3600e3;
 
   const read = () => handlers["account.list"]({ group: g }).accounts.find((x) => x.id === a.id).quota;
-  assert.deepEqual(read(), { cap: 10, used: 0, left: 10 }, "默认每天最多 10 条");
+  assert.deepEqual(read(), { cap: null, used: 0, left: null }, "默认没有每日上限");
 
   pub(a.id, noon.getTime());
   pub(a.id, noon.getTime() + 3600e3);
   pub(a.id, tomorrow); // 明天的不算今天
-  assert.deepEqual(read(), { cap: 10, used: 2, left: 8 });
+  assert.deepEqual(read(), { cap: null, used: 2, left: null });
 
   const skipped = pub(a.id, noon.getTime() + 2 * 3600e3);
   store.getPublish(skipped);

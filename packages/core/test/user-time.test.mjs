@@ -1196,6 +1196,8 @@ for (const mode of ["整批", "单条"]) {
 
   test(`ACC-user-time-02 ${mode}确认时 seen 里的顺延时间被改成过期、撞规则或已被占用的：都不排期`, (t) => {
     enforceTenMinuteGap(t);
+    updateConfig({ plan: { rules: { default: { daily_cap: 10 } } } });
+    t.after(() => updateConfig({ plan: { rules: { default: { daily_cap: null } } } }));
     const noon = new Date(later(3 * DAY)).setHours(12, 0, 0, 0);
     t.mock.timers.enable({ apis: ["Date"], now: noon });
     const f = fixture(`改标记 ${mode}`, [

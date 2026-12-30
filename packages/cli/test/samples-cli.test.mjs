@@ -34,10 +34,12 @@ after(async () => {
   rmSync(home, { recursive: true, force: true });
 });
 
-test("ACC-sample-done-01: the command line asks only for video channel samples", async () => {
+test("ACC-sample-done-02: the command line asks for no more samples", async () => {
   const { stdout } = await exec(process.execPath, [cli, "samples", "list"]);
-  assert.deepEqual(JSON.parse(stdout).platforms.map(({ platform }) => platform), ["shipinhao"]);
-  for (const platform of ["bilibili", "douyin"]) {
+  const available = JSON.parse(stdout);
+  assert.deepEqual(available.platforms, []);
+  assert.deepEqual(available.done, platforms);
+  for (const platform of platforms) {
     await assert.rejects(exec(process.execPath, [cli, "samples", "capture", `fixture-${platform}`]), (err) => {
       assert.match(err.stdout + err.stderr, /这个平台的样本已经够了，不用再取/);
       return true;

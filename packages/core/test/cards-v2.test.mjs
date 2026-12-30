@@ -6,6 +6,7 @@ import { test, before } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -864,4 +865,160 @@ for (const mode of ["scheduled", "now"]) {
 
 test("ACC-v3-fid-07 没有建议时间：写「还没定时间」", () => {
   assert.equal(cards.formatWhen(null), "还没定时间");
+});
+
+async function agedCardFixture(t, { future = true, duplicate = false } = {}) {
+  const f = fixture();
+  const ch = fakeChannel();
+  const sentAt = f.T0 + NEW_WORK_DELAY_MS + 1e3;
+  if (future) db().prepare("UPDATE publish SET scheduled_at=scheduled_at+?, requested_at=requested_at+? WHERE work_id=?")
+    .run(72 * H, 72 * H, f.workId);
+  store.bindChannel("feishu", OPERATOR);
+  t.after(() => db().exec("DELETE FROM channel_binding; DELETE FROM meta WHERE key LIKE 'feishu.%';"));
+  const send = ch.send;
+  if (duplicate) {
+    ch.send = async (payload) => {
+      const result = await send(payload);
+      if (ch.sent().length === 1) throw Object.assign(new Error("响应丢了"), { deliveryFailure: "unknown" });
+      return result;
+    };
+  }
+  const deliver = (now) => deliverPending({ channel: ch, binding: store.getBinding("feishu"), handlers, now });
+  await deliver(sentAt);
+  if (duplicate) await deliver(sentAt + 2 * H);
+  const now = sentAt + 48 * H;
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const first = ch.sent()[0];
+  const action = cb(first.card, "publish.approve");
+  const clickAction = (value = action, { operator = OPERATOR, messageId = first.messageId } = {}) => handleCardEvent({
+    evt: { action_value: value, operator_id: operator, message_id: messageId },
+    channel: ch, binding: store.getBinding("feishu"), handlers, now,
+  });
+  const pending = () => {
+    assert.equal(stateOf(f.pubs["0:douyin"]), "pending_confirm");
+    assert.equal(db().prepare("SELECT COUNT(*) n FROM run WHERE kind='publish'").get().n, 0);
+  };
+  return { f, ch, action, clickAction, pending, now };
+}
+
+test("ACC-limit-02 / ACC-limit-03 两张确认卡共用操作键，48 小时后点两张也只排一次", async (t) => {
+  const { f, ch, action, clickAction } = await agedCardFixture(t, { duplicate: true });
+  const [first, second] = ch.sent();
+  const secondAction = cb(second.card, "publish.approve");
+  assert.equal(secondAction.key, action.key);
+  assert.equal(action.review.versions.length, PLATFORMS.length);
+  assert.equal(action.review.times.length, PLATFORMS.length);
+  const results = await Promise.all([
+    clickAction(action, { messageId: first.messageId }),
+    clickAction(secondAction, { messageId: second.messageId }),
+  ]);
+  assert.equal(results[0].ok, true, results[0].message);
+  assert.equal(results[1].duplicate, true);
+  assert.equal(db().prepare("SELECT COUNT(*) n FROM command_audit WHERE idempotency_key=?").get(action.key).n, 1);
+  for (const platform of PLATFORMS) {
+    assert.equal(stateOf(f.pubs[`0:${platform}`]), "queued");
+    assert.equal(db().prepare("SELECT COUNT(*) n FROM run WHERE kind='publish' AND target_id=?").get(f.pubs[`0:${platform}`]).n, 1);
+  }
+});
+
+test("ACC-limit-03 过期的现在发和先不发也按同一版卡片执行", async (t) => {
+  for (const cmd of ["publish.approve", "publish.skip"]) {
+    await t.test(cmd === "publish.skip" ? "先不发" : "现在发", async (sub) => {
+      const { f, ch, clickAction } = await agedCardFixture(sub);
+      const action = cards.callbackValues(ch.sent()[0].card).find((value) =>
+        value.cmd === cmd && (cmd === "publish.skip" || value.args.when === "now"));
+      const result = await clickAction(action);
+      assert.equal(result.ok, true, result.message);
+      assert.equal(stateOf(f.pubs["0:douyin"]), cmd === "publish.skip" ? "skipped" : "queued");
+      assert.equal((await clickAction(action)).duplicate, true);
+    });
+  }
+});
+
+test("ACC-limit-03 过期卡片的内容、依据、时间或稿件集合不符只刷新", async (t) => {
+  const cases = [
+    ["文案变了", ({ f }) => store.editPublish({ publishId: f.pubs["0:douyin"], title: "新版标题" })],
+    ["成片换版本", ({ f }) => db().prepare("UPDATE cut_version SET asset_path=? WHERE cut_id=?")
+      .run("/tmp/cards-v2-replacement.mp4", f.cutIds[0])],
+    ["账号资料变了", ({ f }) => db().prepare("UPDATE account SET display_name=? WHERE id=?").run("新名字", f.acc.douyin)],
+    ["旧卡没带版本", ({ action }) => delete action.review],
+    ["缺点击键", ({ action }) => delete action.key],
+    ["缺时间证据", ({ action }) => delete action.review.times],
+    ["缺绑定证据", ({ action }) => delete action.binding],
+    ["时间已经过了", () => {}],
+    ["多了一条稿", ({ f, now }) => {
+      const account = store.addAccount({ groupId: f.groupId, platform: "youtube", handle: "@more" });
+      store.createPublish({ timeSource: "user", workId: f.workId, cutId: f.cutIds[0], accountId: account.id, scheduledAt: now + 72 * H });
+    }],
+    ["少了一条稿", ({ f }) => core.transitionPublish(f.pubs["0:bilibili"], "canceled", { reason: "fixture" })],
+  ];
+  for (const [label, change] of cases) {
+    await t.test(label, async (sub) => {
+      const fixture = await agedCardFixture(sub, { future: label !== "时间已经过了" });
+      change(fixture);
+      const result = await fixture.clickAction();
+      assert.deepEqual(result, { ok: false, code: "expired", message: "卡片已刷新，再点一次" });
+      assert.ok(cb(fixture.ch.updates().at(-1).card, "publish.approve").review);
+      fixture.pending();
+    });
+  }
+});
+
+test("ACC-limit-03 非配对人、换绑或同一人解绑重绑都不能从旧卡执行", async (t) => {
+  const { ch, clickAction, pending } = await agedCardFixture(t);
+  assert.equal((await clickAction(undefined, { operator: "ou_stranger" })).code, "operator");
+  const firstBinding = store.getBinding("feishu");
+  store.unbindChannel("feishu");
+  assert.equal((await clickAction()).code, "unbound");
+  store.bindChannel("feishu", OPERATOR);
+  assert.notEqual(store.getBinding("feishu").id, firstBinding.id);
+  assert.equal((await clickAction()).code, "binding_changed");
+  store.bindChannel("feishu", "ou_new_owner");
+  assert.equal((await clickAction(undefined, { operator: "ou_new_owner" })).code, "binding_changed");
+  assert.equal(ch.updates().length, 0);
+  pending();
+});
+
+test("ACC-limit-03 写锁取得前发生修改，拿到锁后重核并拒绝确认", async (t) => {
+  const { f, clickAction, pending } = await agedCardFixture(t);
+  const writer = new DatabaseSync(core.paths().db);
+  const conn = db();
+  const exec = conn.exec.bind(conn);
+  writer.exec("BEGIN IMMEDIATE");
+  writer.prepare("UPDATE publish SET overrides_json=? WHERE id=?")
+    .run(JSON.stringify({ title: "另一个写入方改的" }), f.pubs["0:douyin"]);
+  let committed = false;
+  conn.exec = (sql) => {
+    if (sql === "BEGIN IMMEDIATE" && !committed) {
+      writer.exec("COMMIT");
+      committed = true;
+    }
+    return exec(sql);
+  };
+  try {
+    assert.equal((await clickAction()).code, "expired");
+    assert.equal(committed, true);
+    pending();
+  } finally {
+    delete conn.exec;
+    writer.close();
+  }
+});
+
+test("ACC-limit-03 版本按钮的审计暂时写不进去，确认结果与幂等键仍一起提交", async (t) => {
+  const { f, action, clickAction } = await agedCardFixture(t);
+  const conn = db();
+  const prepare = conn.prepare.bind(conn);
+  const mock = t.mock.method(conn, "prepare", (sql) => {
+    if (sql.startsWith("INSERT OR IGNORE INTO command_audit")) throw new Error("审计写不进去");
+    return prepare(sql);
+  });
+  try {
+    assert.equal((await clickAction()).ok, true);
+    assert.equal((await clickAction()).duplicate, true);
+    assert.equal(db().prepare("SELECT COUNT(*) n FROM run WHERE kind='publish' AND target_id=?").get(f.pubs["0:douyin"]).n, 1);
+    assert.equal(db().prepare("SELECT COUNT(*) n FROM command_audit WHERE idempotency_key=?").get(action.key).n, 0);
+  } finally {
+    mock.mock.restore();
+  }
 });

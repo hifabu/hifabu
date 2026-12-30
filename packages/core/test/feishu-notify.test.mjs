@@ -1,6 +1,7 @@
 // #311 往飞书发什么：三类开关、不用飞书、发送失败的留痕。通道是注入的假对象，不碰飞书和网络。
 import { test, before, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -216,4 +217,140 @@ test("ACC-xhs-verify-02 飞书只投递仍在等待的扫码事件，每次等�
   for (const { eventId } of [scanned, expired, ended]) {
     assert.equal(db().prepare("SELECT state FROM delivery WHERE event_id=?").get(eventId).state, "skipped");
   }
+});
+
+const MINUTE = 60e3;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+function retryOutbox(failures) {
+  const calls = [];
+  const bound = () => store.getBinding("feishu");
+  let authorized = false;
+  store.bindChannel("feishu", "ou_owner");
+  const ch = {
+    channel: "feishu",
+    async status() { return { bot: { status: authorized ? "ready" : "expired" } }; },
+    async send(payload) {
+      calls.push(payload);
+      const deliveryFailure = failures.shift();
+      if (deliveryFailure) throw Object.assign(new Error(deliveryFailure), { deliveryFailure });
+      return { messageId: `om_${calls.length}` };
+    },
+  };
+  return {
+    calls,
+    authorizationRestored() { authorized = true; },
+    tick: (now) => deliverPending({ channel: ch, binding: bound(), now }),
+  };
+}
+
+test("ACC-limit-02 六次明确失败后继续补发，重开库也按累计次数退避", async () => {
+  const eventId = seedPublish();
+  const startedAt = Date.now();
+  const failures = Array(6).fill("rejected");
+  const outbox = retryOutbox(failures);
+  let at = startedAt;
+  await outbox.tick(at);
+  for (const [i, gap] of [MINUTE, 5 * MINUTE, 30 * MINUTE, 2 * HOUR, 2 * HOUR, 2 * HOUR].entries()) {
+    at += gap;
+    if (i === 2) {
+      const run = `
+        import { deliverPending } from ${JSON.stringify(import.meta.resolve("../src/notify.mjs"))};
+        import { getBinding } from ${JSON.stringify(import.meta.resolve("../src/store.mjs"))};
+        const calls = [];
+        const channel = { channel: "feishu", async send(payload) {
+          calls.push(payload);
+          throw Object.assign(new Error("明确失败"), { deliveryFailure: "rejected" });
+        } };
+        await deliverPending({ channel, binding: getBinding("feishu"), now: ${at - 1} });
+        const beforeDue = calls.length;
+        await deliverPending({ channel, binding: getBinding("feishu"), now: ${at} });
+        console.log(JSON.stringify({ beforeDue, calls }));
+      `;
+      const restarted = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "--eval", run], { encoding: "utf8" }));
+      assert.equal(restarted.beforeDue, 0);
+      outbox.calls.push(...restarted.calls);
+      // The child process consumed the third retry failure instead of the in-process fake.
+      failures.shift();
+    } else {
+      await outbox.tick(at - 1);
+      assert.equal(outbox.calls.length, i + 1);
+      await outbox.tick(at);
+    }
+    assert.equal(outbox.calls.length, i + 2);
+  }
+  assert.deepEqual(new Set(outbox.calls.map((call) => call.idempotencyKey)), new Set([`event:${eventId}`]));
+  assert.deepEqual({ ...db().prepare("SELECT state, attempted FROM delivery WHERE event_id=?").get(eventId) },
+    { state: "sent", attempted: 7 });
+});
+
+test("ACC-limit-02 补发前检查最新状态和文案，已处理和超过七天的通知不补发", async () => {
+  const events = [seedPublish(), seedPublish(), seedPublish()];
+  const now = Date.now();
+  const outbox = retryOutbox(Array(3).fill("rejected"));
+  await outbox.tick(now);
+  const [{ publish_id: done }, { publish_id: changed }] = events.map((id) => db().prepare("SELECT publish_id FROM event WHERE id=?").get(id));
+  core.transitionPublish(done, "queued", { reason: "operator_retry" });
+  db().prepare("UPDATE publish SET error_code='platform_reject', error_message='新失败原因', overrides_json=? WHERE id=?").run(JSON.stringify({ title: "最新标题" }), changed);
+  db().prepare("UPDATE event SET created_at=? WHERE id=?").run(now - 7 * DAY, events[2]);
+  await outbox.tick(now + MINUTE);
+  assert.equal(outbox.calls.length, 4);
+  assert.match(JSON.stringify(outbox.calls.at(-1).card), /最新标题/);
+  assert.equal(db().prepare("SELECT state FROM delivery WHERE event_id=?").get(events[0]).state, "skipped");
+});
+
+test("ACC-limit-02 飞书授权失效时停发，恢复后的第一轮立即补发", async () => {
+  seedPublish();
+  seedPublish();
+  const now = Date.now();
+  const outbox = retryOutbox(["authorization"]);
+  await outbox.tick(now);
+  assert.equal(outbox.calls.length, 1, "本轮剩余通知也暂停");
+  core.close();
+  await outbox.tick(now + 5e3);
+  assert.equal(outbox.calls.length, 1);
+  outbox.authorizationRestored();
+  const result = await outbox.tick(now + 10e3);
+  assert.equal(result.sent, 2, "无需等待首次退避结束");
+  assert.equal(store.getFeishuDelivery().failure, null);
+});
+
+test("ACC-limit-02 一小时内的不明结果沿用原编号，超出后只再补发一次", async () => {
+  const eventId = seedPublish();
+  const now = Date.now();
+  const outbox = retryOutbox(Array(5).fill("unknown"));
+  for (const offset of [0, MINUTE, 6 * MINUTE, 36 * MINUTE]) await outbox.tick(now + offset);
+  assert.deepEqual(outbox.calls.map((call) => call.idempotencyKey), Array(4).fill(`event:${eventId}`));
+  core.close();
+  await outbox.tick(now + 36 * MINUTE + 2 * HOUR);
+  assert.notEqual(outbox.calls[4].idempotencyKey, outbox.calls[0].idempotencyKey);
+  assert.equal(outbox.calls[4].card.elements.find((el) => el.tag === "action").actions[0].value.key,
+    outbox.calls[0].card.elements.find((el) => el.tag === "action").actions[0].value.key);
+  await outbox.tick(now + 2 * DAY);
+  assert.equal(outbox.calls.length, 5);
+  assert.equal(db().prepare("SELECT state FROM delivery WHERE event_id=?").get(eventId).state, "uncertain");
+});
+
+test("ACC-limit-02 旧版本已试满三次的通知会补发，换绑隔离失败及未投递的通知", async () => {
+  const legacy = seedPublish();
+  const now = Date.now();
+  const outbox = retryOutbox([]);
+  db().prepare("INSERT INTO delivery (id, event_id, channel, state, attempted, sent_at) VALUES ('legacy', ?, 'feishu', 'failed', 3, ?)")
+    .run(legacy, now - HOUR);
+  await outbox.tick(now);
+  assert.equal(outbox.calls.length, 1);
+  assert.equal(db().prepare("SELECT attempted FROM delivery WHERE id='legacy'").get().attempted, 4);
+  assert.equal((await outbox.tick(now + MINUTE)).sent, 0);
+
+  const failed = seedPublish();
+  db().prepare("INSERT INTO delivery (id, event_id, channel, state, attempted, sent_at) VALUES ('old-owner', ?, 'feishu', 'failed', 3, ?)")
+    .run(failed, now);
+  seedPublish();
+  store.bindChannel("feishu", "ou_new_owner");
+  seedPublish();
+  await outbox.tick(now + HOUR);
+  assert.deepEqual(outbox.calls.map((call) => call.openId), ["ou_owner", "ou_new_owner"]);
+  store.bindChannel("feishu", "ou_owner");
+  assert.equal((await outbox.tick(now + 2 * HOUR)).sent, 0, "换回旧人也不复活旧投递");
 });

@@ -3181,20 +3181,49 @@ export function seriesFor({ publishId }) {
 
 // ------------------------------------------------------------------ 通道配对
 
-/** One binding per (channel, user); re-binding the same person just refreshes the timestamp. */
+/** Reconnecting the current owner keeps their cards. A different owner starts a new generation. */
 export function bindChannel(channel, externalUserId) {
   const c = requireString(channel, "channel", { max: 32 });
   const uid = requireString(externalUserId, "externalUserId", { max: 200 });
-  const existing = open().prepare("SELECT id FROM channel_binding WHERE channel=? AND external_user_id=?").get(c, uid);
-  if (existing) {
-    open().prepare("UPDATE channel_binding SET paired_at=? WHERE id=?").run(Date.now(), existing.id);
-    return { id: existing.id, existed: true, channel: c, externalUserId: uid };
-  }
-  const id = newId("bind");
-  open()
-    .prepare("INSERT INTO channel_binding (id, channel, external_user_id, paired_at) VALUES (?,?,?,?)")
-    .run(id, c, uid, Date.now());
-  return { id, existed: false, channel: c, externalUserId: uid };
+  return inTransaction(() => {
+    const conn = open();
+    const current = getBinding(c);
+    const existing = conn.prepare("SELECT id FROM channel_binding WHERE channel=? AND external_user_id=?").get(c, uid);
+    const now = Date.now();
+    if (current?.external_user_id === uid) {
+      conn.prepare("UPDATE channel_binding SET paired_at=? WHERE id=?").run(now, current.id);
+      return { id: current.id, existed: true, channel: c, externalUserId: uid };
+    }
+    if (current || getChannelBoundary(c)) recordChannelBoundary(c);
+    const id = newId("bind");
+    // Replace the generation even when switching back to a previously paired owner.
+    conn.prepare("DELETE FROM channel_binding WHERE channel=?").run(c);
+    conn.prepare("INSERT INTO channel_binding (id, channel, external_user_id, paired_at) VALUES (?,?,?,?)").run(id, c, uid, now);
+    return { id, existed: Boolean(existing), channel: c, externalUserId: uid };
+  }, { immediate: true });
+}
+
+const channelBoundaryKey = (channel) => `${channel}.binding_boundary`;
+export function getChannelBoundary(channel) {
+  const saved = readMeta(channelBoundaryKey(channel));
+  if (saved) return saved;
+  // Older builds already recorded explicit disconnects. A legacy database can also
+  // contain multiple owners because previous bindings used to be kept on switch.
+  const conn = open();
+  const disconnect = conn.prepare(
+    "SELECT MAX(rowid) AS seq FROM event WHERE type='channel.disconnected' AND json_extract(payload_json, '$.channel')=?",
+  ).get(channel).seq;
+  const history = conn.prepare("SELECT COUNT(*) AS count, MAX(paired_at) AS latest FROM channel_binding WHERE channel=?").get(channel);
+  const priorOwner = history.count > 1
+    ? conn.prepare("SELECT MAX(rowid) AS seq FROM event WHERE created_at < ?").get(history.latest).seq
+    : null;
+  const seq = Math.max(disconnect ?? 0, priorOwner ?? 0);
+  return seq ? { seq } : null;
+}
+
+function recordChannelBoundary(channel) {
+  const { seq } = open().prepare("SELECT COALESCE(MAX(rowid), 0) AS seq FROM event").get();
+  putMeta(channelBoundaryKey(channel), { seq });
 }
 
 /** Latest binding for a channel, or null. */
@@ -3204,8 +3233,11 @@ export function getBinding(channel) {
 
 /** 断开通道：只删配对（卡片不再发给这个人）；飞书里的机器人不动。 */
 export function unbindChannel(channel) {
-  const res = open().prepare("DELETE FROM channel_binding WHERE channel=?").run(channel);
-  return { channel, removed: Number(res.changes) };
+  return inTransaction(() => {
+    const res = open().prepare("DELETE FROM channel_binding WHERE channel=?").run(channel);
+    if (res.changes) recordChannelBoundary(channel);
+    return { channel, removed: Number(res.changes) };
+  }, { immediate: true });
 }
 
 // ------------------------------------------------------------------ 飞书通知设置与发送状态（#311）
@@ -3481,6 +3513,25 @@ export function slotBlocks(ids, now = Date.now()) {
     if (block) out[id] = { ...block, immediate };
   }
   return out;
+}
+
+/** Complete draft scope and content versions for a confirmation card. Only the digests leave core. */
+export function confirmationCardVersions({ cutId, publishId }) {
+  const rows = open().prepare(
+    `SELECT p.id, p.state, p.skipped_individually, p.mode, p.visibility, p.scheduled_at, p.requested_at,
+            p.time_source, p.overrides_json, p.error_code, p.error_message, p.version_id, p.account_id,
+            c.rev, c.title AS cut_title, w.title AS work_title, w.meta_json AS work_meta,
+            COALESCE(v.asset_path, w.asset_path) AS asset_path, COALESCE(v.asset_sha, w.asset_sha) AS asset_sha,
+            v.meta_json AS version_meta, a.platform, a.handle, a.display_name,
+            a.state AS account_state, a.is_manual, a.group_id, g.name AS group_name, a.removed_at, a.paused_until, a.pause_reason
+       FROM publish p JOIN cut c ON c.id = p.cut_id JOIN work w ON w.id = p.work_id
+       JOIN account a ON a.id = p.account_id LEFT JOIN account_group g ON g.id = a.group_id
+       LEFT JOIN cut_version v ON v.id = p.version_id
+      WHERE ${publishId ? "p.id" : "p.cut_id"} = ?
+        AND p.state IN ('pending_confirm','skipped')
+      ORDER BY p.id`,
+  ).all(publishId ?? cutId);
+  return rows.map((row) => [row.id, createHash("sha256").update(JSON.stringify(row)).digest("hex")]);
 }
 
 const confirmRows = (where, ...params) =>

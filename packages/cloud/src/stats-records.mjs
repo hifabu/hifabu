@@ -1,6 +1,8 @@
 // Server-side field whitelist for stats.push (docs/design/ACCOUNT-DATA-2026-12-05.md §5.2, §5.3).
 // An unknown field rejects the request and names the record, so the publisher can set that one aside.
 
+import { COLLECT_ISSUE_CODES } from "../../core/src/stats-feedback.mjs";
+
 export const metricKeys = Object.freeze([
   "play", "like", "comment", "fav", "share", "fans_delta", "impressions", "ctr", "avg_view_seconds",
   "finish_rate", "exit_2s_rate", "finish_5s_rate",
@@ -90,7 +92,7 @@ const label = text(200);
 const records = {
   accounts: shape({
     platform, accountKey, groupName: label, lastCollectedAt: time,
-    state: oneOf("ok", "auth_expired", "paused"), pausedUntil: time,
+    state: oneOf("ok", "auth_expired", "paused"), pausedUntil: time, collectIssue: oneOf(...COLLECT_ISSUE_CODES),
   }, ["platform", "accountKey", "state"]),
   posts: shape({
     platform, accountKey, externalId, url: webUrl, title: label, publishedAt: time, durationS: count,

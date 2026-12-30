@@ -6,6 +6,7 @@ CREATE TABLE stat_account (
   last_collected_at INTEGER,
   state TEXT NOT NULL CHECK (state IN ('ok', 'auth_expired', 'paused')),
   paused_until INTEGER,
+  collect_issue TEXT,
   device_id TEXT NOT NULL,
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (user_id, account_key)

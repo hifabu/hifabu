@@ -10,16 +10,17 @@
 // 一个作品发三端 = 1 个作品 + 3 条平台发布，这两个数不能互相替代。
 
 import { open, MISSED_WHILE_LOGGED_OUT } from "./index.mjs";
-import { getBinding, getFeishuSettings, getFeishuDelivery, currentGroup, listAccounts, listGroups, deriveStatus, statusState, showWork, publishCoverage, duplicatePublishNotes, postStorageReady, publishedEditStatus, resultUnconfirmed, DROPPABLE_PUBLISH_STATES, suggestedSchedule, timeView } from "./store.mjs";
+import { accountCollectIssue, getBinding, getFeishuSettings, getFeishuDelivery, currentGroup, listAccounts, listGroups, deriveStatus, statusState, showWork, publishCoverage, duplicatePublishNotes, postStorageReady, publishedEditStatus, resultUnconfirmed, DROPPABLE_PUBLISH_STATES, suggestedSchedule, timeView } from "./store.mjs";
 import { copyLabel, copyPlatformOf } from "./plan-rules.mjs";
 import { withBaselines } from "./baseline.mjs";
 import { LOGIN_TRACKED } from "./scheduler.mjs";
 import { view as egressView } from "./egress.mjs";
 import { relayArrivalMessage } from "./events.mjs";
+import { COLLECT_STALE_MS, collectionNote, collectionUnavailable } from "./stats-feedback.mjs";
 
 /** 1 小时内采集算「新鲜」；超过 24 小时仍未采集算「坏掉」。与总览页的 5/8 口径一致。 */
 export const FRESH_AFTER_MS = 3600e3;
-export const STALE_AFTER_MS = 24 * 3600e3;
+export const STALE_AFTER_MS = COLLECT_STALE_MS;
 
 export const COUNT_DEFINITIONS = {
   works: "作品数：在用账号至少有一条平台发布的作品数（一个作品发三端仍然只算 1 个作品）",
@@ -151,13 +152,21 @@ function latestPublish(accountId) {
 }
 
 /**
- * 一个账号的数据新鲜度。只看「最近一次采集」与账号是否还能采：
- *  · expired / banned → bad（采集已经停了，有旧数据也不可信）
- *  · 还没采过         → unknown（新账号，不假装新鲜）
- *  · ≤ 1h / ≤ 24h / 更久 → ok / warn / bad
- * 返回结构是页面与 CLI 共用的同一份，不在前端再判一次。
+ * 已停更的账号和未接采集的平台优先使用统一的采集说明。
+ * 其余账号沿用总览的新鲜度分级：登录失效为 bad，未采过为 unknown，
+ * 最近一小时内为 ok，超过一小时为 warn。
  */
-export function freshnessOf({ state, lastCollectedAt }, now = Date.now()) {
+export function freshnessOf({ state, platform, lastCollectedAt, collectIssue }, now = Date.now()) {
+  const note = collectionNote({ platform, lastCollectedAt, collectIssue }, now);
+  if (note) {
+    return {
+      level: collectionUnavailable(platform) ? "unknown" : "bad",
+      reason: note,
+      lastCollectedAt: lastCollectedAt ?? null,
+      freshAfterMs: FRESH_AFTER_MS,
+      staleAfterMs: STALE_AFTER_MS,
+    };
+  }
   if (state === "expired" || state === "banned") {
     return {
       level: "bad",
@@ -186,21 +195,24 @@ export function freshnessOf({ state, lastCollectedAt }, now = Date.now()) {
       staleAfterMs: STALE_AFTER_MS,
     };
   }
-  if (age <= STALE_AFTER_MS) {
-    return {
-      level: "warn",
-      reason: "超过 1 小时未采集",
-      lastCollectedAt: Number(lastCollectedAt),
-      freshAfterMs: FRESH_AFTER_MS,
-      staleAfterMs: STALE_AFTER_MS,
-    };
-  }
   return {
-    level: "bad",
-    reason: "超过 24 小时未采集",
+    level: "warn",
+    reason: "超过 1 小时未采集",
     lastCollectedAt: Number(lastCollectedAt),
     freshAfterMs: FRESH_AFTER_MS,
     staleAfterMs: STALE_AFTER_MS,
+  };
+}
+
+export function collectionStatus(account, now, lastCollectedAt = account.last_collected_at ?? null) {
+  const collectIssue = accountCollectIssue({ ...account, last_collected_at: lastCollectedAt }, now);
+  const data = { platform: account.platform, lastCollectedAt, collectIssue };
+  return {
+    lastCollectedAt,
+    ...(collectIssue && { collectIssue }),
+    collectionNote: collectionNote(data, now),
+    ...(collectionUnavailable(account.platform) && { collectionSupported: false }),
+    freshness: freshnessOf({ ...data, state: account.state }, now),
   };
 }
 
@@ -217,16 +229,15 @@ export function listAccountViews({ groupId = null, now = Date.now() } = {}) {
     const collection = latestCollection(conn, row.id, posts);
     const publish = latestPublish(row.id);
     const lastCollectedAt = posts ? row.last_collected_at : collection?.captured_at ?? null;
-    const freshness = freshnessOf({ state: row.state, lastCollectedAt }, now);
+    const status = collectionStatus(row, now, lastCollectedAt);
     return {
       ...row,
       groupId: row.group_id ?? null,
       groupName: row.group_id ? (groups.get(row.group_id)?.name ?? null) : null,
-      lastCollectedAt,
+      ...status,
       collection: collection ? { at: collection.captured_at, source: collection.source, status: collection.status } : null,
       lastPublishAt: publish?.at ?? null,
       lastPublish: publish,
-      freshness,
     };
   });
 }

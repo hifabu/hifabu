@@ -13,7 +13,9 @@ const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { createRunner, BACKOFF_MS } = await import("../src/runner.mjs");
 const { dueAccounts, sweepAccountLists } = await import("../src/scheduler.mjs");
 const { AdapterError } = await import("../src/errors.mjs");
-const { getAccount, getCollectBudget, recordAccountHealth, recordListPage, statsPushCollectionDue } = await import("../src/store.mjs");
+const { feedbackRecords, getAccount, getCollectBudget, recordAccountHealth, recordListPage, setEgressHolds, statsPushCollectionDue } = await import("../src/store.mjs");
+const { listAccountViews } = await import("../src/overview.mjs");
+const { feedbackTime } = await import("../src/stats-feedback.mjs");
 const { matchRoute } = await import("../src/routes.mjs");
 const { executeAction } = await import("../src/notify.mjs");
 
@@ -553,4 +555,75 @@ test("ACC-bi-01 新表迁移可重跑，区分缺失与真实零粉丝以及上�
   assert.equal(current.total, 0);
   assert.equal(previous.total, 0);
   assert.equal(previous.message, undefined);
+});
+
+
+for (const [code, issue, reason, risk] of [
+  ["network_unreachable", "network", "网络打不开，会自动再试"],
+  ["flaky_ui", "network", "网络打不开，会自动再试", "net::ERR_NETWORK_CHANGED"],
+  ["auth", "auth_expired", "要重新登录"],
+  ["platform_reject", "verification", "平台要求验证", "bilibili_risk_control"],
+  ["platform_reject", "platform_no_data", "平台暂时没给数据，会自动再试"],
+  ["unknown", "collect_error", "采集出错，我们会查"],
+]) {
+  test(`ACC-collect-robust-04: ${code} → ${issue}`, async () => {
+    const firstSuccess = at;
+    account("demo");
+    recordListPage("demo", [post("sample")], { capturedAt: firstSuccess });
+    const diagnostic = "内部诊断 https://example.test";
+    let error = new AdapterError(code, code === "flaky_ui" ? risk : diagnostic);
+    if (risk === "bilibili_risk_control") error.platformCode = risk;
+    const { handlers, runner, sweep } = setup([adapter("bilibili", "api", async ({ beforePage }) => {
+      assert.equal(await beforePage(), true);
+      if (error) throw error;
+      return empty;
+    })]);
+    at += 23 * HOUR;
+    sweep();
+    assert.equal(await runner.tick(), 1);
+    const status = () => handlers["collect.status"]({}).accounts[0];
+    assert.equal(status().collectionNote, "");
+    assert.equal(status().collectIssue, undefined);
+    at += 2 * HOUR;
+    assert.equal(status().collectIssue, issue);
+    assert.equal(status().collectionNote, `数据停在 ${feedbackTime(firstSuccess)}：${reason}`);
+    assert.equal(listAccountViews({ now: at })[0].collectionNote, status().collectionNote);
+    assert.equal(feedbackRecords({ now: at }).accounts[0].collectIssue, issue);
+    assert.doesNotMatch(status().collectionNote, /内部诊断|example.test/);
+    if (issue === "network") {
+      error = null;
+      assert.equal(await runner.tick(), 1);
+      assert.equal(status().lastCollectedAt, at);
+      assert.equal(status().collectIssue, undefined);
+      assert.equal(status().collectionNote, "");
+    }
+  });
+}
+
+test("ACC-collect-robust-04/05: the first login determines the threshold, and the egress hold discloses no location", async () => {
+  const loginAt = at;
+  for (const [id, platform] of [["demo", "bilibili"], ["unsupported", "shipinhao"]]) {
+    account(id, platform);
+    open().prepare("UPDATE account SET last_ok_at = NULL WHERE id = ?").run(id);
+    recordAccountHealth(id, { state: "ok", last_ok_at: loginAt }, loginAt);
+  }
+  const { handlers, runner, sweep } = setup([adapter("bilibili", "api", async () => empty)]);
+  const status = (id) => handlers["collect.status"]({}).accounts.find(({ accountId }) => accountId === id);
+  at += 23 * HOUR;
+  recordAccountHealth("demo", { state: "ok", last_ok_at: at }, at);
+  assert.equal(status("demo").collectionNote, "");
+  assert.equal(status("unsupported").collectionNote, "视频号还没有接上数据采集");
+  assert.equal(status("unsupported").freshness.level, "unknown");
+  at += HOUR;
+  assert.equal(status("demo").collectionNote, "还没有采到数据：暂时没有新数据");
+  at += HOUR;
+  setEgressHolds({ demo: { lastKnown: { country: "ZZ" } } });
+  assert.equal(status("demo").collectIssue, "egress_changed");
+  assert.equal(status("demo").collectionNote, "还没有采到数据：网络出口的国家变了，先暂停");
+  setEgressHolds({});
+  sweep();
+  assert.equal(await runner.tick(), 1);
+  assert.equal(status("demo").collectionNote, "");
+  assert.equal(status("unsupported").collectIssue, undefined);
+  assert.equal(jobs("list").some(({ lane }) => lane === "unsupported"), false);
 });

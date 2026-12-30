@@ -48,7 +48,7 @@ test("ACC-data-06b: the full version answers stats.feedback from the local libra
   assert.deepEqual(all.accounts.map(({ state, lastCollectedAt }) => [state, lastCollectedAt]), [["auth_expired", now]]);
   const lines = formatFeedback(all).join("\n");
   assert.match(lines, /本机还没有采集逐秒留存/);
-  assert.match(lines, /B 站数据停在 .*（登录过期）/);
+  assert.doesNotMatch(lines, /数据停在/, "今天成功采过，登录过期不代表数据已停更超过 24 小时");
   assert.throws(() => handlers["stats.feedback"]({ sort: "like" }), { code: "invalid_args" });
 });
 
@@ -70,4 +70,9 @@ test("ACC-data-06b: hifabu stats feedback prints the table and --json returns fu
   assert.match(table, /按 play 排的前 1[\s\S]*\| 历史作品 \|/);
   const data = JSON.parse(await run("stats", "feedback", "--group", "示例", "--json"));
   assert.equal(data.episodes[0].posts[0].externalId, "BV1111111111");
+  open().prepare("UPDATE account SET last_collected_at = ? WHERE id = 'acc_demo'").run(Date.now() - 25 * day / 24);
+  store.addAccount({ platform: "shipinhao", handle: "video-demo", groupId: store.listGroups()[0].id });
+  const status = await run("collect", "status", "--group", "示例", "--human");
+  assert.match(status, /数据停在 .*：要重新登录/);
+  assert.match(status, /视频号还没有接上数据采集/);
 });

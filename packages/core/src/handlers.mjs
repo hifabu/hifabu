@@ -2629,14 +2629,14 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       );
       const countRecent = havePosts && conn.prepare("SELECT COUNT(*) AS posts FROM post WHERE account_id=? AND published_at>=? AND gone_at IS NULL");
       const accounts = store.listAccounts({ groupId: scope?.id }).map((account) => {
-        const { id, platform, state, last_collected_at: lastCollectedAt, paused_until, pause_reason } = account;
+        const { id, platform, state, paused_until, pause_reason } = account;
         const run = latestBackfill.get(id, LIST_DEEP);
         const backfill = Object.hasOwn(listPlatforms, platform)
           ? { state: run?.state ?? "pending", posts: countRecent ? countRecent.get(id, now - 90 * DAILY_MS).posts : 0,
             runAfter: run?.state === "queued" ? run.runAfter : null, message: run?.message ?? null }
           : null;
         return {
-          accountId: id, platform, state, lastCollectedAt, backfill,
+          accountId: id, platform, state, ...overview.collectionStatus(account, now), backfill,
           pausedUntil: paused_until > now ? paused_until : null, pauseReason: paused_until > now ? pause_reason : null,
         };
       });
@@ -2702,7 +2702,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       const options = feedbackOptions(args);
       const scope = overview.resolveScope(options.group ?? null);
       // 不指定账号组时看当前组里从 Hifabu 发的期；指定了就连历史作品一起看。
-      const { posts, accounts, works } = store.feedbackRecords({ groupId: scope?.id ?? null, publishedOnly: !options.group, days: options.days });
+      const { posts, accounts, works } = store.feedbackRecords({ groupId: scope?.id ?? null, publishedOnly: !options.group, days: options.days, now: collectNow() });
       return {
         asOf: Date.now(), source: "local",
         ...((options.detail || options.comments) && { notice: "本机还没有采集逐秒留存、流量来源和评论。" }),

@@ -2601,11 +2601,14 @@ async function cmdCollect() {
     if (human) {
       if (!data.accounts.length) console.log("这个账号组还没有账号");
       for (const account of data.accounts) {
-        const { backfill, pausedUntil, pauseReason, lastCollectedAt } = account;
+        const { backfill, pausedUntil, pauseReason, lastCollectedAt, collectionNote } = account;
         console.log(shownAccountById(account));
-        if (lastCollectedAt) console.log(`  最近采集 ${clock(lastCollectedAt)}`);
-        if (account.state === "expired") console.log("  登录过期，重新登录后继续采集");
-        if (pausedUntil) console.log(`  ${pausedUntil === Number.MAX_SAFE_INTEGER ? "等待手动恢复" : `暂停到 ${clock(pausedUntil)}`} · ${pauseReason}`);
+        if (collectionNote) console.log(`  ${collectionNote}`);
+        else {
+          if (lastCollectedAt) console.log(`  最近采集 ${clock(lastCollectedAt)}`);
+          if (account.state === "expired") console.log("  登录过期，重新登录后继续采集");
+          if (pausedUntil) console.log(`  ${pausedUntil === Number.MAX_SAFE_INTEGER ? "等待手动恢复" : `暂停到 ${clock(pausedUntil)}`} · ${pauseReason}`);
+        }
         if (backfill && ["queued", "running"].includes(backfill.state)) console.log(`  过去 90 天已取 ${backfill.posts} 条作品`);
       }
     } else out(data);

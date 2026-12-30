@@ -400,3 +400,44 @@ test("ACC-data-06: cleanup runs once a day", (t) => {
   t.mock.timers.tick(day);
   assert.equal(version(), 2);
 });
+
+
+test("ACC-collect-robust-04: upgrade preserves old accounts and only the assigned publisher can update or clear the issue", { skip: posixKeyFile }, async (t) => {
+  const s = await service(t);
+  const user = s.signIn("demo");
+  const first = s.add(user, "一号", "executor");
+  const second = s.add(user, "二号", "executor");
+  const maker = s.add(user, "制作机", "maker");
+  const initial = s.now() - 25 * hour;
+  const oldRecord = account(main, { lastCollectedAt: initial });
+  await s.push(first, { accounts: [oldRecord] });
+  const oldView = await s.query(maker);
+  s.stats.exec("ALTER TABLE stat_account DROP COLUMN collect_issue");
+  await s.restart();
+  assert.deepEqual(await s.query(maker), oldView, "旧库启动后自动加列，已有查询形状保持一致");
+
+  const report = (device, extra) => s.push(device, { accounts: [{ ...oldRecord, ...extra }] });
+  for (const value of ["https://example.test", "future_code", 42, {}]) {
+    await assert.rejects(report(first, { collectIssue: value }), {
+      status: 400, field: "collectIssue", record: { kind: "accounts", index: 0 },
+    });
+  }
+  await assert.rejects(report(first, { collectIssue: "network", lastCollectedAt: "bad" }), {
+    status: 400, field: "lastCollectedAt",
+  });
+  await report(first, { collectIssue: "network" });
+  const stale = await report(second, { collectIssue: "collect_error" });
+  assert.deepEqual(stale.results.accounts, ["stale"]);
+  assert.equal((await s.query(maker)).accounts[0].collectIssue, "network");
+  await report(first, { lastCollectedAt: s.now() });
+  const recovered = (await s.query(maker)).accounts[0];
+  assert.equal(recovered.lastCollectedAt, s.now());
+  assert.equal(Object.hasOwn(recovered, "collectIssue"), false);
+
+  await report(first, { collectIssue: "auth_expired", state: "auth_expired" });
+  assert.equal((await s.query(maker)).accounts[0].collectIssue, undefined, "接手后只认新负责人");
+  await report(second, { collectIssue: "egress_changed" });
+  assert.equal((await s.query(maker)).accounts[0].collectIssue, "egress_changed");
+  await report(second, {});
+  assert.equal((await s.query(maker)).accounts[0].collectIssue, undefined, "旧发布机省略字段的账号记录照常工作");
+});

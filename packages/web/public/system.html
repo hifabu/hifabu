@@ -804,7 +804,7 @@
     }
     sub += sampleHtml;
     return `<div class="acc-item${sub ? " has-sub" : ""}" data-acc="${esc(a.id)}">` +
-      `<div class="acc-row">${pfBadge(a.platform)}<div class="grow acct"><div class="t">${esc(pfName(a.platform))}${note ? `<span class="sub">${esc(note)}</span>` : ""}</div><div class="acc-who">${who}${switchedNote}${platformName}</div></div>${statusCell(a, st, lg)}${accountActions(a, st, lg)}${more}</div>` +
+      `<div class="acc-row">${pfBadge(a.platform)}<div class="grow acct"><div class="t">${esc(pfName(a.platform))}${note ? `<span class="sub">${esc(note)}</span>` : ""}</div><div class="acc-who">${who}${switchedNote}${platformName}</div>${a.collectionNote ? `<div class="sub">${esc(a.collectionNote)}</div>` : ""}</div>${statusCell(a, st, lg)}${accountActions(a, st, lg)}${more}</div>` +
       `${sub}</div>`;
   }
 

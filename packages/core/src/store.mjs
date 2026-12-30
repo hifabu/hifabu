@@ -26,6 +26,7 @@ import { selectCovers, validCoverTimestamp } from "./cover-selection.mjs";
 import { mp4DurationSeconds } from "../../adapter-tiktok-api/src/mp4.mjs";
 import { readConfig } from "./config.mjs";
 import { XHS_VERIFICATION_TIMEOUT } from "./events.mjs";
+import { COLLECT_STALE_MS, collectionUnavailable } from "./stats-feedback.mjs";
 
 export { checkWorkPlan, COPY_LIMITS, copyFor, copyPlatformOf, copyViolations, effectiveCopy, normaliseCopy, unverifiedCopyPlatforms } from "./plan-rules.mjs";
 
@@ -363,7 +364,7 @@ export function applyAccountConnection({ accountId, credentialRef, displayName: 
               state = 'ok', expires_at = COALESCE(?, expires_at), last_ok_at = ?, last_checked_at = ?
         WHERE id = ? AND removed_at IS NULL RETURNING display_name`,
     )
-    .get(requireString(credentialRef, "credentialRef", { max: 512 }), nickname, nickname, expiresAt, now, now, accountId));
+    .get(requireString(credentialRef, "credentialRef", { max: 512 }), nickname, nickname, expiresAt, now, now, accountId), now, true);
   if (!account) fail(`没有这个账号：${accountId}`);
   return { accountId, state: "ok", displayName: account.display_name };
 }
@@ -490,7 +491,12 @@ export function pauseForPlatformError(accountId, platform, error, source, at = D
   const manual = backendsOf(platform).includes(TIKTOK_API);
   const until = error.pause?.until ?? (manual ? Infinity : at + 3 * 24 * 60 * 60_000);
   const reason = String(error.message || error.detail || "平台要求停止自动操作").slice(0, 500);
-  const paused = pauseAccount(accountId, { until, reason, source, banned: Boolean(error.pause?.banned) });
+  const savePause = () => {
+    const saved = pauseAccount(accountId, { until, reason, source, banned: Boolean(error.pause?.banned) });
+    if (saved) putMeta(`collect.platform_pause:${accountId}`, saved.until);
+    return saved;
+  };
+  const paused = open().isTransaction ? savePause() : inTransaction(savePause, { immediate: true });
   return {
     ...(paused ?? { accountId, until: getAccount(accountId, { includeRemoved: true })?.paused_until, reason, source }),
     code: code || String(httpStatus ?? "risk_control"),
@@ -650,7 +656,7 @@ export function recordAccountCredentialRef(accountId, credentialRef) {
 export function recordAccountHealth(accountId, patch, now = Date.now()) {
   const sets = Object.keys(patch).map((key) => `${key} = ?`).join(", ");
   return withReloginScheduling(accountId, patch.state, now, () =>
-    open().prepare(`UPDATE account SET ${sets} WHERE id = ?`).run(...Object.values(patch), accountId));
+    open().prepare(`UPDATE account SET ${sets} WHERE id = ?`).run(...Object.values(patch), accountId), patch.last_ok_at);
 }
 
 const loginHistoryStartKey = (accountId) => `account.login_history_start:${accountId}`;
@@ -714,11 +720,20 @@ export function expireAccountLogin(accountId, { source, at = Date.now(), publish
   return conn.isTransaction ? expire() : inTransaction(expire, { immediate: true });
 }
 
-function withReloginScheduling(accountId, nextState, now, save) {
+function withReloginScheduling(accountId, nextState, now, save, loginAt = null, explicitLogin = false) {
   if (!["ok", "expiring"].includes(nextState)) return save();
   return inTransaction(() => {
     const account = getAccount(accountId);
     const result = save();
+    if (account && loginAt != null) {
+      const key = `collect.login_at:${accountId}`;
+      const previous = readMeta(key);
+      const reset = readMeta(loginHistoryStartKey(accountId))?.at ?? -1;
+      if (explicitLogin || account.state === "expired" || account.last_ok_at == null || previous == null || previous <= reset) {
+        const firstObserved = account.last_ok_at != null && account.last_ok_at > reset ? account.last_ok_at : loginAt;
+        putMeta(key, explicitLogin || account.state === "expired" ? loginAt : firstObserved);
+      }
+    }
     if (account?.state === "expired") rescheduleAfterRelogin(account, now);
     return result;
   });
@@ -2757,6 +2772,40 @@ export function listStats({ range = "all", publishId = null, groupId = null } = 
   }));
 }
 
+/** The publisher decides whether a never-collected account has waited long enough. */
+export function accountCollectIssue(account, now = Date.now()) {
+  const { id, platform, state, last_collected_at: collectedAt, last_ok_at: lastOkAt, paused_until: pausedUntil } = account;
+  if (collectionUnavailable(platform) || (collectedAt != null && now - collectedAt <= COLLECT_STALE_MS)) return undefined;
+  const reset = readMeta(loginHistoryStartKey(id));
+  const savedLogin = readMeta(`collect.login_at:${id}`);
+  const loginAt = savedLogin != null && savedLogin > (reset?.at ?? -1) ? savedLogin : !reset?.loggedOut ? lastOkAt : null;
+  const since = collectedAt ?? loginAt;
+  if (since == null || now - since < COLLECT_STALE_MS) return undefined;
+
+  if (state === "expired") return "auth_expired";
+  if (Object.hasOwn(getEgressHolds() ?? {}, id)) return "egress_changed";
+  if (pausedUntil > now && pausedUntil === readMeta(`collect.platform_pause:${id}`)) return "verification";
+
+  const conn = open();
+  const run = conn.prepare(
+    `SELECT id, state, attempts, last_error, heartbeat_at FROM run
+      WHERE lane=? AND kind IN ('list', 'list_head') AND heartbeat_at IS NOT NULL AND state != 'canceled'
+      ORDER BY heartbeat_at DESC, rowid DESC LIMIT 1`,
+  ).get(id);
+  if (run?.last_error && run.heartbeat_at >= Math.max(since, loginAt ?? 0)) {
+    // The runner records failure events under these keys. A later yield or restart
+    // can replace last_error without recording a platform failure.
+    const key = run.state === "failed" ? `run:${run.id}:failed` : `run:${run.id}:collect_retry:${run.attempts}`;
+    const event = conn.prepare("SELECT payload_json FROM event WHERE dedupe_key = ?").get(key);
+    const failure = event ? JSON.parse(event.payload_json) : null;
+    if (failure?.message?.slice(0, 500) !== run.last_error) return "no_recent_data";
+    if (failure.pausedUntil > now && pausedUntil > now) return "verification";
+    if (failure.retryAt != null) return failure.error_code === "platform_reject" ? "platform_no_data" : "network";
+    if (!["auth", "quota"].includes(failure.error_code) && !failure.pausedUntil) return "collect_error";
+  }
+  return "no_recent_data";
+}
+
 /**
  * 本机库里的账号作品，整成 stats.query 的记录形状给 stats.feedback 用（ACC-data-06b）。
  * 账号的 accountKey 用本机账号 id；期就是作品，`works` 记它的标题，供历史作品按标题对回。
@@ -2767,9 +2816,10 @@ export function feedbackRecords({ groupId = null, publishedOnly = false, days = 
   const groups = new Map(listGroups().map(({ id, name }) => [id, name]));
   const accounts = listAccounts({ groupId }).map((a) => {
     const state = a.state === "expired" ? "auth_expired" : a.paused_until > now ? "paused" : "ok";
+    const collectIssue = accountCollectIssue(a, now);
     return {
       platform: a.platform, accountKey: a.id, groupName: groups.get(a.group_id), lastCollectedAt: a.last_collected_at ?? undefined,
-      state, ...(state === "paused" && { pausedUntil: a.paused_until }),
+      state, ...(collectIssue && { collectIssue }), ...(state === "paused" && { pausedUntil: a.paused_until }),
     };
   });
   const rows = conn.prepare(
@@ -2814,7 +2864,7 @@ export function statsPushAccounts(now = Date.now()) {
   // TikTok risk pauses also set is_manual. Keep the sign-in registered until the pause ends.
   return open().prepare(
     `SELECT a.id, a.platform, a.handle, uid.value AS platform_uid, g.name AS group_name,
-            a.last_collected_at, a.state, a.paused_until
+            a.last_collected_at, a.last_ok_at, a.state, a.paused_until
        FROM account a
        LEFT JOIN account_group g ON g.id = a.group_id
        LEFT JOIN meta uid ON uid.key = 'acct_uid:' || a.id

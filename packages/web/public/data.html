@@ -153,7 +153,7 @@
   ];
   const MAX_COLS = 7;
   // 离线服务不加载适配器，collect.status 的 backfill 都是 null。
-  const LIST_PLATFORMS = new Set(["bilibili", "douyin", "xiaohongshu", "youtube"]);
+  const COLLECTING_PLATFORMS = new Set(["bilibili", "douyin", "tiktok", "xiaohongshu", "youtube"]);
   const pad2 = (n) => String(n).padStart(2, "0");
   const localDay = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; };
   const shortDay = (day) => day.slice(5);
@@ -314,10 +314,15 @@
     };
     const out = [];
     for (const a of view.accounts) {
-      if (a.state === "expired") {
-        out.push(note("expired", a, a.lastCollectedAt ? `登录过期，数据停在 ${when(a.lastCollectedAt).text}` : "登录过期，还没取到过数据", toAccount(a, "去登录"), " bad"));
-      }
-      if (a.pausedUntil) {
+      if (a.collectionSupported === false || a.platform === "shipinhao") continue;
+      if (a.collectionNote) {
+        const kind = a.state === "expired" ? "expired" : a.pausedUntil ? "paused" : "collection";
+        const action = a.state === "expired" ? toAccount(a, "去登录")
+          : a.pausedUntil >= Number.MAX_SAFE_INTEGER ? toAccount(a, "查看账号") : "";
+        out.push(note(kind, a, a.collectionNote, action, " bad"));
+      } else if (a.state === "expired") {
+        out.push(note("expired", a, "登录过期，要重新登录", toAccount(a, "去登录"), " bad"));
+      } else if (a.pausedUntil) {
         // 要人手动恢复的暂停没有到点时间（内核用最大整数表示）。
         const manual = a.pausedUntil >= Number.MAX_SAFE_INTEGER;
         out.push(note("paused", a, `${manual ? "暂停中，要手动恢复" : `暂停到 ${when(a.pausedUntil).text}`}：${a.pauseReason ?? ""}`, manual ? toAccount(a, "查看账号") : ""));
@@ -341,7 +346,7 @@
   function haltedFrom(points) {
     if (view.pf === "all") return null;
     const now = Date.now();
-    const halted = view.accounts.filter((a) => a.platform === view.pf && (a.state === "expired" || a.state === "banned" || (a.pausedUntil && a.pausedUntil > now)));
+    const halted = view.accounts.filter((a) => a.platform === view.pf && a.collectionSupported !== false && a.platform !== "shipinhao" && (a.state === "expired" || a.state === "banned" || (a.pausedUntil && a.pausedUntil > now)));
     if (!halted.length) return null;
     const known = daily("play")?.accounts ?? [];
     const last = halted.map((a) => known.find((k) => k.accountId === a.accountId)?.lastDay ?? (a.lastCollectedAt ? localDay(a.lastCollectedAt) : null)).filter(Boolean).sort()[0];
@@ -695,9 +700,12 @@
     const accountPlatforms = view.accounts.map((a) => a.platform);
     const pfs = [...new Set([...every.map((e) => e.platform), ...accountPlatforms])];
     if (view.pf !== "all" && !pfs.includes(view.pf)) view.pf = "all";
-    const collectors = new Set([...LIST_PLATFORMS, ...view.accounts.filter((a) => a.backfill).map((a) => a.platform)]);
+    const collectors = new Set([...COLLECTING_PLATFORMS, ...view.accounts.filter((a) => a.backfill).map((a) => a.platform)]);
     const uncollected = [...new Set(accountPlatforms)].filter((pf) => (view.pf === "all" || view.pf === pf) && !collectors.has(pf));
-    const uncollectedNames = uncollected.map(pfName).join("、").replace(/[A-Za-z]$/, "$& ");
+    const uncollectedNotes = uncollected.map((platform) => {
+      const message = view.accounts.find((account) => account.platform === platform && account.collectionSupported === false)?.collectionNote;
+      return tableNote(`${message || `${pfName(platform).replace(/[A-Za-z]$/, "$& ")}还没有接上数据采集`}，接上后自动出现。`);
+    }).join("");
     const scoped = every.filter((e) => view.pf === "all" || e.platform === view.pf);
     const rows = scoped.filter((e) => e.at >= now - view.days * DAY && (view.hf === "all" || e.fromHifabu));
     const populated = COLS.filter(([key]) => rows.some((e) => valueOf(e, key) != null));
@@ -737,7 +745,7 @@
       (rows.length ? (view.by === "period" ? periodTable(rows, scoped.filter((e) => !e.r && e.at >= now - view.days * DAY).length) : postTable(sorted, cols, withSpark, hiddenNotes))
         : '<div class="panel empty">这段时间还没有作品数据。</div>')
       : '<div class="panel empty">这段时间还没有作品数据。</div>') +
-      tableNote(uncollected.length && `${uncollectedNames}还没有接上数据采集，接上后自动出现。`) +
+      uncollectedNotes +
       (view.post ? drawer(every, now) : "");
     view.anim = false;
 

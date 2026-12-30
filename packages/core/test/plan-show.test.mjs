@@ -2,9 +2,12 @@
 // 只用 fixture，不碰真实账号或平台。
 import { test, before } from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 process.env.HIFABU_HOME = mkdtempSync(join(tmpdir(), "vk-plan-show-"));
 
@@ -14,6 +17,7 @@ const { createCoreHandlers } = await import("../src/handlers.mjs");
 const { COMMANDS, parseArgs } = await import("../src/commands.mjs");
 const { matchRoute } = await import("../src/routes.mjs");
 const { updateConfig } = await import("../src/config.mjs");
+const { startDaemon } = await import("../src/daemon.mjs");
 
 const adapters = ["bilibili", "xiaohongshu", "tiktok"].map((platform) => ({ platform }));
 const h = createCoreHandlers({ adapters, log: () => {} });
@@ -63,7 +67,56 @@ test("ACC-v2-sys-08：没改过就是默认方案，列出组里已接入的平�
   assert.equal(view.rows.length, 1);
   assert.deepEqual(view.rows[0].platforms.map((p) => p.platform).sort(), ["bilibili", "xiaohongshu"]);
   assert.equal(view.rows[0].label, "成片 · 所有语言");
-  assert.ok(view.rules.every((r) => r.isDefault === true && r.dailyCap === 10 && r.minGapMinutes === 0 && r.gapIsDefault && r.suggestedGapMinutes === 10));
+  assert.ok(view.rules.every((r) => r.isDefault === true && r.dailyCap === null && r.minGapMinutes === 0 && r.gapIsDefault && r.suggestedGapMinutes === 10));
+});
+
+test("ACC-limit-01 同账号 30 条建议保留在同一天，预约和现在发都能确认", (t) => {
+  const now = new Date(2030, 0, 20, 9).getTime();
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const group = setup();
+  const drafts = Array.from({ length: 30 }, (_, i) => {
+    const result = h["plan.apply"]({ group: group.id, cutId: cutOf().id, accounts: ["bilibili"] });
+    const [draft] = result.created;
+    assert.equal(result.created.length, 1);
+    assert.equal(draft.suggestedAt, now + (1 + i * 10) * 60e3);
+    return draft;
+  });
+  for (const [i, draft] of drafts.entries()) {
+    if (i < 29) h["publish.edit"]({ publishId: draft.publishId, at: draft.suggestedAt });
+    const [approved] = h["publish.approve"]({ publishId: draft.publishId, when: i === 29 ? "now" : "scheduled" }).approved;
+    assert.equal(approved.state, "queued");
+    assert.equal(approved.scheduledAt, i === 29 ? now : draft.suggestedAt);
+  }
+  const { quota } = h["publish.list"]({ group: group.id, from: now, to: now + 6 * 3600e3 });
+  assert.deepEqual(quota, [{ day: "2030-01-20", platform: "bilibili", used: 30, cap: null, over: false }]);
+  const deliveredAt = now + 3600e3;
+  const delivery = h["plan.apply"]({
+    group: group.id, cutId: cutOf().id, accounts: ["bilibili"],
+    publishTimes: { bilibili: new Date(deliveredAt).toISOString() },
+  });
+  assert.equal(delivery.created[0].suggestedAt, deliveredAt);
+  const publishId = delivery.created[0].publishId;
+  t.mock.timers.setTime(deliveredAt + 60e3);
+  const [overdue] = h["publish.approve"]({ publishId, when: "scheduled" }).approved;
+  assert.equal(overdue.scheduledAt, deliveredAt + 2 * 60e3);
+});
+
+test("ACC-limit-01 CLI 在同组显示显式上限与不限，JSON 的不限值为 null", async (t) => {
+  const group = setup();
+  updateConfig({ plan: { rules: { platforms: { bilibili: { daily_cap: 10 } } } } });
+  t.after(() => updateConfig({ plan: { rules: { platforms: { bilibili: null } } } }));
+  const daemon = await startDaemon({ handlers: h, offline: true, port: 0 });
+  t.after(() => daemon.close());
+  const vk = fileURLToPath(new URL("../../cli/src/vk-alias.mjs", import.meta.url));
+  const exec = promisify(execFile);
+  const run = async (format) => (await exec(process.execPath, [vk, "plan", "show", "--group", group.id, format])).stdout;
+  const human = await run("--human");
+  assert.match(human, /B站\s+每天最多 10 条/);
+  assert.match(human, /小红书\s+每日条数不限/);
+  const { rules } = JSON.parse(await run("--json"));
+  const read = (platform) => rules.find((r) => r.platform === platform);
+  assert.equal(read("xiaohongshu").dailyCap, null);
+  assert.equal(read("bilibili").capIsDefault, false);
 });
 
 test("ACC-user-time-05 平台规则区分默认不限、显式不限和显式 10 分钟", (t) => {

@@ -743,6 +743,8 @@
       : `<span class="sub">${shown}</span>`;
     const platformName = a.platform_name && a.platform_name !== name
       ? `<div class="sub">平台上叫 ${esc(a.platform_name)}</div>` : "";
+    const quota = Number.isInteger(a.quota?.cap) && Number.isInteger(a.quota?.left)
+      ? `<div class="sub">今天还能发 ${a.quota.left} 条，每天最多 ${a.quota.cap} 条</div>` : "";
     const switchedNote = ui.switchedTo[a.id] ? ` <span class="sub" role="status">${esc(ui.switchedTo[a.id])}</span>` : "";
     const note = [NOTE[a.platform], a.mode === "manual" ? "仅手动跟踪" : ""].filter(Boolean).join("，");
     const menuOpen = ui.menuAcc === a.id;
@@ -804,7 +806,7 @@
     }
     sub += sampleHtml;
     return `<div class="acc-item${sub ? " has-sub" : ""}" data-acc="${esc(a.id)}">` +
-      `<div class="acc-row">${pfBadge(a.platform)}<div class="grow acct"><div class="t">${esc(pfName(a.platform))}${note ? `<span class="sub">${esc(note)}</span>` : ""}</div><div class="acc-who">${who}${switchedNote}${platformName}</div>${a.collectionNote ? `<div class="sub">${esc(a.collectionNote)}</div>` : ""}</div>${statusCell(a, st, lg)}${accountActions(a, st, lg)}${more}</div>` +
+      `<div class="acc-row">${pfBadge(a.platform)}<div class="grow acct"><div class="t">${esc(pfName(a.platform))}${note ? `<span class="sub">${esc(note)}</span>` : ""}</div><div class="acc-who">${who}${switchedNote}${platformName}</div>${quota}${a.collectionNote ? `<div class="sub">${esc(a.collectionNote)}</div>` : ""}</div>${statusCell(a, st, lg)}${accountActions(a, st, lg)}${more}</div>` +
       `${sub}</div>`;
   }
 
@@ -967,7 +969,7 @@
   function rulesBlock() {
     const rules = ui.plan?.rules ?? [];
     const rows = rules.length
-      ? `<dt>每天最多</dt><dd>${ruleLines(rules, "dailyCap", "capIsDefault", (n) => `每个账号 ${n} 条`)}</dd><dt>间隔</dt><dd>${ruleLines(rules, "minGapMinutes", "gapIsDefault", (n, r) => {
+      ? `<dt>每天最多</dt><dd>${ruleLines(rules, "dailyCap", "capIsDefault", (n) => n == null ? "不限" : `每个账号 ${n} 条`)}</dd><dt>间隔</dt><dd>${ruleLines(rules, "minGapMinutes", "gapIsDefault", (n, r) => {
         if (n > 0) return `同一个账号两条之间至少隔 ${n} 分钟`;
         return r.gapIsDefault ? `不限（系统排建议时间会错开 ${r.suggestedGapMinutes} 分钟）` : "不限";
       })}</dd>`

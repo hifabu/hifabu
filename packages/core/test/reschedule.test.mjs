@@ -20,6 +20,10 @@ const { formatDeliveryReschedule } = await import("../src/maker-handlers.mjs");
 const { findCommand, parseArgs } = await import("../src/commands.mjs");
 const { createDispatcher } = await import("../src/daemon.mjs");
 const { updateConfig } = await import("../src/config.mjs");
+const enforceTenItemCap = (t) => {
+  updateConfig({ plan: { rules: { default: { daily_cap: 10 } } } });
+  t.after(() => updateConfig({ plan: { rules: { default: { daily_cap: null } } } }));
+};
 const enforceTenMinuteGap = (t) => {
   updateConfig({ plan: { rules: { default: { min_gap_minutes: 10 } } } });
   t.after(() => updateConfig({ plan: { rules: { default: { min_gap_minutes: null } } } }));
@@ -684,7 +688,7 @@ test("ACC-reschedule-03：改期后重新登录触发补排，只补错过的稿
 });
 
 // ------------------------------------------------------------------ ACC-reschedule-04
-// 每日默认 10 条。需要间隔的用例显式设为 10 分钟。2027-01-04 是周一。
+// 需要每日上限或间隔的用例显式配置规则。2027-01-04 是周一。
 
 const MON = (hh, mi = 0) => wall(2027, 1, 4, hh, mi);
 const TUE = (hh, mi = 0) => wall(2027, 1, 5, hh, mi);
@@ -714,7 +718,15 @@ function suggestion(ids, targets, now = NOW) {
   return { err, at: err.suggestion ? ids.map((id) => clock(err.suggestion.find((s) => s.publishId === id).to)) : null };
 }
 
+test("ACC-limit-01 默认不限，日历可把第 31 条改到同一天", () => {
+  const f = lone();
+  for (let i = 0; i < 30; i++) occupy(f.g, "bilibili", MON(9, i));
+  assert.equal(run(moveTo([[f.ids[0], MON(20)]]), { now: NOW }).saved, true);
+  assert.equal(row(f.ids[0]).scheduled_at, MON(20));
+});
+
 test("ACC-reschedule-04：当天已满 → 次日同一钟点；次日被占再按间隔往后", (t) => {
+  enforceTenItemCap(t);
   enforceTenMinuteGap(t);
   const f = lone();
   fill(f.g, "bilibili", 4);
@@ -738,13 +750,15 @@ test("ACC-reschedule-04：当天没满只撞间隔 → 前后最近；一样近�
   assert.deepEqual(suggestion(tie.ids, [MON(20)]).at, ["2027-01-04 20:10"]);
 });
 
-test("ACC-reschedule-04：一组里只有一条当天已满 → 整组都挪到周二同一钟点", () => {
+test("ACC-reschedule-04：一组里只有一条当天已满 → 整组都挪到周二同一钟点", (t) => {
+  enforceTenItemCap(t);
   const f = lone(["bilibili", "douyin"]);
   fill(f.g, "bilibili", 4);
   assert.deepEqual(suggestion(f.ids, [MON(20), MON(21, 30)]).at, ["2027-01-05 20:00", "2027-01-05 21:30"]);
 });
 
 test("ACC-reschedule-04：间隔和每日上限同时违反，按每日上限处理", (t) => {
+  enforceTenItemCap(t);
   enforceTenMinuteGap(t);
   const f = lone();
   fill(f.g, "bilibili", 4);
@@ -755,6 +769,7 @@ test("ACC-reschedule-04：间隔和每日上限同时违反，按每日上限处
 });
 
 test("ACC-reschedule-04：这个日期组合里往后找不到 → 看下一个组合，不跨到零点", (t) => {
+  enforceTenItemCap(t);
   enforceTenMinuteGap(t);
   const f = lone();
   fill(f.g, "bilibili", 4);
@@ -762,7 +777,8 @@ test("ACC-reschedule-04：这个日期组合里往后找不到 → 看下一个�
   assert.deepEqual(suggestion(f.ids, [MON(23, 55)]).at, ["2027-01-06 23:55"]);
 });
 
-test("ACC-reschedule-04：搜索跨夏令时仍保留钟点，跳过没有这个钟点的那天", () => inZone("America/Los_Angeles", () => {
+test("ACC-reschedule-04：搜索跨夏令时仍保留钟点，跳过没有这个钟点的那天", (t) => inZone("America/Los_Angeles", () => {
+  enforceTenItemCap(t);
   const g = newGroup();
   const work = newWork();
   const [a, b] = ["bilibili", "douyin"].map((p, i) => draft(g, work, p, wall(2027, 3, 1, 12 + i), { approve: false }));
@@ -788,7 +804,8 @@ test("ACC-reschedule-04：先排除移动稿原来的时段；批内间隔也要
   assert.match(out.err.message, /没有整组都能用的时间/);
 });
 
-test("ACC-reschedule-04：批内一起超过每日上限也拒绝", () => {
+test("ACC-reschedule-04：批内一起超过每日上限也拒绝", (t) => {
+  enforceTenItemCap(t);
   const g = newGroup();
   const work = newWork(["一", "二"]);
   const pair = [0, 1].map((cut) => draft(g, work, "bilibili", wall(2027, 1, 2, 12 + cut), { cut, approve: false }));
@@ -798,7 +815,8 @@ test("ACC-reschedule-04：批内一起超过每日上限也拒绝", () => {
   assert.deepEqual(out.at, ["2027-01-05 20:00", "2027-01-05 21:00"]);
 });
 
-test("ACC-reschedule-04：14 天都排满就不给建议", () => {
+test("ACC-reschedule-04：14 天都排满就不给建议", (t) => {
+  enforceTenItemCap(t);
   const f = lone();
   for (let day = 4; day <= 18; day++) fill(f.g, "bilibili", day);
   assert.equal(suggestion(f.ids, [MON(20)]).at, null);
@@ -831,6 +849,7 @@ test("ACC-reschedule-04：当天只剩不到一秒、之后 14 天已满，仍�
 });
 
 test("ACC-reschedule-04：建议不自动保存；接受时用新编号重新校验", (t) => {
+  enforceTenItemCap(t);
   enforceTenMinuteGap(t);
   const f = lone();
   fill(f.g, "bilibili", 4);
@@ -976,6 +995,7 @@ test("ACC-publish-at-15/16: receipt bounds, blocked states and atomic conflicts"
   const taken = at + 10 * HOUR;
   occupy(g, "bilibili", taken);
   assert.throws(() => write([item(pending, taken + MIN)]), (err) => err.code === "plan_min_gap" && err.suggestion?.length === 1);
+  enforceTenItemCap(t);
   const full = new Date(at + 4 * DAY);
   full.setHours(6, 0, 0, 0);
   for (let i = 0; i < 10; i++) occupy(g, "bilibili", full.getTime() + i * HOUR);

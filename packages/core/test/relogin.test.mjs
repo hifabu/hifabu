@@ -133,3 +133,19 @@ test("ACC-relogin-03 OAuth 授权完成也会重新排期，重复保存登录�
   assert.equal(connect().state, "ok");
   assert.equal(runOf(item.runId).run_after, RELOGIN_AT);
 });
+
+test("ACC-limit-01 重登当天已有 30 条，同一天仍能补发", async (t) => {
+  updateConfig({ plan: { rules: { default: { daily_cap: null } } } });
+  t.after(() => updateConfig({ plan: { rules: { default: { daily_cap: 20 } } } }));
+  const now = new Date(2030, 0, 20, 9).getTime();
+  let clock = now - DAY;
+  t.mock.method(Date, "now", () => clock);
+  const accountId = addAccount();
+  const overdue = approve(accountId, now - 60 * MINUTE);
+  for (let i = 0; i < 30; i++) approve(accountId, now + (60 + i * 15) * MINUTE);
+  store.setAccountState(accountId, "expired");
+  clock = now;
+  await checkAccount([fakeAdapter([])], accountId);
+  assert.equal(store.getPublish(overdue.publishId).scheduled_at, now);
+  assert.equal(runOf(overdue.runId).run_after, now);
+});

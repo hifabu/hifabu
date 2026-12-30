@@ -162,7 +162,7 @@ export function quotaToday(account, now = Date.now()) {
   const from = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
   const to = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
   const used = takenTimes(account.id, "").filter((t) => t >= from && t < to).length;
-  return { cap: dailyCap, used, left: Math.max(0, dailyCap - used) };
+  return { cap: dailyCap, used, left: dailyCap == null ? null : Math.max(0, dailyCap - used) };
 }
 
 /**
@@ -639,8 +639,11 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       : placeRequestedTime(requestedAt, taken, rules, now);
     const { suggestedAt } = placed;
     if (suggestedAt == null) {
-      const gap = rules.minGapMinutes ? `，最小间隔 ${rules.minGapMinutes} 分钟` : "";
-      return { reject: `近期排不进去：${account.platform} 这个账号已排满（每日上限 ${rules.dailyCap} 条${gap}）`, code: "full" };
+      const limits = [
+        rules.dailyCap == null ? null : `每日上限 ${rules.dailyCap} 条`,
+        rules.minGapMinutes ? `最小间隔 ${rules.minGapMinutes} 分钟` : null,
+      ].filter(Boolean).join("，");
+      return { reject: `近期排不进去：${account.platform} 这个账号${rules.dailyCap == null ? "没有可用时间" : "已排满"}${limits ? `（${limits}）` : ""}`, code: "full" };
     }
     return placed;
   }

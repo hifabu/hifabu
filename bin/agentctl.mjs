@@ -261,7 +261,7 @@ function markdownProseLines(body) {
   const out = [];
   let fence = null; // { mark, indent }
   let until = null; // 正在跨行的注释或 HTML 代码块，值是它的结束标记
-  let inList = false;
+  let inList = 0; // 列表项正文的缩进；0 表示不在列表里
   let prev = "blank"; // blank | code | text
   for (const line of (body ?? "").split(/\r?\n/)) {
     if (fence) {
@@ -276,14 +276,19 @@ function markdownProseLines(body) {
     if (!until) {
       if (!line.trim()) { prev = "blank"; out.push(line); continue; }
       const indented = /^(?: {4}| {0,3}\t)/.test(line);
-      if (indented && !inList && prev !== "text") { prev = "code"; out.push(line); continue; }
-      const open = /^( {0,3}(?:(?:[-*+]|\d{1,9}[.)]) {1,4})*)(`{3,}|~{3,})(.*)$/.exec(line);
+      const spaces = /^ */.exec(line)[0].length;
+      if (indented && spaces < (inList || 99) && prev !== "text") { prev = "code"; out.push(line); continue; }
+      const base = inList && spaces >= inList ? inList : 0;
+      const open = /^( {0,3}(?:(?:[-*+]|\d{1,9}[.)]) {1,4})*)(`{3,}|~{3,})(.*)$/.exec(line.slice(base));
       if (open && !(open[2][0] === "`" && open[3].includes("`"))) {
-        fence = { mark: open[2], indent: /\S/.test(open[1]) ? open[1].length : 0 };
+        fence = { mark: open[2], indent: base + (/\S/.test(open[1]) ? open[1].length : 0) };
+        inList = fence.indent;
         prev = "blank";
         continue;
       }
-      if (!indented) inList = /^ {0,3}(?:[-*+]|\d{1,9}[.)])\s/.test(line) || (inList && /^ /.test(line));
+      const item = /^ {0,3}(?:[-*+]|\d{1,9}[.)]) {1,4}(?=\S)/.exec(line.slice(base));
+      if (item) inList = base + item[0].length;
+      else if (spaces < inList && prev === "blank") inList = 0;
       prev = "text";
     }
     let rest = line;
@@ -561,12 +566,12 @@ function issueDependencies(body) {
 
 /**
  * 正文「**对用户的限制**：…」写了没有（ACC-harness-orca-33）。写了返回 null，没写返回原因。
- * 缩进四格或 Tab 是代码块，不算。只查有没有写，理由够不够由架构师和验收判断。只管开工前，返工和在途单不查，所以不放进 validateScope。
+ * 必须顶格（可带列表符号）：缩进的行可能落在列表里的代码块，不去猜。只查有没有写，理由够不够由架构师和验收判断。只管开工前，返工和在途单不查，所以不放进 validateScope。
  */
 function userLimitsMissing(issue) {
   const stated = markdownProseLines(issue.body).some((line) =>
-    /^ {0,3}(?:[-*+] {1,3})?\*{0,2}对用户的限制\*{0,2}\s*[：:]\s*\*{0,2}\s*[^\s*]/.test(line));
-  return stated ? null : "没写对用户的限制：正文加一行「**对用户的限制**：不新增」，或逐项列出并写明平台依据、去掉的具体损害（ACC-harness-orca-33）";
+    /^(?:[-*+] {1,3})?\*{0,2}对用户的限制\*{0,2}\s*[：:]\s*\*{0,2}\s*[^\s*]/.test(line));
+  return stated ? null : "没写对用户的限制：正文顶格加一行「**对用户的限制**：不新增」，或逐项列出并写明平台依据、去掉的具体损害（ACC-harness-orca-33）";
 }
 
 /** 还没完成的 issue 号：open 且不是 s:done。不在 open 列表里的（已关闭）算完成。 */

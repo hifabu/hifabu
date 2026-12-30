@@ -9,7 +9,6 @@ const schema = readFileSync(new URL("./feedback.sql", import.meta.url), "utf8");
 const applicationId = 0x48494642;
 const schemaVersion = 3;
 const dayMs = 86_400_000;
-const burstWindowMs = 10 * 60_000;
 const afterCompletionMs = 90 * dayMs;
 const identifier = /^[A-Za-z0-9_-]{1,128}$/;
 const policyIdentifier = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$/;
@@ -28,10 +27,7 @@ const nextStatuses = {
 };
 
 export const feedbackQuotas = Object.freeze({
-  burstCount: 3,
-  accountDailyCount: 10,
-  openCount: 20,
-  totalDailyCount: 200,
+  totalDailyCount: 200, // 全站防刷；每个账号不限条数
   textChars: 4000,
   imageCount: 3,
   imageBytes: 4 * 1024 ** 2,
@@ -151,16 +147,10 @@ export function openFeedbackStore(dataDir, {
     const listOwn = db.prepare(`SELECT * FROM feedback WHERE user_id = ? AND withdrawn_at IS NULL ${listOrder}`);
     const listAll = db.prepare(`SELECT * FROM feedback WHERE withdrawn_at IS NULL ${listOrder}`);
     const byRequest = db.prepare("SELECT * FROM feedback WHERE user_id = ? AND client_id = ?");
-    const accountRecent = db.prepare("SELECT count(*) AS n, min(submitted_at) AS first FROM feedback_usage WHERE user_id = ? AND submitted_at > ?");
-    const accountDaily = db.prepare("SELECT count(*) AS n FROM feedback_usage WHERE user_id = ? AND submitted_at >= ? AND submitted_at < ?");
     const totalDaily = db.prepare("SELECT submissions FROM feedback_daily_usage WHERE utc_day_start = ?");
     const countSubmission = db.prepare(`
       INSERT INTO feedback_daily_usage (utc_day_start, submissions) VALUES (?, 1)
       ON CONFLICT (utc_day_start) DO UPDATE SET submissions = submissions + 1
-    `);
-    const accountOpen = db.prepare(`
-      SELECT count(*) AS n FROM feedback WHERE user_id = ? AND withdrawn_at IS NULL
-        AND status NOT IN ('released', 'declined') AND expires_at > ?
     `);
     const insert = db.prepare(`
       INSERT INTO feedback (id, user_id, client_id, request_hash, body, environment_json, policy_version, expected_images, submitted_at, expires_at)
@@ -557,16 +547,9 @@ export function openFeedbackStore(dataDir, {
             return { id: old.id, ...(expectedImages > 0 && { images: imageSlots(old.id, expectedImages, 0) }) };
           }
           const dayStart = utcDayStart(now);
-          const dayEnd = dayStart + dayMs;
-          const recent = accountRecent.get(userId, now - burstWindowMs);
-          if (recent.n >= limits.burstCount) {
-            reject("feedback_rate_limited", { retryAt: recent.first === null ? null : recent.first + burstWindowMs });
+          if ((totalDaily.get(dayStart)?.submissions ?? 0) >= limits.totalDailyCount) {
+            reject("feedback_rate_limited", { retryAt: dayStart + dayMs });
           }
-          if (accountDaily.get(userId, dayStart, dayEnd).n >= limits.accountDailyCount ||
-              (totalDaily.get(dayStart)?.submissions ?? 0) >= limits.totalDailyCount) {
-            reject("feedback_rate_limited", { retryAt: dayEnd });
-          }
-          if (accountOpen.get(userId, now).n >= limits.openCount) reject("feedback_full");
           const { id } = allocateNumber.get();
           insert.run(id, userId, clientId, requestHash, body, environmentJson, policyVersion, expectedImages, now, oneYearAfter(now));
           usage.run(id, userId, now);
@@ -825,7 +808,7 @@ export function openFeedbackStore(dataDir, {
           const now = clock();
           for (const row of expired.all(now)) hide(row, now, "expired");
           const dayStart = utcDayStart(now);
-          pruneUsage.run(Math.min(now - burstWindowMs, dayStart));
+          pruneUsage.run(dayStart);
           pruneDaily.run(dayStart);
           expireReservations.run(now);
         });

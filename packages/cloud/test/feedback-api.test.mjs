@@ -35,7 +35,7 @@ async function service(t, initialVersion = feedbackPolicyVersion, quotas = {}) {
   const listener = createServer();
   const origin = await listen(listener);
   const options = { origin, dataDir: directory, google: google.config, ownerEmail: "owner@example.test", clock,
-    feedbackQuotas: { burstCount: 200, accountDailyCount: 200, openCount: 200, ...quotas } };
+    feedbackQuotas: quotas };
   let server = createCloudServer({ ...options, feedbackPolicyVersion: initialVersion });
   listener.on("request", (req, res) => server.emit("request", req, res));
   const store = openControlStore(join(directory, "control.db"), { clock });
@@ -718,7 +718,7 @@ test("ACC-userfb-image-01 独立上传、并发补传、CLI 二进制输出及�
 });
 
 test("ACC-userfb-image-01 纯图首次成功时才答复，文字与旧轮次截图各自补齐", async (t) => {
-  const s = await service(t, feedbackPolicyVersion, { accountDailyCount: 1 });
+  const s = await service(t, feedbackPolicyVersion, { totalDailyCount: 1 });
   const { id } = await s.call("feedback.submit", { ...draft("demo-submission"), expectedImages: 1 });
   const first = await s.ask(id, 1);
   const reply = { ...draft("demo-reply"), id, round: first.round, revision: first.revision, body: "", expectedImages: 1 };

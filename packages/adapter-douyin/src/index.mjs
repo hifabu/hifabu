@@ -82,6 +82,9 @@ export function workFromList(bodies, title, clickedAt) {
 const SIGNED_OUT_TEXT = /未登录|请先登录|登录(?:已)?(?:过期|失效)/;
 const LIST_METRICS = { play: "play_count", like: "digg_count", comment: "comment_count", share: "share_count", fav: "collect_count", forward: "forward_count" };
 
+/** 业务码非零又没有文字时，页面可能稍后才显示扫码登录，最多再看这么久。 */
+const REJECT_SETTLE_MS = 10e3;
+
 /** 作品管理页自己请求回来的一页。响应里没有的字段不写。 */
 export function parseWorkPage(body) {
   const code = body?.status_code;
@@ -92,6 +95,9 @@ export function parseWorkPage(body) {
     const error = new AdapterError("platform_reject", `抖音作品列表返回错误码 ${Number(code)}，本次采集已停止`);
     error.platformCode = `douyin_work_list_${Number(code)}`;
     error.quiet = true;
+    if (![body.status_msg, body.message, body.msg].some((text) => typeof text === "string" && text.trim())) {
+      error.settleMs = REJECT_SETTLE_MS;
+    }
     return { posts: [], error };
   }
   if (code !== 0 || !Array.isArray(body.aweme_list)) return null;

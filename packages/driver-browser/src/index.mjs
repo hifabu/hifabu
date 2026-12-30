@@ -2125,11 +2125,14 @@ export async function openProbeBrowser({ startBy = performance.now() + 8000, clo
           return target.send(method, params, remaining(until));
         };
         let stream;
+        let loading = false;
         try {
           const { frameTree } = await send("Page.getFrameTree");
+          loading = true;
           const { resource } = await send("Network.loadNetworkResource", {
             frameId: frameTree.frame.id, url, options: { disableCache: true, includeCredentials: false },
           });
+          loading = false;
           stream = resource.stream;
           if (!resource.success || !(resource.httpStatusCode >= 200 && resource.httpStatusCode < 300) || !stream) {
             throw new Error(`回显请求失败（${resource.netErrorName ?? resource.httpStatusCode ?? "无有效响应"}）`);
@@ -2151,7 +2154,9 @@ export async function openProbeBrowser({ startBy = performance.now() + 8000, clo
           throw err;
         } finally {
           signal.removeEventListener("abort", cancel);
-          if (performance.now() >= until - 1) cancel();
+          // Timers can fire a few milliseconds early, so an unanswered load must be
+          // cancelled by its state, not by comparing the clock with the deadline.
+          if (loading || performance.now() >= until - 1) cancel();
           else if (stream) void target.send("IO.close", { handle: stream }, 500).catch(() => {});
         }
       },

@@ -286,7 +286,7 @@ async function sendTestCard(binding) {
       {
         tag: "action",
         actions: [
-          { tag: "button", text: { tag: "plain_text", content: "点我验证闭环" }, type: "primary", value: { cmd: "stats.works", args: {}, exp: now + 24 * 3600e3, key: `test:${now}` } },
+          { tag: "button", text: { tag: "plain_text", content: "点我验证闭环" }, type: "primary", value: { cmd: "stats.works", args: {}, exp: now + 24 * 3600e3, key: `test:${now}`, binding: binding.id } },
         ],
       },
       { tag: "note", elements: [{ tag: "plain_text", content: "按钮 24 小时内有效 · 重复点击只会执行一次" }] },

@@ -2,9 +2,10 @@
 // 通道只负责把 JSON 发出去、把点击收回来。
 //
 // 两条不可妥协的规则：
-//   · 投递幂等：同一个事件不会发两次卡片（delivery 行 + event_id 唯一）
-//   · 动作幂等：同一张卡点两次只会执行一次（command_audit.idempotency_key 唯一）
+//   · 投递幂等：同一个事件用同一个投递编号，结果一直不明时依口径最多额外补一次
+//   · 动作幂等：同一操作点两次只会执行一次（command_audit.idempotency_key 唯一）
 
+import { isDeepStrictEqual } from "node:util";
 import { open, newId, emit, MISSED_WHILE_LOGGED_OUT } from "./index.mjs";
 import { EVENTS, relayArrivalMessage } from "./events.mjs";
 import { findCommand, findCardView, parseArgs } from "./commands.mjs";
@@ -35,7 +36,7 @@ import { getPublishRow, resolvePublishCopy } from "./publish-flow.mjs";
 import { approvalPath, baseUrl } from "./approval.mjs";
 import { readConfig } from "./config.mjs";
 import { readEnv } from "./env.mjs";
-import { getAccount, getFeishuSettings, getFeishuDelivery, getRetiredBilibiliAiFollowup, patchFeishuDelivery, postStorageReady } from "./store.mjs";
+import { getAccount, getFeishuSettings, getFeishuDelivery, getRetiredBilibiliAiFollowup, patchFeishuDelivery, postStorageReady, getBinding, getChannelBoundary, getRelayState, inTransaction, withPublishWriteLock, confirmationCardVersions } from "./store.mjs";
 import { RETIRED_BILIBILI_AI_FOLLOWUP } from "./contract.mjs";
 import { confirmChoice, deletedDrafts, isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopyOfRow, publishBlockers, confirmationBlockers, blockedSentences, missingPlatformSettings, suggestedSchedule, youtubeVisibilityOf } from "./store.mjs";
 import { activePublishVerification } from "./overview.mjs";
@@ -43,7 +44,43 @@ import { aiGeneratedOfWork } from "./plan-rules.mjs";
 import { timeUnset } from "./time-source.mjs";
 
 const RETRY_AFTER_MS = 60e3;
-const MAX_ATTEMPTS = 3;
+const RETRY_DELAYS_MS = [60e3, 5 * 60e3, 30 * 60e3, 2 * 3600e3];
+const DELIVERY_WINDOW_MS = 7 * CARD_TTL_MS;
+const FEISHU_DEDUP_MS = 3600e3;
+const delivering = new Set();
+const retryDelay = (attempts) => RETRY_DELAYS_MS[Math.min(attempts, RETRY_DELAYS_MS.length - 1)];
+const bindingGeneration = (binding) => binding?.id ?? null;
+const sameBinding = (a, b) => bindingGeneration(a) === bindingGeneration(b) && a?.external_user_id === b?.external_user_id;
+const currentBinding = (channel, binding) => !binding?.id || sameBinding(getBinding(channel), binding);
+const retryPrefix = (channel) => `${channel}.notify_retry:`;
+const authKeyOf = (channel) => `${channel}.notify_auth`;
+
+async function botReady(channel) {
+  try {
+    return (await channel.status?.())?.bot?.status === "ready";
+  } catch {
+    return false;
+  }
+}
+
+function writeCardMeta(conn, key, state) {
+  conn.prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+    .run(key, JSON.stringify(state));
+}
+
+function finishDelivery(conn, key, eventId, channel, state, messageId, now) {
+  inTransaction(() => {
+    markDelivery(conn, eventId, channel, state, messageId, now);
+    conn.prepare("DELETE FROM meta WHERE key = ?").run(key);
+  }, { immediate: true });
+}
+
+function stampCard(card, binding) {
+  if (card && binding?.id) {
+    for (const action of cardActions(card)) action.binding = binding.id;
+  }
+  return card;
+}
 const CARD_EVENT_TYPES = Object.keys(EVENTS).filter((type) => EVENTS[type].card);
 /** 新作品卡片晚发这么久，等同一批平台稿建完（#150；ACC-v2-card-01 要求 1 分钟内）。 */
 export const NEW_WORK_DELAY_MS = 30e3;
@@ -87,89 +124,166 @@ function renderEventCard(event, context, options) {
     ).get(publish.id, kind)) return null;
     context = { ...context, publish: { ...publish, title: resolvePublishCopy(publish.id).title } };
   }
-  const approvalUrl = publish && ["publish.failed", "publish.needs_human"].includes(event.type) ? mobileApprovalUrl(publish.id) : null;
+  const publishIssue = publish && ["publish.failed", "publish.needs_human"].includes(event.type);
+  if (publishIssue) context = { ...context, publish: { ...publish, title: resolvePublishCopy(publish.id).title } };
+  const approvalUrl = publishIssue ? mobileApprovalUrl(publish.id) : null;
   return buildEventCard(event, { ...context, ...options, approvalUrl });
 }
 
-/**
- * Sends cards for events that have no successful delivery yet. Returns what happened so the
- * daemon can log it; failures are retried (with a cap) instead of being dropped.
- */
-export async function deliverPending({ channel, binding, handlers = {}, log = () => {}, now = Date.now(), limit = 20 } = {}) {
+/** Resume the event outbox on each daemon tick. A pending send is persisted before calling Feishu. */
+export async function deliverPending({ channel, binding, handlers = {}, log = () => {}, now: clock = null, limit = 20 } = {}) {
+  const now = clock ?? Date.now();
   if (!binding?.external_user_id) return { sent: 0, skipped: "unbound" };
-  // 「不用飞书」：一张都不发。要你确认的只在网页的「今天」里，没有人确认，一条都不会发（ACC-v3-feishu-04）。
   const settings = getFeishuSettings();
   if (settings.off) return { sent: 0, skipped: "off" };
-  const conn = open();
-  await refreshCollectedCards({ conn, channel, binding, log, now });
-  const rows = conn
-    .prepare(
-      `SELECT e.* FROM event e
-         LEFT JOIN delivery d ON d.event_id = e.id AND d.channel = ?
-        WHERE e.created_at >= ?
-          AND e.type IN (${CARD_EVENT_TYPES.map(() => "?").join(",")})
-          AND (d.id IS NULL OR (d.state = 'failed' AND d.attempted < ? AND (d.sent_at IS NULL OR d.sent_at < ?)))
-        ORDER BY e.created_at ASC LIMIT ?`,
-    )
-    .all(channel.channel, now - 7 * 24 * 3600e3, ...CARD_EVENT_TYPES, MAX_ATTEMPTS, now - RETRY_AFTER_MS, limit);
+  const channelName = channel.channel;
+  if (delivering.has(channelName)) return { sent: 0, skipped: "in_progress" };
+  delivering.add(channelName);
+  try {
+    if (!currentBinding(channelName, binding)) return { sent: 0, skipped: "unbound" };
+    const conn = open();
+    const authKey = authKeyOf(channelName);
+    let auth = jsonOr(conn.prepare("SELECT value FROM meta WHERE key = ?").get(authKey)?.value, null);
+    if (auth && sameBinding(auth, binding)) {
+      const reconnected = binding.paired_at > auth.pairedAt;
+      if (auth.paused !== false && !reconnected && !await botReady(channel)) {
+        return { sent: 0, skipped: "authorization" };
+      }
+      if (!currentBinding(channelName, binding)) return { sent: 0, skipped: "unbound" };
+      if (reconnected || auth.paused !== false) {
+        // 让所有暂停前的投递立即到期，也覆盖分批处理和中途重启。
+        auth = { ...auth, paused: false, pairedAt: binding.paired_at, resumedAt: now };
+        writeCardMeta(conn, authKey, auth);
+      }
+    } else if (auth) {
+      conn.prepare("DELETE FROM meta WHERE key = ?").run(authKey);
+      auth = null;
+    }
+    await refreshCollectedCards({ conn, channel, binding, log, now });
+    return await deliverEvents({ conn, channel, binding, handlers, settings, log, clock, limit, auth });
+  } finally {
+    delivering.delete(channelName);
+  }
+}
+
+async function deliverEvents({ conn, channel, binding, handlers, settings, log, clock, limit, auth }) {
+  const tickAt = clock ?? Date.now();
+  const channelName = channel.channel;
+  const prefix = retryPrefix(channelName);
+  const cutoff = tickAt - DELIVERY_WINDOW_MS;
+  conn.prepare("DELETE FROM meta WHERE key GLOB ? AND json_extract(value, '$.eventAt') < ?").run(`${prefix}*`, cutoff);
+  const rows = conn.prepare(
+    `SELECT e.*, COALESCE(d.attempted, 0) AS attempts, m.value AS retry
+       FROM event e
+       LEFT JOIN delivery d ON d.event_id = e.id AND d.channel = ?
+       LEFT JOIN meta m ON m.key = ? || e.id
+      WHERE e.rowid > ? AND e.created_at >= ?
+        AND e.type IN (${CARD_EVENT_TYPES.map(() => "?").join(",")})
+        AND (e.type <> 'work.awaiting_confirm' OR e.created_at <= ?)
+        AND (d.id IS NULL OR (d.state = 'failed'
+          AND (d.sent_at < ? OR COALESCE(json_extract(m.value, '$.nextAt'),
+            CASE WHEN d.attempted < 3 THEN d.sent_at + ? END, 0) <= ?)))
+      ORDER BY e.created_at ASC LIMIT ?`,
+  ).all(channelName, prefix, getChannelBoundary(channelName)?.seq ?? 0, cutoff,
+    ...CARD_EVENT_TYPES, tickAt - NEW_WORK_DELAY_MS, auth?.resumedAt ?? 0, RETRY_AFTER_MS, tickAt, limit);
 
   let sent = 0;
   for (const raw of rows) {
+    if (!currentBinding(channelName, binding) || getFeishuSettings().off) break;
+    const now = clock ?? Date.now();
+    if (raw.created_at < now - DELIVERY_WINDOW_MS) continue;
     const event = parsePayload(raw);
-    let card;
-    if (event.type === "work.awaiting_confirm") {
-      // 为了等一批平台稿建完，晚一点再发（仍在 ACC-v2-card-01 的 1 分钟内）。
-      if (now - event.created_at < NEW_WORK_DELAY_MS) continue;
-      card = renderArrival(event.payload?.workId, { handlers, now, fromRelay: event.payload?.fromRelay });
-      if (!card) {
-        // 投递时已经没有等确认的了（在别处确认或取消）：不打扰，也别每 5 秒重判一次。
-        markDelivery(conn, event.id, channel.channel, "skipped", null, now);
-        continue;
-      }
-    } else {
-      if (event.type === "publish.verification_waiting" && activePublishVerification(event.publish_id, now)?.id !== event.id) {
-        markDelivery(conn, event.id, channel.channel, "skipped", null, now);
-        continue;
-      }
-      const context = eventCardContext(event, { includeRemoved: true });
-      card = renderEventCard(event, context, { now });
-      if (!card && event.type === "publish.needs_followup") {
-        markDelivery(conn, event.id, channel.channel, "skipped", null, now);
-      }
+    const key = prefix + event.id;
+    const previous = jsonOr(raw.retry, null);
+    if (previous && !sameBinding(previous, binding)) {
+      finishDelivery(conn, key, event.id, channelName, "skipped", null, now);
+      continue;
     }
-    if (!card) continue; // 内部 trace，不该打扰人
-    // 这一类在系统页「通知」里关了：记成已跳过（重新打开后不会把旧的一股脑补发），不发卡片。
-    if (!settings.kinds[cardKindOf(event.type)]) {
-      markDelivery(conn, event.id, channel.channel, "skipped", null, now);
+    // 沿用已有的 final 字段记录是否换过编号，明确失败后仍用新号。
+    const alreadyRotated = previous?.final ?? false;
+    if (alreadyRotated && previous.inFlight) {
+      finishDelivery(conn, key, event.id, channelName, "uncertain", null, now);
+      reportCardFailed("飞书最后一次补发的结果暂时无法确认", { eventType: event.type, now });
+      continue;
+    }
+    const card = settings.kinds[cardKindOf(event.type)] && (event.type === "work.awaiting_confirm"
+      ? renderArrival(event.payload?.workId, { handlers, now, fromRelay: event.payload?.fromRelay, cardKey: event.id })
+      : notificationCard(event, now, { retry: Boolean(previous || raw.attempts) }));
+    if (!card) {
+      finishDelivery(conn, key, event.id, channelName, "skipped", null, now);
       continue;
     }
 
+    const uncertainSince = previous?.uncertainSince;
+    const rotated = alreadyRotated || (uncertainSince != null && now - uncertainSince >= FEISHU_DEDUP_MS);
+    const idempotencyKey = rotated ? `again:${event.id}` : `event:${event.id}`;
+    const state = {
+      id: bindingGeneration(binding), external_user_id: binding.external_user_id, eventAt: event.created_at,
+      nextAt: now + retryDelay(raw.attempts), uncertainSince: uncertainSince ?? now,
+      final: rotated, inFlight: true,
+    };
+    const claimed = inTransaction(() => {
+      if (!currentBinding(channelName, binding)) return false;
+      const current = conn.prepare("SELECT state, attempted FROM delivery WHERE event_id=? AND channel=?").get(event.id, channelName);
+      if (current && (current.state !== "failed" || current.attempted !== raw.attempts)) return false;
+      markDelivery(conn, event.id, channelName, "failed", null, now);
+      writeCardMeta(conn, key, state);
+      return true;
+    }, { immediate: true });
+    if (!claimed) continue;
+
+    let messageId;
     try {
-      const { messageId } = await channel.send({
-        openId: binding.external_user_id,
-        card,
-        idempotencyKey: `event:${event.id}`.slice(0, 50),
-      });
-      markDelivery(conn, event.id, channel.channel, "sent", messageId ?? null, now);
-      reportCardSent(now);
-      sent += 1;
+      ({ messageId } = await channel.send({ openId: binding.external_user_id, card: stampCard(card, binding), idempotencyKey }));
     } catch (err) {
-      const existing = conn.prepare("SELECT id, attempted FROM delivery WHERE event_id=? AND channel=?").get(event.id, channel.channel);
-      if (existing) {
-        conn.prepare("UPDATE delivery SET state='failed', attempted=attempted+1, sent_at=? WHERE id=?").run(now, existing.id);
-      } else {
-        conn
-          .prepare("INSERT INTO delivery (id, event_id, channel, state, attempted, sent_at) VALUES (?,?,?,'failed',1,?)")
-          .run(newId("del"), event.id, channel.channel, now);
-      }
-      reportCardFailed(err, { eventType: event.type, now });
+      const failure = deliveryFailureOf(err);
+      const authorization = failure === "authorization";
+      const paused = authorization && !await botReady(channel);
+      inTransaction(() => {
+        if (authorization && currentBinding(channelName, binding)) {
+          writeCardMeta(conn, authKeyOf(channelName), {
+            id: state.id, external_user_id: state.external_user_id, pairedAt: binding.paired_at, paused, resumedAt: auth?.resumedAt,
+          });
+        }
+        if (failure === "unknown" && rotated) {
+          conn.prepare("UPDATE delivery SET state='uncertain' WHERE event_id=? AND channel=?").run(event.id, channelName);
+          conn.prepare("DELETE FROM meta WHERE key = ?").run(key);
+        } else {
+          writeCardMeta(conn, key, {
+            ...state, uncertainSince: failure === "unknown" ? state.uncertainSince : uncertainSince, inFlight: false,
+          });
+        }
+        reportCardFailed(err, { eventType: event.type, now });
+      }, { immediate: true });
       log(`[notify] 投递失败 ${event.type}: ${err.message}`);
+      if (paused) break;
+      continue;
     }
+    finishDelivery(conn, key, event.id, channelName, "sent", messageId ?? null, now);
+    reportCardSent(now);
+    sent += 1;
   }
   return { sent, considered: rows.length };
 }
 
-/** 发送失败的原因翻成人话；原文可能带长串标识，截短并去掉像密钥的长串。 */
+function deliveryFailureOf(err) {
+  if (err?.deliveryFailure) return err.deliveryFailure;
+  const detail = `${err?.code ?? ""} ${err?.message ?? err}`;
+  if (/invalid access token|token expired|unauthorized|授权失效/i.test(detail)) return "authorization";
+  if (/\bdial (?:tcp|udp)[46]?\b|\blookup\s|\bDNS (?:lookup|query)\b|\bTLS handshake\b|\btls:\s*(?:handshake|failed to verify|first record)|\bx509:/i.test(detail)) {
+    return "rejected";
+  }
+  if (/ETIMEDOUT|timeout|timed out|connection reset|ECONNRESET|broken pipe|EPIPE|\bEOF\b|\bGOAWAY\b|outcome.unknown|结果不明/i.test(detail)) return "unknown";
+  return "rejected";
+}
+
+function notificationCard(event, now, { retry }) {
+  if (event.type === "publish.verification_waiting" && activePublishVerification(event.publish_id, now)?.id !== event.id) return null;
+  if (retry) return refreshEventCard(event, now, { note: null, actionKey: event.id, retry });
+  return renderEventCard(event, eventCardContext(event, { includeRemoved: true }), { now });
+}
+
+/** 把投递失败写成人话，截短并隐藏像密钥的长串。 */
 export function humanizeCardError(message = "") {
   const text = String(message);
   // 请求地址里的 /token 等路径只说明调用了哪个接口，分类只看错误说明和错误码。
@@ -191,7 +305,7 @@ export function humanizeCardError(message = "") {
  */
 export function reportCardFailed(err, { eventType = null, now = Date.now() } = {}) {
   const prev = getFeishuDelivery();
-  const reason = humanizeCardError(err?.message ?? err);
+  const reason = deliveryFailureOf(err) === "authorization" ? "飞书授权失效了" : humanizeCardError(err?.message ?? err);
   patchFeishuDelivery({ failure: { at: now, reason, eventType } });
   if (!prev.failure) {
     emit({ type: "channel.card_failed", severity: "warn", payload: { code: "card_send_failed", message: reason, eventType }, dedupeKey: `channel.card_failed:${now}` });
@@ -228,8 +342,8 @@ function markDelivery(conn, eventId, channelName, state, messageId, now) {
   const existing = conn.prepare("SELECT id FROM delivery WHERE event_id=? AND channel=?").get(eventId, channelName);
   if (existing) {
     conn
-      .prepare("UPDATE delivery SET state=?, external_msg_id=?, attempted=attempted+1, sent_at=? WHERE id=?")
-      .run(state, messageId, now, existing.id);
+      .prepare("UPDATE delivery SET state=?, external_msg_id=?, attempted=attempted+?, sent_at=? WHERE id=?")
+      .run(state, messageId, Number(state === "failed"), now, existing.id);
   } else {
     conn
       .prepare("INSERT INTO delivery (id, event_id, channel, state, external_msg_id, attempted, sent_at) VALUES (?,?,?,?,?,1,?)")
@@ -281,6 +395,12 @@ function preflight({ action, operator, binding, now }) {
     return { ok: false, code: "broken", message: "按钮数据坏了，没法执行。" };
   }
   if (!parsed?.cmd) return { ok: false, code: "broken", message: "按钮数据坏了，没法执行。" };
+  if (!currentBinding("feishu", binding) || (parsed.binding != null && parsed.binding !== binding.id)) {
+    return { ok: false, code: "binding_changed", message: "这张卡片属于之前的飞书配对。" };
+  }
+  if (binding.id && parsed.binding == null) {
+    return { ok: false, code: "expired", message: OLD_CARD_GUIDE, parsed, legacy: true };
+  }
   if (!Number.isFinite(parsed.exp) || parsed.exp < now) {
     return { ok: false, code: "expired", message: OLD_CARD_GUIDE, parsed };
   }
@@ -294,25 +414,40 @@ function preflight({ action, operator, binding, now }) {
  * refused. All four gates (operator / expiry / remote-allowlist / idempotency) are checked before
  * a handler runs — a card is a remote control, so it needs the same care as any remote command.
  */
-export async function executeAction({ action, operator, binding, handlers = {}, now = Date.now(), log = console.warn } = {}) {
+export async function executeAction({ action, operator, binding, handlers = {}, now: clock = null, log = console.warn } = {}) {
+  const now = clock ?? Date.now();
   const gate = preflight({ action, operator, binding, now });
-  if (!gate.ok) return { ok: false, code: gate.code, message: gate.message };
   const parsed = gate.parsed;
+  const versioned = Boolean(parsed && binding?.id && parsed.binding === binding.id && typeof parsed.key === "string" && parsed.key &&
+    VERSIONED_COMMANDS.has(parsed.cmd) && parsed.review && (
+      (typeof parsed.args?.cutId === "string" && !parsed.args.publishId && parsed.cmd !== "publish.now") ||
+      (typeof parsed.args?.publishId === "string" && !parsed.args.cutId && parsed.cmd !== "publish.skip" &&
+        getPublishRow(parsed.args.publishId)?.platform === "xiaohongshu")
+    ));
+  if (!gate.ok && !(gate.code === "expired" && Number.isFinite(parsed.exp) && versioned)) {
+    return { ok: false, code: gate.code, message: gate.message };
+  }
 
   const command = findCommand(parsed.cmd);
   if (!command) return { ok: false, message: "这个按钮已经不可用。" };
   if (!command.remote) return { ok: false, message: "这个操作只能在电脑上执行。" };
 
   const conn = open();
-  if (parsed.key) {
-    const done = conn.prepare("SELECT result, reason FROM command_audit WHERE idempotency_key=?").get(parsed.key);
-    if (done) return { ok: done.result === "ok", duplicate: true, message: `已经处理过。${cardGuidance(done.reason)}` };
+  const duplicate = () => {
+    const done = parsed.key && (conn.prepare("SELECT result, reason FROM command_audit WHERE idempotency_key=?").get(parsed.key) ??
+      jsonOr(conn.prepare("SELECT value FROM meta WHERE key=?").get(`feishu.command_result:${parsed.key}`)?.value, null));
+    return done ? { ok: done.result === "ok", duplicate: true, message: `已经处理过。${cardGuidance(done.reason)}` } : null;
+  };
+  if (!versioned) {
+    const done = duplicate();
+    if (done) return done;
   }
 
   let args;
   try {
     args = parseArgs(command, parsed.args ?? {});
   } catch {
+    if (gate.code === "expired") return { ok: false, code: "expired", message: OLD_CARD_GUIDE };
     return { ok: false, message: "按钮里的信息不完整，请到发布机的「今天」页处理。" };
   }
   if (command.name === "plan.apply" && (!parsed.key || !args.group?.trim() || !args.accounts?.length ||
@@ -331,19 +466,39 @@ export async function executeAction({ action, operator, binding, handlers = {}, 
         .prepare("INSERT OR IGNORE INTO command_audit (id, name, actor, origin, args_json, result, reason, idempotency_key, created_at) VALUES (?,?,?,?,?,?,?,?,?)")
         .run(id, command.name, `feishu:${operator}`, "feishu", JSON.stringify(args), result, reason.slice(0, 500), parsed.key ?? null, now);
     } catch (err) {
-      if (!confirming) throw err;
+      if (!confirming && !versioned) throw err;
       log(`[channel] ${command.name} 审计写入失败：${err.message}`);
+      // Keep duplicate protection even when the audit insert alone fails.
+      if (versioned && result === "ok") writeCardMeta(conn, `feishu.command_result:${parsed.key}`, { result, reason });
     }
   };
   let result;
   try {
+    if (versioned) {
+      return withPublishWriteLock(() => {
+        const lockedAt = clock ?? Date.now();
+        if (!currentBinding("feishu", binding)) return { ok: false, code: "binding_changed", message: "这张卡片属于之前的飞书配对。" };
+        const expired = parsed.exp < lockedAt;
+        if (expired && !completeCardReview(parsed)) return { ok: false, code: "expired", message: OLD_CARD_GUIDE };
+        const done = duplicate();
+        if (done) return done;
+        if (expired && !matchesCardReview(parsed, handlers, lockedAt)) {
+          return { ok: false, code: "expired", message: OLD_CARD_GUIDE };
+        }
+        const handled = handler(args);
+        if (typeof handled?.then === "function") throw new TypeError("卡片版本核对只支持同步发布命令");
+        const message = describe(command.name, handled, args);
+        audit("ok", message);
+        return { ok: true, message, result: handled };
+      }, 500);
+    }
     result = handler(args);
     // 同步命令在让出事件循环前记完审计，连着收到两个确认按钮时只执行第一次。
     if (typeof result?.then === "function") result = await result;
   } catch (err) {
-    if (confirming && err.code === "publish_busy") return { ok: false, code: err.code, message: err.message };
-    audit("error", String(err.message));
-    return { ok: false, message: err.message, ...(confirming && err.code === "publish_outcome_unknown" ? { code: err.code } : {}) };
+    if ((confirming || versioned) && err.code === "publish_busy") return { ok: false, code: err.code, message: err.message };
+    if (!versioned || err.code !== "publish_outcome_unknown") audit("error", String(err.message));
+    return { ok: false, message: err.message, ...((confirming || versioned) && err.code === "publish_outcome_unknown" ? { code: err.code } : {}) };
   }
 
   const text = describe(command.name, result, args);
@@ -369,6 +524,7 @@ const isStripLinks = (cmd, args) => cmd === "publish.edit" && args?.stripLinks =
 const isNav = (cmd) => Boolean(findCardView(cmd));
 const STATE_COMMANDS = new Set(["publish.approve", "publish.skip", "publish.now", "publish.manual"]);
 const CONFIRM_COMMANDS = new Set(["publish.approve", "publish.now"]);
+const VERSIONED_COMMANDS = new Set([...CONFIRM_COMMANDS, "publish.skip"]);
 
 const peekCmd = (action) => {
   try {
@@ -457,7 +613,14 @@ function cutPosition(workId, cutId) {
 
 const whenOf = (args) => (args?.when === "now" ? "now" : "scheduled");
 
-function renderConfirm(cutId, { handlers, now, note = null, when = "scheduled", arrival = null, groupId = null, retry = null }) {
+// The version evidence and the visible fields must come from the same SQLite snapshot.
+const readCard = (render) => open().isTransaction ? render() : inTransaction(render);
+
+function renderConfirm(cutId, options) {
+  return readCard(() => renderConfirmIn(cutId, options));
+}
+
+function renderConfirmIn(cutId, { handlers, now, note = null, when = "scheduled", arrival = null, groupId = null, cardKey = undefined }) {
   const { batch, perItem, first } = loadCut(cutId);
   const target = groupId ? [...batch, ...perItem].find((row) => row.group_id === groupId) : batch[0] ?? perItem[0];
   if (!target) return null;
@@ -465,12 +628,10 @@ function renderConfirm(cutId, { handlers, now, note = null, when = "scheduled", 
   const found = publishBlockers([...batch, ...perItem].map((r) => r.publish_id));
   const { missing, blocked } = readingOf(handlers, cutId, target);
   const choice = confirmChoice({ cutId, now, blocked });
-  if (retry && when === "scheduled") {
-    choice.seen = retry.args.seen ?? null;
-    choice.choice = retry.args.at == null ? null : { ...choice.choice, at: retry.args.at, fixed: choice.choice?.fixed ?? [] };
-  }
-  const card = buildConfirmCard({
+  return buildConfirmCard({
     ...choice,
+    cardKey,
+    versions: confirmationCardVersions({ cutId }),
     cut: { id: cutId, title: first.cut_title },
     index,
     total,
@@ -486,30 +647,22 @@ function renderConfirm(cutId, { handlers, now, note = null, when = "scheduled", 
     note,
     when,
   });
-  if (retry) {
-    const actions = cardActions(card);
-    const button = actions.find((value) => value.cmd === retry.cmd && whenOf(value.args) === when);
-    if (!button) return null;
-    for (const value of actions) {
-      value.exp = Math.min(value.exp, retry.exp);
-      if (retry.key && value.cmd === retry.cmd) value.key = retry.key;
-    }
-    Object.assign(button, retry);
-  }
-  return card;
 }
 
 function busyConfirmCard(parsed, message, { handlers, now, log }) {
   const when = whenOf(parsed.args);
-  if (parsed.args?.cutId) {
-    try {
-      const card = renderConfirm(parsed.args.cutId, {
-        handlers, now, when, retry: parsed, note: { error: true, text: message },
-      });
-      if (card) return card;
-    } catch (err) {
-      log(`[channel] 重画确认卡失败：${err.message}`);
+  const note = { error: true, text: message };
+  try {
+    const card = parsed.args?.cutId ? renderConfirm(parsed.args.cutId, { handlers, now, when, note })
+      : renderSingleConfirmation(parsed.args?.publishId, now, note);
+    const button = cardActions(card).find((value) => value.cmd === parsed.cmd && whenOf(value.args) === when &&
+      value.args.cutId === parsed.args?.cutId && value.args.publishId === parsed.args?.publishId);
+    if (button) {
+      if (parsed.key) button.key = parsed.key;
+      return card;
     }
+  } catch (err) {
+    log(`[channel] 重画确认卡失败：${err.message}`);
   }
   const fallback = resultCard("发布机正忙", message, { ok: false });
   fallback.elements.push({ tag: "action", actions: [{
@@ -546,7 +699,11 @@ function nextCut(workId, excludeCutId = null) {
     .get(workId, excludeCutId, excludeCutId)?.cut_id;
 }
 
-function renderArrival(workId, { handlers, now, note = null, fromRelay = false }) {
+function renderArrival(workId, options) {
+  return readCard(() => renderArrivalIn(workId, options));
+}
+
+function renderArrivalIn(workId, { handlers, now, note = null, fromRelay = false, cardKey }) {
   const cutId = workId && nextCut(workId);
   if (!cutId) return null;
   const rows = open().prepare(
@@ -557,17 +714,18 @@ function renderArrival(workId, { handlers, now, note = null, fromRelay = false }
   const readyCount = rows.filter((r) => !confirmationBlockers(found[r.id]).length).length;
   const relaySummary = fromRelay ? relayArrivalMessage(rows[0].title, readyCount) : null;
   const blockedLines = blockedSentences(rows.filter((r) => r.cut_id !== cutId).map((r) => ({ platform: r.platform, blockers: found[r.id] })));
-  return renderConfirm(cutId, { handlers, now, note, arrival: { readyCount, relaySummary, blockedLines } });
+  return renderConfirm(cutId, { handlers, now, note, cardKey: cardKey && `${cardKey}:${cutId}`, arrival: { readyCount, relaySummary, blockedLines } });
 }
 
 async function sendNext({ workId, channel, binding, handlers, now, log, excludeCutId = null }) {
   const cutId = nextCut(workId, excludeCutId);
   if (!cutId) return false;
+  if (!currentBinding(channel.channel, binding)) return false;
   const card = renderConfirm(cutId, { handlers, now });
   if (!card) return false;
   await channel.send({
     openId: binding.external_user_id,
-    card,
+    card: stampCard(card, binding),
     idempotencyKey: `card:cut:${cutId}`,
   });
   log(`[card] 发出下一张：成片 ${cutId}`);
@@ -585,23 +743,90 @@ function deliveredEvent(channel, messageId) {
   return row ? parsePayload(row) : null;
 }
 
-function refreshEventCard(event, now) {
+function refreshEventCard(event, now, { note = REFRESHED_CARD_GUIDE, actionKey = `${event.id}:${now}`, retry = false } = {}) {
   const context = eventCardContext(event);
   const { publish, account } = context;
   if (event.type.startsWith("account.")) {
-    if (!account || !["expiring", "expired", "banned"].includes(account.state)) return null;
+    if (!account || !["expiring", "expired", "banned"].includes(account.state) || account.is_manual) return null;
     const type = `account.${account.state}`;
     if (type !== event.type) event = { ...event, type, payload: { accountId: account.id } };
-  } else {
+  } else if (event.type.startsWith("publish.") || event.type === "collect.degraded") {
     if (!publish || !account) return null;
     if (event.type === "publish.failed" && publish.state !== "failed") return null;
     if (event.type === "publish.needs_human" && !["notify_pending", "draft_pending"].includes(publish.state)) return null;
-    if (event.type === "collect.degraded" && !["published", "published_limited"].includes(publish.state)) return null;
+    if (event.type === "publish.needs_followup") {
+      if (!["published", "published_limited"].includes(publish.state)) return null;
+      const followup = open().prepare("SELECT state, verify_hint FROM followup WHERE publish_id=? AND kind=?").get(publish.id, event.payload?.kind ?? "");
+      if (followup && followup.state !== "open") return null;
+      if (followup) event = { ...event, payload: { ...event.payload, hint: followup.verify_hint } };
+    }
+    if (event.type === "collect.degraded") {
+      if (!["published", "published_limited"].includes(publish.state)) return null;
+      if (retry && hasNewCollection(publish.id, event.created_at)) return null;
+    }
+    if (retry && event.type === "publish.needs_human") {
+      const { reason, error_code, message, ...payload } = event.payload ?? {};
+      event = { ...event, payload: { ...payload, ...(publish.error_code && { reason: publish.error_code, code: publish.error_code }), message: publish.error_message } };
+    }
     if (event.type === "publish.failed" && publish.error_code) {
       event = { ...event, payload: { ...event.payload, code: publish.error_code, message: publish.error_message } };
     }
+  } else if (!retry) return null;
+  else if (event.type === "system.dead" && open().prepare(
+    "SELECT 1 FROM event WHERE type='system.alive' AND created_at > ? LIMIT 1",
+  ).get(event.created_at)) return null;
+  else if (event.type === "relay.publisher_update_required") {
+    const account = /^relay:publisher-update:([^:]+):/.exec(event.dedupe_key ?? "")?.[1];
+    if (account) {
+      const relay = getRelayState();
+      const waiting = (account === "local" ? relay : relay.pull_accounts?.[account])?.waiting_for_update;
+      if (!waiting?.count) return null;
+      event = { ...event, payload: { ...event.payload, message: `有 ${waiting.count} 期新内容要更新后才能收` } };
+    }
   }
-  return renderEventCard(event, context, { now, note: REFRESHED_CARD_GUIDE, actionKey: `${event.id}:${now}` });
+  return renderEventCard(event, context, { now, note, actionKey });
+}
+
+function hasNewCollection(publishId, since) {
+  const conn = open();
+  if (postStorageReady(conn) && conn.prepare("SELECT 1 FROM post WHERE publish_id=? AND last_checked_at > ?").get(publishId, since)) return true;
+  return Boolean(conn.prepare(
+    "SELECT 1 FROM snapshot WHERE publish_id=? AND captured_at > ? AND status IN ('ok','partial') LIMIT 1",
+  ).get(publishId, since));
+}
+
+function renderSingleConfirmation(publishId, now, note = null) {
+  return readCard(() => renderSingleConfirmationIn(publishId, now, note));
+}
+
+function renderSingleConfirmationIn(publishId, now, note) {
+  const cut = cutOfPublish(publishId);
+  if (!cut?.cut_id) return null;
+  const publish = loadCut(cut.cut_id).rows.find((row) => row.publish_id === publishId);
+  if (!publish || publish.platform !== "xiaohongshu" || publish.removed_at || !isCutConfirmable(publish)) return null;
+  const row = confirmCardRow(publish, publishBlockers([publishId]), now);
+  return buildXhsCard({
+    ...row, ...confirmChoice({ publishId, now }), versions: confirmationCardVersions({ publishId }),
+    workTitle: publish.work_title, cutTitle: publish.cut_title, groupName: groupNameOf(publish.group_id), now, note,
+  });
+}
+
+function completeCardReview({ review, exp }) {
+  return Number.isSafeInteger(review?.issuedAt) && review.issuedAt + CARD_TTL_MS === exp &&
+    Array.isArray(review.versions) && review.versions.length > 0 &&
+    review.versions.every((entry) => Array.isArray(entry) && entry.length === 2 &&
+      typeof entry[0] === "string" && typeof entry[1] === "string" && /^[a-f0-9]{64}$/.test(entry[1])) &&
+    Array.isArray(review.times) && review.times.every(Number.isSafeInteger);
+}
+
+/** Run under the write lock. Render at the original clock so rolling suggestions are compared to what was shown. */
+function matchesCardReview(parsed, handlers, now) {
+  const { review, args } = parsed;
+  if (review.times.some((at) => at <= now)) return false;
+  const card = args.cutId ? renderConfirm(args.cutId, { handlers, now: review.issuedAt })
+    : renderSingleConfirmation(args.publishId, review.issuedAt);
+  return cardActions(card).some((action) => action.cmd === parsed.cmd &&
+    isDeepStrictEqual(action.args, args) && isDeepStrictEqual(action.review, review));
 }
 
 // 过期点击只读现状。按钮上的操作和表单字段都要等人对刷新后的卡片再点一次。
@@ -633,18 +858,7 @@ function refreshExpiredCard({ parsed: { cmd, args = {} }, channel, evt, handlers
     const when = cmd === "card.edit" ? "scheduled" : whenOf(args);
     return renderConfirm(args.cutId, { handlers, now, note, when });
   }
-  if (inFlow && typeof args?.publishId === "string") {
-    const cut = cutOfPublish(args.publishId);
-    if (!cut?.cut_id) return null;
-    const publish = loadCut(cut.cut_id).rows.find((row) => row.publish_id === args.publishId);
-    if (!publish || publish.removed_at || !isCutConfirmable(publish)) return null;
-    // 旧版单条小红书卡仍能重画，保持原先只对这条稿操作的范围。
-    if (publish.platform === "xiaohongshu") {
-      const row = confirmCardRow(publish, publishBlockers([publish.publish_id]), now);
-      return buildXhsCard({ ...row, ...confirmChoice({ publishId: publish.publish_id, now }), workTitle: publish.work_title, cutTitle: publish.cut_title, groupName: groupNameOf(publish.group_id), now, note });
-    }
-    return null;
-  }
+  if (inFlow && typeof args?.publishId === "string") return renderSingleConfirmation(args.publishId, now, note);
   const event = deliveredEvent(channel.channel, evt.message_id);
   return event ? refreshEventCard(event, now) : null;
 }
@@ -688,19 +902,21 @@ function resultFor(cmd, res, args, cutTitle, now, cutRows, key) {
  * `evt` 是通道交回来的：{ action_value, operator_id, message_id, form_value? }。
  * 新作品确认流程里的按钮在这里处理；其余按钮（重试、重新授权…）照旧走 executeAction 再原地更新成一句结论。
  */
-export async function handleCardEvent({ evt, channel, binding, handlers = {}, log = () => {}, now = Date.now() } = {}) {
+export async function handleCardEvent({ evt, channel, binding, handlers = {}, log = () => {}, now: clock = null } = {}) {
+  const now = clock ?? Date.now();
+  evt = { ...evt, binding };
   const gate = preflight({ action: evt.action_value, operator: evt.operator_id, binding, now });
   const cmd = gate.parsed?.cmd ?? peekCmd(evt.action_value);
   const inFlow = isNav(cmd) || isFormSubmit(cmd, gate.parsed?.args) || STATE_COMMANDS.has(cmd);
 
   // 别人点的（或没配对）：照旧拒绝，但不动这张卡片——不该因为别人乱点，把你的确认卡弄没了。
-  if (!gate.ok && ["operator", "unbound"].includes(gate.code)) {
+  if (!gate.ok && ["operator", "unbound", "binding_changed"].includes(gate.code)) {
     log(`[channel] ✗ ${gate.message}`);
     return gate;
   }
 
   // 已过期的旧按钮只读停用记录，其余操作仍走原来的过期判断。
-  if (gate.code === "expired" && Number.isFinite(gate.parsed.exp) && cmd === "publish.ack" &&
+  if (gate.code === "expired" && !gate.legacy && Number.isFinite(gate.parsed.exp) && cmd === "publish.ack" &&
       gate.parsed.args?.followupKind === RETIRED_BILIBILI_AI_FOLLOWUP && typeof gate.parsed.args.publishId === "string") {
     const result = getRetiredBilibiliAiFollowup(gate.parsed.args.publishId);
     if (result) {
@@ -711,13 +927,16 @@ export async function handleCardEvent({ evt, channel, binding, handlers = {}, lo
 
   // 旧卡上的已移除操作只刷新卡片，避免修改用户文案。
   const removedAction = gate.ok && isStripLinks(cmd, gate.parsed.args);
-  if (removedAction || (gate.code === "expired" && Number.isFinite(gate.parsed.exp))) {
+  const expired = gate.code === "expired" && Number.isFinite(gate.parsed.exp);
+  const tryExpired = expired && !gate.legacy && VERSIONED_COMMANDS.has(cmd) && gate.parsed.review;
+  const refresh = async () => {
     const card = refreshExpiredCard({ parsed: gate.parsed, channel, evt, handlers, now });
     const updated = await updateCard(channel, evt, card ?? buildCardResult({ title: "卡片已过期", lines: [OLD_CARD_GUIDE] }), log);
     const message = card && updated ? REFRESHED_CARD_GUIDE : OLD_CARD_GUIDE;
     log(`[channel] ${message}`);
-    return { ok: Boolean(removedAction && card && updated), ...(gate.code ? { code: gate.code } : {}), message };
-  }
+    return { ok: Boolean(removedAction && card && updated), ...(removedAction ? {} : { code: "expired" }), message };
+  };
+  if (removedAction || gate.legacy || (expired && !tryExpired)) return refresh();
 
   if (gate.ok) {
     const parsed = gate.parsed;
@@ -727,7 +946,7 @@ export async function handleCardEvent({ evt, channel, binding, handlers = {}, lo
     if (cmd === "collect.now" && typeof parsed.args?.publishId === "string" && evt.message_id) return collectForCard(context);
   }
 
-  if (!gate.ok || !inFlow) {
+  if ((!gate.ok && !tryExpired) || !inFlow) {
     // 旧按钮：行为不变。
     const res = await executeAction({ action: evt.action_value, operator: evt.operator_id, binding, handlers, now });
     log(`[channel] ${res.ok ? "✓" : "✗"} ${res.message}`);
@@ -748,7 +967,9 @@ export async function handleCardEvent({ evt, channel, binding, handlers = {}, lo
   }
 
   // publish.* 真命令：四道闸、审计、幂等都在 executeAction 里。
-  const res = await executeAction({ action: parsed, operator: op, binding, handlers, now, log });
+  const res = await executeAction({ action: parsed, operator: op, binding, handlers, now: clock, log });
+  if (res.code === "expired") return refresh();
+  if (res.code === "binding_changed") return res;
   log(`[channel] ${res.ok ? "✓" : "✗"} ${res.message}`);
   if (res.duplicate) return res; // 原卡片已经是结果了，别拿「已经执行过」盖掉它
   if (res.code === "publish_busy") {
@@ -789,9 +1010,9 @@ export async function handleCardEvent({ evt, channel, binding, handlers = {}, lo
 }
 
 async function updateCard(channel, evt, card, log) {
-  if (!evt.message_id || !card) return false;
+  if (!evt.message_id || !card || !currentBinding(channel.channel, evt.binding)) return false;
   try {
-    await channel.updateCard({ messageId: evt.message_id, card });
+    await channel.updateCard({ messageId: evt.message_id, card: stampCard(card, evt.binding) });
     return true;
   } catch (err) {
     log(`[channel] 更新卡片失败：${err.message}`);
@@ -820,7 +1041,7 @@ async function collectForCard({ parsed, evt, channel, binding, handlers, log, no
     const runId = res.result?.targets?.find((target) => target.publishId === publishId)?.runId;
     if (res.ok && runId) {
       // 与这一次采集任务绑定，进程重启后也会更新点按钮的那张卡。
-      const record = { publishId, runId, ...previous, messageId: evt.message_id, operator: evt.operator_id, requestedAt: now };
+      const record = { publishId, runId, ...previous, messageId: evt.message_id, operator: evt.operator_id, bindingId: bindingGeneration(binding), requestedAt: now };
       conn.prepare("INSERT INTO meta (key, value) VALUES (?, ?)").run(key, JSON.stringify(record));
       return res;
     }
@@ -838,8 +1059,8 @@ async function refreshCollectedCards({ conn, channel, binding, log, now }) {
   const rows = conn.prepare("SELECT key, value FROM meta WHERE key GLOB ?").all(`${prefix}*`);
   for (const { key, value } of rows) {
     const record = JSON.parse(value);
-    const { publishId, runId, lastSnapshot, lastCheckedAt, messageId, operator, requestedAt, retryAt = 0 } = record;
-    if (operator !== binding.external_user_id || now - requestedAt > 7 * CARD_TTL_MS) {
+    const { publishId, runId, lastSnapshot, lastCheckedAt, messageId, operator, bindingId, requestedAt, retryAt = 0 } = record;
+    if (operator !== binding.external_user_id || (bindingId != null && bindingId !== bindingGeneration(binding)) || now - requestedAt > DELIVERY_WINDOW_MS) {
       conn.prepare("DELETE FROM meta WHERE key = ? AND value = ?").run(key, value);
       continue;
     }
@@ -865,7 +1086,8 @@ async function refreshCollectedCards({ conn, channel, binding, log, now }) {
     });
     refreshingCollectCards.add(key);
     try {
-      await channel.updateCard({ messageId, card });
+      if (!currentBinding(channel.channel, binding)) return;
+      await channel.updateCard({ messageId, card: stampCard(card, binding) });
       conn.prepare("DELETE FROM meta WHERE key = ? AND value = ?").run(key, value);
       reportCardSent(now);
     } catch (err) {

@@ -31,6 +31,14 @@ if (args[0] === "auth") {
   process.exit(0);
 }
 if (args[0] === "im") {
+  const response = process.env.HIFABU_TEST_SEND_RESPONSE;
+  if (response !== undefined) {
+    if (process.env.HIFABU_TEST_SEND_STATUS) {
+      console.error(response);
+      process.exitCode = Number(process.env.HIFABU_TEST_SEND_STATUS);
+    } else console.log(response);
+    return;
+  }
   console.log(JSON.stringify({ ok: true, data: { message_id: "om_test_1" } }));
   process.exit(0);
 }
@@ -421,4 +429,45 @@ test("explainLarkFailure(): 多行缩进 JSON 也能取出 error.message", async
   assert.equal(explainLarkFailure(AI_BLOCK + raw + "\n"), 'profile "versekit" already exists');
   const withBraces = JSON.stringify({ ok: false, error: { message: "bad } brace {x}" } }, null, 2);
   assert.equal(explainLarkFailure(withBraces), "bad } brace {x}");
+});
+
+test("ACC-limit-02 send 区分明确失败、授权失效和送达结果不明", { skip: posixOnly }, async () => {
+  const send = () => channel.send({ openId: "ou_test", card: {}, idempotencyKey: "event:evt_retry" });
+  const rejected = (code, message) => JSON.stringify({ ok: false, error: { code, message } });
+  const cases = [
+    [rejected(99991663, "Invalid access token"), "1", "authorization"],
+    [rejected(99991411, "Request rate limited"), "1", "rejected"],
+    [rejected(230099, "Internal service error"), "", "rejected"],
+    ["dial tcp: lookup open.feishu.cn: no such host", "1", "rejected"],
+    ["dial tcp 203.0.113.1:443: i/o timeout", "1", "rejected"],
+    [rejected(0, "DNS query for open.feishu.cn timed out"), "1", "rejected"],
+    [rejected(0, "DNS lookup failed for open.feishu.cn"), "", "rejected"],
+    [rejected(0, "net/http: TLS handshake timeout"), "", "rejected"],
+    [rejected(0, "Post \"https://open.feishu.cn/open-apis/im/v1/messages\": remote error: tls: handshake failure"), "1", "rejected"],
+    ["Post \"https://open.feishu.cn/open-apis/im/v1/messages\": TLS handshake EOF", "1", "rejected"],
+    ["read tcp 203.0.113.1:443: i/o timeout", "1", "unknown"],
+    ["read tcp: connection reset by peer", "1", "unknown"],
+    [rejected(0, "read tcp 10.0.0.1:4321->203.0.113.1:443: connection reset by peer"), "", "unknown"],
+    [rejected(0, "read tcp 10.0.0.1:4321->203.0.113.1:443: connection reset by peer"), "1", "unknown"],
+    ["Post \"https://open.feishu.cn/open-apis/im/v1/messages\": EOF", "1", "unknown"],
+    [rejected(0, "Post \"https://open.feishu.cn/open-apis/im/v1/messages\": EOF"), "", "unknown"],
+    [rejected(0, "Post \"https://open.feishu.cn/open-apis/im/v1/messages\": unexpected EOF"), "1", "unknown"],
+    ["write tcp 10.0.0.1:4321->203.0.113.1:443: write: broken pipe", "1", "unknown"],
+    [rejected(0, "write tcp 10.0.0.1:4321->203.0.113.1:443: write: broken pipe"), "", "unknown"],
+    ["http2: server sent GOAWAY and closed the connection", "1", "unknown"],
+    [rejected(0, "http2: server sent GOAWAY and closed the connection"), "", "unknown"],
+    [rejected(0, "http2: server sent GOAWAY and closed the connection"), "1", "unknown"],
+    ["响应被截断 {", "", "unknown"],
+    [JSON.stringify({ ok: true, data: {} }), "", "unknown"],
+  ];
+  try {
+    for (const [response, status, deliveryFailure] of cases) {
+      process.env.HIFABU_TEST_SEND_RESPONSE = response;
+      process.env.HIFABU_TEST_SEND_STATUS = status;
+      await assert.rejects(send, { deliveryFailure });
+    }
+  } finally {
+    delete process.env.HIFABU_TEST_SEND_RESPONSE;
+    delete process.env.HIFABU_TEST_SEND_STATUS;
+  }
 });

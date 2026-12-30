@@ -166,7 +166,24 @@ export function normalizeFormValue(value) {
   return typeof value === "object" ? value : undefined;
 }
 
-async function lark(args, { timeout = LARK_TIMEOUT } = {}) {
+function messageSendFailure(raw, { response = false } = {}) {
+  // Use the service error and transport outcome before the scan-specific translation truncates them.
+  const errors = [...jsonObjectsIn(raw)].filter((json) => json.ok === false).map((json) => json.error);
+  const detail = errors.length ? JSON.stringify(errors) : raw;
+  if (/999916(?:61|63|64|68|71)|invalid (?:access |tenant_access_)?token|(?:access |tenant_access_)?token (?:has )?expired|unauthori[sz]ed|invalid app[_ ]secret|app[_ ]secret is invalid/i.test(detail)) {
+    return "authorization";
+  }
+  if (/\bdial (?:tcp|udp)[46]?\b|\blookup\s|\bDNS (?:lookup|query)\b|\bTLS handshake\b|\btls:\s*(?:handshake|failed to verify|first record)|\bx509:/i.test(detail)) {
+    return "rejected";
+  }
+  if (/timeout|timed out|deadline exceeded|connection reset|ECONNRESET|broken pipe|EPIPE|\bEOF\b|\bGOAWAY\b|socket hang up|bad gateway|gateway timeout|(?:http|status)[ :/]+(?:502|504)\b/i.test(detail) ||
+      (!response && !/ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENOENT|no such host|connection refused|network is unreachable|rate.limit|too many requests/i.test(detail) && !errors.length)) {
+    return "unknown";
+  }
+  return "rejected";
+}
+
+async function lark(args, { timeout = LARK_TIMEOUT, sending = false } = {}) {
   requireLark();
   args = [...args, "--profile", profile()];
   let stdout;
@@ -176,18 +193,23 @@ async function lark(args, { timeout = LARK_TIMEOUT } = {}) {
     // execFile 的 rejection 只有一句 "Command failed"；真正的原因在 stderr（有时在 stdout）里。
     const raw = `${err.stderr ?? ""}\n${err.stdout ?? ""}`.trim() || String(err.message ?? "");
     logRaw(`lark-cli ${args.slice(0, 2).join(" ")}`, raw);
-    throw new Error(explainLarkFailure(raw));
+    if (!sending) throw new Error(explainLarkFailure(raw));
+    const deliveryFailure = err.killed ? "unknown" : messageSendFailure(raw);
+    throw Object.assign(new Error(formatLarkFailure(raw, false)), { deliveryFailure });
   }
   let json;
   try {
     json = JSON.parse(stdout);
   } catch {
     logRaw(`lark-cli ${args.slice(0, 2).join(" ")}`, stdout);
-    throw new Error(`lark-cli ${args.slice(0, 2).join(" ")} 返回了非 JSON`);
+    const error = new Error(`lark-cli ${args.slice(0, 2).join(" ")} 返回了非 JSON`);
+    if (sending) error.deliveryFailure = "unknown";
+    throw error;
   }
-  if (json.ok === false) {
+  if (json?.ok === false) {
     logRaw(`lark-cli ${args.slice(0, 2).join(" ")}`, stdout);
-    throw new Error(explainLarkFailure(stdout));
+    if (!sending) throw new Error(explainLarkFailure(stdout));
+    throw Object.assign(new Error(formatLarkFailure(stdout, false)), { deliveryFailure: messageSendFailure(stdout, { response: true }) });
   }
   return json;
 }
@@ -406,8 +428,9 @@ export default {
     if (!openId) throw new Error("发飞书消息需要 openId");
     const args = ["im", "+messages-send", "--user-id", openId, "--msg-type", "interactive", "--content", JSON.stringify(card), "--as", "bot"];
     if (idempotencyKey) args.push("--idempotency-key", String(idempotencyKey).slice(0, 50));
-    const json = await lark(args);
-    const messageId = json.data?.message_id ?? json.data?.message?.message_id ?? null;
+    const json = await lark(args, { sending: true });
+    const messageId = json?.data?.message_id ?? json?.data?.message?.message_id ?? null;
+    if (!messageId) throw Object.assign(new Error("飞书没有返回消息编号，送达结果暂时无法确认"), { deliveryFailure: "unknown" });
     return { messageId };
   },
 

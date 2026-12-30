@@ -1023,6 +1023,8 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     batchDialog.showModal();
   });
 
+  // 刷新或跳转时，浏览器先让在途请求失败，再触发 pagehide；等到 pagehide 才停，中间会多删一个。
+  window.addEventListener("beforeunload", () => { if (batch?.phase === "commit") batch.stopped = true; });
   window.addEventListener("pagehide", () => { if (batch) batch.stopped = true; });
   window.addEventListener("pageshow", ({ persisted }) => {
     if (persisted && batch?.phase === "confirm") batchDialog.close();

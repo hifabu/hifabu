@@ -1236,6 +1236,7 @@ function batchPage(fixtures, { beforeCommit, commit, recheck } = {}) {
   });
   return {
     el, previews, commits, reads, progress, state,
+    beforeunload: () => pageEvents.get("beforeunload")(),
     pagehide: () => pageEvents.get("pagehide")(),
     stats: () => ({ focused, loads, mostPreviews, mostCommits }),
   };
@@ -1436,6 +1437,25 @@ test("ACC-delete-15 断网后重读仍在的稿，离开页面只允许已发出
   assert.deepEqual(leaving.commits.map(({ workId }) => workId), [first.workId]);
   assert.throws(() => store.showWork(first.workId), { code: "work_deleted" });
   assert.equal(store.showWork(unsent.workId).id, unsent.workId);
+});
+
+test("ACC-delete-15 刷新时在途请求先失败、pagehide 后到，也不再删下一个", async () => {
+  const [first, next] = [fixture(), fixture()];
+  for (const f of [first, next]) f.draft("bilibili");
+  const pending = Promise.withResolvers();
+  const page = batchPage([first, next], { beforeCommit: () => pending.promise });
+  page.beforeunload();
+  await page.el("batch-delete").fire("click");
+  page.beforeunload(); // 确认框还没点时没走成，不影响之后的删除。
+  const run = page.el("batch-confirm").fire("click");
+  page.beforeunload();
+  pending.reject(new TypeError("Failed to fetch"));
+  await run;
+  page.pagehide();
+  assert.deepEqual(page.commits.map(({ workId }) => workId), [first.workId]);
+  assert.equal(store.showWork(next.workId).id, next.workId);
+  assert.match(page.el("batch-issues").innerHTML, /离开页面时还未发起删除/);
+  assert.deepEqual([...page.state.selectedWorks], [first.workId, next.workId]);
 });
 
 test("ACC-delete-01/02 CLI、HTTP 结果一致：先看清单，带版本才删；拒绝时带回新清单", async () => {

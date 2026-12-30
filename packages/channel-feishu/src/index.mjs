@@ -173,10 +173,10 @@ function messageSendFailure(raw, { response = false } = {}) {
   if (/999916(?:61|63|64|68|71)|invalid (?:access |tenant_access_)?token|(?:access |tenant_access_)?token (?:has )?expired|unauthori[sz]ed|invalid app[_ ]secret|app[_ ]secret is invalid/i.test(detail)) {
     return "authorization";
   }
-  if (/\bdial (?:tcp|udp)[46]?\b|\blookup\s|\bDNS (?:lookup|query)\b|\bTLS handshake (?:timeout|timed out)\b/i.test(detail)) {
+  if (/\bdial (?:tcp|udp)[46]?\b|\blookup\s|\bDNS (?:lookup|query)\b|\bTLS handshake\b|\btls:\s*(?:handshake|failed to verify|first record)|\bx509:/i.test(detail)) {
     return "rejected";
   }
-  if (/timeout|timed out|deadline exceeded|connection reset|ECONNRESET|EPIPE|unexpected EOF|socket hang up|bad gateway|gateway timeout|(?:http|status)[ :/]+(?:502|504)\b/i.test(detail) ||
+  if (/timeout|timed out|deadline exceeded|connection reset|ECONNRESET|broken pipe|EPIPE|\bEOF\b|\bGOAWAY\b|socket hang up|bad gateway|gateway timeout|(?:http|status)[ :/]+(?:502|504)\b/i.test(detail) ||
       (!response && !/ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENOENT|no such host|connection refused|network is unreachable|rate.limit|too many requests/i.test(detail) && !errors.length)) {
     return "unknown";
   }

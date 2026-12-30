@@ -3191,7 +3191,10 @@ export function bindChannel(channel, externalUserId) {
     const existing = conn.prepare("SELECT id FROM channel_binding WHERE channel=? AND external_user_id=?").get(c, uid);
     const now = Date.now();
     if (current?.external_user_id === uid) {
-      conn.prepare("UPDATE channel_binding SET paired_at=? WHERE id=?").run(now, current.id);
+      if (!readMeta(channelBoundaryKey(c))) {
+        putMeta(channelBoundaryKey(c), getChannelBoundary(c) ?? { seq: 0 });
+      }
+      conn.prepare("UPDATE channel_binding SET paired_at=? WHERE id=?").run(Math.max(now, (current.paired_at ?? 0) + 1), current.id);
       return { id: current.id, existed: true, channel: c, externalUserId: uid };
     }
     if (current || getChannelBoundary(c)) recordChannelBoundary(c);

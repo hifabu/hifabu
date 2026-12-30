@@ -413,3 +413,110 @@ test("ACC-limit-02 旧版本已试满三次的通知会补发，换绑隔离失�
   store.bindChannel("feishu", "ou_owner");
   assert.equal((await outbox.tick(now + 2 * HOUR)).sent, 0, "换回旧人也不复活旧投递");
 });
+
+function legacyTwoBindings(now, { firstAge = 30 * DAY, secondAge = 20 * DAY } = {}) {
+  db().prepare("INSERT INTO channel_binding (id, channel, external_user_id, paired_at) VALUES (?,?,?,?)")
+    .run("bind_legacy_a", "feishu", "ou_owner_a", now - firstAge);
+  db().prepare("INSERT INTO channel_binding (id, channel, external_user_id, paired_at) VALUES (?,?,?,?)")
+    .run("bind_legacy_b", "feishu", "ou_owner_b", now - secondAge);
+}
+
+function fakeFeishuOutbox(failures) {
+  const calls = [];
+  let authorized = false;
+  const ch = {
+    channel: "feishu",
+    async status() { return { bot: { status: authorized ? "ready" : "expired" } }; },
+    async send(payload) {
+      calls.push(payload);
+      const deliveryFailure = failures.shift();
+      if (deliveryFailure instanceof Error) throw deliveryFailure;
+      if (deliveryFailure) throw Object.assign(new Error(deliveryFailure), { deliveryFailure });
+      return { messageId: `om_${calls.length}` };
+    },
+  };
+  return {
+    calls,
+    authorizationRestored() { authorized = true; },
+    tick: (now, options) => deliverPending({ channel: ch, binding: store.getBinding("feishu"), now, ...options }),
+  };
+}
+
+test("ACC-limit-02 旧库两条绑定：当前绑定人重新接通及连续重接两次后，授权暂停的通知立即补发一次", async () => {
+  const now = Date.now();
+  legacyTwoBindings(now, { firstAge: 30 * DAY, secondAge: 20 * DAY });
+  const authEvent = seedPublish();
+  const outbox = fakeFeishuOutbox(["authorization"]);
+
+  await outbox.tick(now);
+  assert.equal(outbox.calls.length, 1);
+  assert.equal(db().prepare("SELECT state FROM delivery WHERE event_id=?").get(authEvent).state, "failed");
+
+  store.bindChannel("feishu", "ou_owner_b");
+  assert.equal((await outbox.tick(now + 5e3)).sent, 1, "同一个人重新接通后立刻补发一次");
+  assert.equal(outbox.calls.length, 2);
+  assert.equal(outbox.calls[1].idempotencyKey, `event:${authEvent}`);
+  assert.equal(db().prepare("SELECT state FROM delivery WHERE event_id=?").get(authEvent).state, "sent");
+  assert.equal((await outbox.tick(now + 10 * HOUR)).sent, 0, "补发一次后不再重复发送");
+
+  // 连续重新接通两次，授权暂停期间新产生的待发通知仍然补发一次。
+  const secondAuth = seedPublish();
+  const again = fakeFeishuOutbox(["authorization"]);
+  await again.tick(now + 10 * HOUR + MINUTE);
+  assert.equal(db().prepare("SELECT state FROM delivery WHERE event_id=?").get(secondAuth).state, "failed");
+  store.bindChannel("feishu", "ou_owner_b");
+  store.bindChannel("feishu", "ou_owner_b");
+  assert.equal((await again.tick(now + 10 * HOUR + MINUTE + 5e3)).sent, 1);
+  assert.equal(db().prepare("SELECT state FROM delivery WHERE event_id=?").get(secondAuth).state, "sent");
+});
+
+test("ACC-limit-02 旧库两条绑定：同一个人连续重接两次，断网退避和授权暂停的待发都补发，换人前的旧通知仍不补发", async () => {
+  const now = Date.now();
+  // 换人前的旧事件在 7 天窗口内，只靠分界排除，不靠过期时间兜底。
+  const priorOwnerEvent = seedPublish();
+  db().prepare("UPDATE event SET created_at=? WHERE id=?").run(now - 4 * DAY, priorOwnerEvent);
+  legacyTwoBindings(now, { firstAge: 5 * DAY, secondAge: 3 * DAY });
+
+  const backoffEvent = seedPublish();
+  const authEvent = seedPublish();
+  db().prepare("UPDATE event SET created_at=? WHERE id=?").run(now - 1000, backoffEvent);
+  db().prepare("UPDATE event SET created_at=? WHERE id=?").run(now, authEvent);
+
+  const outbox = fakeFeishuOutbox(["rejected", "authorization"]);
+  await outbox.tick(now);
+  assert.deepEqual(outbox.calls.map((c) => c.idempotencyKey), [`event:${backoffEvent}`, `event:${authEvent}`]);
+  assert.equal(db().prepare("SELECT 1 FROM delivery WHERE event_id=?").get(priorOwnerEvent), undefined);
+
+  store.bindChannel("feishu", "ou_owner_b");
+  store.bindChannel("feishu", "ou_owner_b");
+  const resumed = await outbox.tick(now + 5e3);
+  assert.equal(resumed.sent, 2, "授权暂停和断网退避两条都应补发");
+  assert.deepEqual(outbox.calls.slice(2).map((c) => c.idempotencyKey), [`event:${backoffEvent}`, `event:${authEvent}`]);
+  assert.equal(db().prepare("SELECT state FROM delivery WHERE event_id=?").get(backoffEvent).state, "sent");
+  assert.equal(db().prepare("SELECT state FROM delivery WHERE event_id=?").get(authEvent).state, "sent");
+  assert.equal(db().prepare("SELECT 1 FROM delivery WHERE event_id=?").get(priorOwnerEvent), undefined, "换人前的旧通知仍然不补发");
+  assert.equal((await outbox.tick(now + 10 * HOUR)).sent, 0);
+});
+
+test("ACC-limit-02 旧库两条绑定：仅断网退避时当前人连续重接两次，到退避时间仍补发一次且不发换人前旧通知", async () => {
+  const now = Date.now();
+  const priorOwnerEvent = seedPublish();
+  db().prepare("UPDATE event SET created_at=? WHERE id=?").run(now - 4 * DAY, priorOwnerEvent);
+  legacyTwoBindings(now, { firstAge: 5 * DAY, secondAge: 3 * DAY });
+
+  const backoffEvent = seedPublish();
+  const outbox = fakeFeishuOutbox(["rejected"]);
+  await outbox.tick(now);
+  assert.equal(outbox.calls.length, 1);
+  assert.equal(db().prepare("SELECT state FROM delivery WHERE event_id=?").get(backoffEvent).state, "failed");
+
+  store.bindChannel("feishu", "ou_owner_b");
+  store.bindChannel("feishu", "ou_owner_b");
+
+  assert.equal((await outbox.tick(now + MINUTE - 1)).sent, 0, "未到退避时间不提前重发");
+  assert.equal((await outbox.tick(now + MINUTE)).sent, 1, "到退避时间补发一次");
+  assert.equal(outbox.calls[1].idempotencyKey, `event:${backoffEvent}`);
+  assert.equal(db().prepare("SELECT state FROM delivery WHERE event_id=?").get(backoffEvent).state, "sent");
+  assert.equal(db().prepare("SELECT 1 FROM delivery WHERE event_id=?").get(priorOwnerEvent), undefined, "换人前的旧通知仍然不补发");
+  assert.equal((await outbox.tick(now + 10 * HOUR)).sent, 0);
+});

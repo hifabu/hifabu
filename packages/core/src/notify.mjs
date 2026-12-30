@@ -270,7 +270,10 @@ function deliveryFailureOf(err) {
   if (err?.deliveryFailure) return err.deliveryFailure;
   const detail = `${err?.code ?? ""} ${err?.message ?? err}`;
   if (/invalid access token|token expired|unauthorized|授权失效/i.test(detail)) return "authorization";
-  if (/ETIMEDOUT|timeout|timed out|ECONNRESET|outcome.unknown|结果不明/i.test(detail)) return "unknown";
+  if (/\bdial (?:tcp|udp)[46]?\b|\blookup\s|\bDNS (?:lookup|query)\b|\bTLS handshake\b|\btls:\s*(?:handshake|failed to verify|first record)|\bx509:/i.test(detail)) {
+    return "rejected";
+  }
+  if (/ETIMEDOUT|timeout|timed out|connection reset|ECONNRESET|broken pipe|EPIPE|\bEOF\b|\bGOAWAY\b|outcome.unknown|结果不明/i.test(detail)) return "unknown";
   return "rejected";
 }
 

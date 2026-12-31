@@ -609,10 +609,16 @@ test("doctor 用发布机后台判定，只有私有 Unix socket 返回代理地
   const cliEnv = { ...process.env, HTTPS_PROXY: "http://terminal-only.test:9331", NO_PROXY: "*" };
   const runDoctor = (...args) => exec(process.execPath, [cli, "doctor", ...args], { env: cliEnv, timeout: 15_000 });
   const secrets = /private-doctor\.test|not-for-output|7349|pac-secret|terminal-only\.test|9331/;
-  // 返回内容带随机 UUID，里面可能碰巧有这几位数字：先去掉完整的 UUID，再查泄露。
-  const withoutUuids = (text) => text.replace(/\b[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\b/gi, "<uuid>");
-  assert.doesNotMatch(withoutUuids("0:d67bed96-9331-4f13-b753-cc7793314e30:1"), secrets);
-  assert.match(withoutUuids("d67bed96-2717-4f13-b753-cc7793314e30 端口 9331-dead-beef"), secrets);
+  // 返回内容带随机 UUID、构建提交号和毫秒时间戳，里面可能碰巧有这几位数字：先去掉完整的这几种，再查泄露。
+  const withoutRandomIds = (text) => text
+    .replace(/\b[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\b/gi, "<uuid>")
+    .replace(/(?<![\da-f])[\da-f]{40}(?![\da-f])/gi, "<commit>")
+    .replace(/(?<!\d)\d{13}(?!\d)/g, "<ms>");
+  assert.doesNotMatch(withoutRandomIds("0:d67bed96-9331-4f13-b753-cc7793314e30:1"), secrets);
+  assert.match(withoutRandomIds("d67bed96-2717-4f13-b753-cc7793314e30 端口 9331-dead-beef"), secrets);
+  assert.doesNotMatch(withoutRandomIds('{"at":1798793315480,"commit":"0331e066b1bd5a48eb025542e82ae8c949f93319"}'), secrets);
+  assert.match(withoutRandomIds('{"commit":"0331e066b1bd5a48eb025542e82ae8c949f93319","port":9331}'), secrets);
+  assert.match(withoutRandomIds("1798793315480 private-doctor.test:7349"), secrets);
   const privateSocket = process.platform !== "win32";
   const logs = [];
   let privateReads = 0;
@@ -649,7 +655,7 @@ test("doctor 用发布机后台判定，只有私有 Unix socket 返回代理地
         method, headers: { host: "localhost", "x-vk-origin": "cli", "x-local": "true" },
       });
       assert.equal(res.status, 404);
-      assert.doesNotMatch(withoutUuids(await res.text()), secrets);
+      assert.doesNotMatch(withoutRandomIds(await res.text()), secrets);
     }
     assert.equal((await fetch(`${http}${DOCTOR_NETWORK_IPC}`)).status, 404);
 
@@ -666,7 +672,7 @@ test("doctor 用发布机后台判定，只有私有 Unix socket 返回代理地
     const stream = await firstStateFrame(d.port);
     assert.ok(setup.steps.length);
     assert.ok(stream.setup.steps.length);
-    assert.doesNotMatch(withoutUuids(JSON.stringify({ httpDoctor, ipcDoctor, stdout, stderr, setup, stream })), secrets);
+    assert.doesNotMatch(withoutRandomIds(JSON.stringify({ httpDoctor, ipcDoctor, stdout, stderr, setup, stream })), secrets);
     assert.equal(privateReads, 0);
 
     const human = await runDoctor("--human");
@@ -712,7 +718,7 @@ test("doctor 用发布机后台判定，只有私有 Unix socket 返回代理地
       }
     } else {
       // Even the service user gets 404 on a pipe whose DACL Node cannot verify.
-      assert.doesNotMatch(withoutUuids(human.stdout + human.stderr), secrets);
+      assert.doesNotMatch(withoutRandomIds(human.stdout + human.stderr), secrets);
       assert.equal((await socketFetch(DOCTOR_ADDRESSES_IPC)).status, 404);
       assert.equal(privateReads, 0);
     }
@@ -722,7 +728,7 @@ test("doctor 用发布机后台判定，只有私有 Unix socket 返回代理地
     assert.equal(error.status, 503);
     assert.deepEqual(error.body.error, { code: "route_unknown", message: "无法取得后台线路判定" });
     const db = core.open({ readonly: true });
-    assert.doesNotMatch(withoutUuids(JSON.stringify({
+    assert.doesNotMatch(withoutRandomIds(JSON.stringify({
       error,
       logs,
       events: db.prepare("SELECT * FROM event").all(),
@@ -740,7 +746,7 @@ test("doctor 用发布机后台判定，只有私有 Unix socket 返回代理地
   try {
     const fallback = await runDoctor();
     assert.equal(JSON.parse(fallback.stdout).network.youtube.available, null);
-    assert.doesNotMatch(withoutUuids(fallback.stdout + fallback.stderr), secrets);
+    assert.doesNotMatch(withoutRandomIds(fallback.stdout + fallback.stderr), secrets);
   } finally {
     await old.close();
   }
@@ -748,5 +754,5 @@ test("doctor 用发布机后台判定，只有私有 Unix socket 返回代理地
   const stopped = await runDoctor();
   assert.equal(JSON.parse(stopped.stdout).network.youtube.available, null);
   assert.match(stopped.stdout, /无法从发布机后台获取线路判定/);
-  assert.doesNotMatch(withoutUuids(stopped.stdout + stopped.stderr), secrets);
+  assert.doesNotMatch(withoutRandomIds(stopped.stdout + stopped.stderr), secrets);
 });

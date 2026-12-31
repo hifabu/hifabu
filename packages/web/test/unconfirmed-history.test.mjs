@@ -6,7 +6,7 @@ import vm from "node:vm";
 const source = (file) => readFileSync(new URL(`../public/${file}`, import.meta.url), "utf8");
 
 async function render(page, { today, work }, hash = "") {
-  const main = { addEventListener() {}, querySelectorAll: () => [] };
+  const main = { addEventListener() {}, querySelector: () => null, querySelectorAll: () => [] };
   const document = {
     readyState: "loading", getElementById: () => main, addEventListener() {},
     querySelector: () => null, querySelectorAll: () => [], documentElement: {},

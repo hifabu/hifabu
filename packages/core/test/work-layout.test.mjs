@@ -80,6 +80,7 @@ test("ACC-layout-19 TikTok 定时发布显示时间，到点才提示马上上�
   const time = [expected.getHours(), expected.getMinutes()].map((part) => String(part).padStart(2, "0")).join(":");
   assert.match(status("future"), new RegExp(`^已确认 · (今天|明天) ${time} 发布$`));
   assert.match(status("due"), /马上开始上传/);
+  assert.match(main.innerHTML, /data-select-publish="future"[^>]*aria-label="选择 TikTok/);
   assert.match(main.innerHTML, /class="wh-sum">上传于 今天 \d\d:\d\d · 发布 1 个平台<\/div>/);
 });
 
@@ -300,6 +301,7 @@ test("ACC-layout-03 标题只出现一次，一行一个平台并按要核对→
   const rows = [...listHtml.matchAll(/<div class="plat-row[^"]*" data-platform-row="([^"]+)" data-publish-id="([^"]+)"[\s\S]*?(?=<div class="plat-row|$)/g)];
   assert.equal(rows.length, 6);
   for (const [rowHtml, platform, pubId] of rows) {
+    assert.match(rowHtml, new RegExp(`data-select-publish="${pubId}"[^>]*aria-label="选择 [^"]+"`));
     // 每一行都有它用的封面小图按钮
     assert.match(rowHtml, /class="covb"[^>]*data-see-open="/, `${pubId} 应有封面小图按钮`);
     if (platform === "bilibili") {

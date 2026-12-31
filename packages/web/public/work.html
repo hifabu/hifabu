@@ -185,6 +185,15 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       <button class="btn" type="button" data-delete-confirm disabled>确认删除</button>
     </div>
   </dialog>
+  <dialog class="delete-dialog" id="publish-batch-dialog" aria-labelledby="publish-batch-title">
+    <h2 id="publish-batch-title">批量删除平台稿</h2>
+    <p data-batch-progress role="status" tabindex="-1"></p>
+    <div data-batch-plan></div>
+    <div class="acts">
+      <form method="dialog"><button class="btn" type="submit" autofocus>取消</button></form>
+      <button class="btn" type="button" data-batch-confirm hidden>确认删除</button>
+    </div>
+  </dialog>
 
 </div>
 <script src="/api.js"></script>
@@ -208,7 +217,10 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     retryId: null,
     opened: new Set(),
     ver: new Map(),
+    selectedPublishes: new Set(),
+    batchResult: null,
   };
+  let publishBatch;
   const panel = window.VKPanel(state);
   const {
     esc, BLANK, pfBadge, pfName, when, fmt, ratioText, ratioCls,
@@ -247,9 +259,13 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       work.cuts.find((cut) => cut.publishes.some((p) => hasEdit(p) || legacyDirectDraft(p))) ?? work.cuts[0])?.id ?? null;
   }
 
+  let workRead = 0;
+  let drawnWorkRead = 0;
   async function load({ advance = false, canDraw } = {}) {
+    const read = ++workRead;
     const { work } = await VK.work(id);
-    if (canDraw && !canDraw()) return false;
+    if (read < drawnWorkRead || (canDraw && !canDraw())) return false;
+    drawnWorkRead = read;
     if (canDraw && JSON.stringify(state.work) === JSON.stringify(work)) return;
     state.work = work;
     const publishId = params.get("publish");
@@ -523,8 +539,9 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     return `<button class="covb" type="button" data-see-open="${esc(cut.id)}" title="看${esc(name)}用的视频和封面" aria-label="看${esc(name)}用的视频和封面">${inner}</button>`;
   }
 
+  const deletePublishPath = (id) => `/api/publishes/${encodeURIComponent(id)}/delete`;
   const draftDeletePath = (p) => ["pending_confirm", "queued", "failed", "blocked", "expired", "skipped", "canceled"].includes(p.state)
-    ? `/api/publishes/${encodeURIComponent(p.id)}/delete` : "";
+    ? deletePublishPath(p.id) : "";
 
   function moreMenu(items, label = "更多操作", deletePath = "", deleteLabel = "删除") {
     const clean = items.filter(Boolean);
@@ -675,8 +692,53 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       draftHint + `<div class="ai-label-error" id="ai-label-error-${id}" role="status">${esc(error ?? "")}</div></div>`;
   }
 
+  function publishLabel({ p, cut, cutIndex }, showCut = state.work.cuts.length > 1) {
+    return [pfName(p.platform), p.accountName || p.handle,
+      showCut ? cutLabel(state.work, cut, cutIndex) : ""].filter(Boolean).join(" · ");
+  }
+
+  function publishCheckbox(entry, showCut) {
+    const id = entry.p.id;
+    return `<label class="publish-check"><input type="checkbox" data-select-publish="${esc(id)}" data-no-dirty ` +
+      `aria-label="选择 ${esc(publishLabel(entry, showCut))}"${state.selectedPublishes.has(id) ? " checked" : ""}></label>`;
+  }
+
+  const batchIssues = (rows) => `<ul>${rows.map(({ label, reason }) =>
+    `<li>${esc(label)}${reason ? `：${esc(reason)}` : ""}</li>`).join("")}</ul>`;
+
+  function publishSelectionHtml(count) {
+    const result = state.batchResult;
+    return (count ? `<div class="publish-selection">
+      <label class="publish-check"><input type="checkbox" id="select-publishes" data-no-dirty>全选</label>
+      <div class="publish-batch-actions" data-batch-actions hidden>
+        <span data-batch-count role="status"></span>
+        <button class="btn" type="button" data-publish-batch="skip">暂时挂起</button>
+        <button class="btn" type="button" data-publish-batch="delete">删除</button>
+        <button class="btn" type="button" data-publish-batch="clear">取消选择</button>
+      </div>
+    </div>` : "") + (result ? `<div class="panel publish-batch-result">
+      <p data-publish-batch-result role="status" tabindex="-1">${esc(result.summary)}</p>
+      ${result.issues.length ? `<details open><summary>查看各条结果</summary>${batchIssues(result.issues)}</details>` : ""}
+    </div>` : "");
+  }
+
+  function updatePublishSelection() {
+    const selectAll = main.querySelector("#select-publishes");
+    if (!selectAll) return;
+    const boxes = main.querySelectorAll("[data-select-publish]");
+    const count = state.selectedPublishes.size;
+    selectAll.checked = count === boxes.length;
+    selectAll.indeterminate = count > 0 && count < boxes.length;
+    for (const box of boxes) box.checked = state.selectedPublishes.has(box.dataset.selectPublish);
+    main.querySelector("[data-batch-actions]").hidden = !count;
+    main.querySelector("[data-batch-count]").textContent = publishBatch?.progress || `已选 ${count} 条`;
+  }
+
   function platformRowsSection(work, enTitle) {
     const entries = allEntries(work);
+    const publishCounts = new Map();
+    for (const { p } of entries) publishCounts.set(p.platform, (publishCounts.get(p.platform) ?? 0) + 1);
+    const checkbox = (entry) => publishCheckbox(entry, work.cuts.length > 1 && publishCounts.get(entry.p.platform) > 1);
     const soloEntries = entries.filter(({ p }) => PER_ITEM.has(p.platform) && !PUBLISHED.has(p.state) && !resultUnconfirmed(p));
     const restEntries = entries.filter((x) => !soloEntries.includes(x));
     const pfCounts = new Map();
@@ -790,7 +852,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       ].filter(Boolean);
 
       return `<div class="plat-row${bad ? " bad" : ""}${p.state === "skipped" ? " off" : ""}" data-platform-row="${esc(p.platform)}" data-publish-id="${esc(p.id)}">` +
-        `${pfBadge(p.platform, badgeState)}${rowCoverButton(p, cut)}` +
+        `${checkbox({ p, cut, cutIndex })}${pfBadge(p.platform, badgeState)}${rowCoverButton(p, cut)}` +
         `<div class="grow"><div class="t"><span>${esc(name)}</span>` +
         `${isDup ? `<span class="faint" data-dup-cut>${esc(cutLabel(work, cut, cutIndex))}</span>` : ""}` +
         `${p.accountName ? `<span class="faint">${esc(p.accountName)}</span>` : ""}${visibility ? `<span class="faint">${visibility}</span>` : ""}</div>${diffTitle}${aiLabelHtml(p)}</div>` +
@@ -812,13 +874,13 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       `<div class="acts">${m.canApply ? `<button class="btn sm" type="button" data-miss="${esc(m.accountId)}" data-cut="${esc(cut.id)}">补上</button>` : ""}</div></div>`
     ).join("");
 
-    const soloBlocks = soloEntries.map(({ p }) => {
+    const soloBlocks = soloEntries.map(({ p, cut, cutIndex }) => {
       const card = tkHtml(p, work, aiLabelHtml(p));
       const menu = moreMenu([], "更多：TikTok", draftDeletePath(p));
-      return menu ? `<div class="solo-delete">${menu}${card}</div>` : card;
+      return `<div class="publish-solo">${checkbox({ p, cut, cutIndex })}${menu ? `<div class="solo-delete">${menu}${card}</div>` : card}</div>`;
     }).join("");
     const panelHtml = (rows || missRows) ? `<div class="plat-list" data-platform-list>${rows}${missRows}</div>` : "";
-    return panelHtml + soloBlocks;
+    return publishSelectionHtml(entries.length) + panelHtml + soloBlocks;
   }
 
   /** 经过：整部作品按时间顺序记着的事（入库、已发布、已确认、核对、失败、不发、封面警告、发布提示）。 */
@@ -933,6 +995,10 @@ details.hist[open] summary::before{transform:rotate(90deg)}
 
   function render() {
     const work = state.work;
+    const liveIds = new Set(allPubs(work).map((p) => p.id));
+    for (const id of state.selectedPublishes) {
+      if (!liveIds.has(id)) state.selectedPublishes.delete(id);
+    }
     const title = `<div class="wh-title"><h1>${esc(work.title)}</h1>${moreMenu([panel.settleWorkButton(work.id)], "作品更多操作", `/api/works/${encodeURIComponent(work.id)}/delete`, "删除作品")}</div>`;
     const summary = `<div class="wh-sum">${esc(workSummary(work))}</div>`;
     document.title = `${work.title} · 作品详情 · Hifabu`;
@@ -980,6 +1046,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       historyHtml +
       `</div>`);
 
+    updatePublishSelection();
     for (const video of main.querySelectorAll("video[data-media]")) {
       video.addEventListener("error", () => {
         video.outerHTML = fallback(video.dataset.label || "这支成片", "成片文件读不到");
@@ -1096,8 +1163,195 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     }, null, { advance: true });
   }
 
+  const requestDelete = (id, body = {}) => VK.request(deletePublishPath(id), { method: "POST", body });
+
+  async function previewPublishDeletion(job, items) {
+    const previews = [];
+    let next = 0;
+    async function previewNext() {
+      while (!job.stopped && next < items.length) {
+        const index = next++;
+        const item = items[index];
+        try {
+          const plan = await requestDelete(item.id);
+          const row = plan.delete?.find((row) => row.publishId === item.id);
+          if (plan.preview && plan.canDelete && plan.version && row) {
+            previews[index] = { ...item, label: [pfName(row.platform), row.account, row.cutTitle].filter(Boolean).join(" · "), version: plan.version };
+          } else {
+            const reason = plan.blocked?.map(({ reason, nextStep }) => [reason, nextStep].filter(Boolean).join("。")).join("；");
+            previews[index] = { ...item, reason: reason || (plan.deleted?.includes(item.id) ? "这条已经删除" : "没收到可用的删除清单") };
+          }
+        } catch (err) {
+          previews[index] = { ...item, reason: `没查到删除清单：${err.message}` };
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(4, items.length) }, previewNext));
+    job.items = previews.filter(({ version }) => version);
+    job.skipped = previews.filter(({ version }) => !version);
+  }
+
+  const cannotSkip = (p) => {
+    if (p.state === "queued") return "已确认的稿不能挂起，可单独取消发布";
+    if (PUBLISHED.has(p.state)) return "已发布，不能挂起";
+    if (p.state === "skipped") return "已经挂起";
+    if (p.state === "canceled") return "已取消发布";
+    if (p.state === "auto_running" || p.state === "draft_running") return "正在发布，不能挂起";
+    return "当前状态不能挂起，仅等待确认的稿可以挂起";
+  };
+
+  function endPublishBatch() {
+    publishBatch = null;
+    panel.setActionBusy(false);
+    updatePublishSelection();
+  }
+
+  async function runPublishBatch(job) {
+    const deleting = job.action === "delete";
+    let succeeded = 0;
+    const issues = [];
+    const uncertain = [];
+    job.phase = "commit";
+    for (const [index, item] of job.items.entries()) {
+      if (job.stopped) {
+        job.skipped.push({ ...item, reason: "离开页面前还没处理" });
+        continue;
+      }
+      if (!state.selectedPublishes.has(item.id)) {
+        job.skipped.push({ ...item, reason: "这条已不在作品页" });
+        continue;
+      }
+      job.progress = `正在${deleting ? "删" : "挂起"}第 ${index + 1} / ${job.items.length} 条`;
+      updatePublishSelection();
+      if (job.progressNode) job.progressNode.textContent = job.progress;
+      try {
+        const result = deleting
+          ? await requestDelete(item.id, { version: item.version })
+          : await VK.skipPublish(item.id);
+        if (deleting ? result.deleted?.includes(item.id) : result.publishId === item.id && result.state === "skipped") {
+          succeeded++;
+          state.selectedPublishes.delete(item.id);
+        } else {
+          uncertain.push(item);
+        }
+      } catch (err) {
+        if (err.code) issues.push({ ...item, reason: err.message });
+        else uncertain.push(item);
+      }
+    }
+
+    let latest;
+    if (!job.stopped) {
+      try {
+        await load();
+        latest = new Map(allPubs(state.work).map((p) => [p.id, p]));
+      } catch (err) {
+        issues.push({ label: "作品页", reason: `刷新失败：${err.message}` });
+      }
+    }
+    let verified = 0;
+    for (const item of uncertain) {
+      const p = latest?.get(item.id);
+      const found = latest && (deleting ? !p : p?.state === "skipped");
+      if (found) {
+        verified++;
+        state.selectedPublishes.delete(item.id);
+      }
+      const checked = deleting ? (p ? "仍在作品页" : "已不在作品页") : (p?.state === "skipped" ? "已挂起" : p ? "未挂起" : "已不在作品页");
+      issues.push({ ...item, reason: latest ? `没收到结果，重新核对后${checked}` : "没收到结果，请刷新作品页核对" });
+    }
+    const failed = issues.filter(({ id }) => id).length - verified;
+    const summary = `${deleting ? "删了" : "挂起了"} ${succeeded} 条，${deleting ? "没删成" : "没挂起"} ${failed} 条，跳过 ${job.skipped.length} 条` +
+      (verified ? `。另有 ${verified} 条已在刷新后核对` : "") +
+      (!deleting && (succeeded || verified) ? "。已挂起的稿可以逐条恢复。" : "");
+    state.batchResult = { summary, issues: [...issues, ...job.skipped] };
+    job.phase = "done";
+    job.dialog?.close();
+    endPublishBatch();
+    render();
+    main.querySelector("[data-publish-batch-result]")?.focus();
+    if (!job.stopped) void shell.refreshTodo?.(null, { notify: true })?.catch(() => {});
+  }
+
+  let openPublishBatchDialog;
+  function setupPublishBatchDialog() {
+    const dialog = document.getElementById("publish-batch-dialog");
+    const progress = dialog.querySelector("[data-batch-progress]");
+    const plan = dialog.querySelector("[data-batch-plan]");
+    const confirm = dialog.querySelector("[data-batch-confirm]");
+    const cancel = dialog.querySelector("form button");
+    dialog.addEventListener("cancel", (event) => {
+      if (publishBatch?.phase === "commit") event.preventDefault();
+    });
+    dialog.addEventListener("close", () => {
+      if (dialog.open || publishBatch?.phase !== "confirm") return;
+      endPublishBatch();
+      main.querySelector(state.selectedPublishes.size ? '[data-publish-batch="delete"]' : "#select-publishes")?.focus();
+    });
+    confirm.addEventListener("click", () => {
+      const job = publishBatch;
+      if (job?.phase !== "confirm" || job.stopped || !job.items.length) return;
+      cancel.disabled = confirm.disabled = true;
+      progress.focus();
+      return runPublishBatch(job);
+    });
+    return (job) => {
+      Object.assign(job, { dialog, progressNode: progress, phase: "confirm", progress: "" });
+      updatePublishSelection();
+      progress.textContent = job.items.length ? "" : "这次没有可删的平台稿。";
+      plan.innerHTML = (job.items.length ? `<p>将删除 ${job.items.length} 条</p>${batchIssues(job.items)}` : "") +
+        (job.skipped.length ? `<p>跳过 ${job.skipped.length} 条</p>${batchIssues(job.skipped)}` : "") +
+        "<p>已经发到平台上的内容不会被删。</p>";
+      confirm.textContent = `确认删除（${job.items.length} 条）`;
+      confirm.hidden = !job.items.length;
+      cancel.disabled = confirm.disabled = false;
+      dialog.showModal();
+    };
+  }
+
+  async function startPublishBatch(action) {
+    if (panel.guard() || !state.selectedPublishes.size) return;
+    const entries = allEntries(state.work).filter(({ p }) => state.selectedPublishes.has(p.id));
+    const items = entries.map((entry) => ({ id: entry.p.id, state: entry.p.state, label: publishLabel(entry) }));
+    const job = publishBatch = { action, phase: "preview", stopped: false };
+    panel.setActionBusy(true);
+    if (action === "skip") {
+      job.items = items.filter(({ state }) => state === "pending_confirm");
+      job.skipped = items.filter(({ state }) => state !== "pending_confirm")
+        .map((item) => ({ ...item, reason: cannotSkip(item) }));
+      return runPublishBatch(job);
+    }
+    job.progress = "正在核对删除清单…";
+    updatePublishSelection();
+    await previewPublishDeletion(job, items);
+    if (job.stopped) { endPublishBatch(); return; }
+    openPublishBatchDialog ??= setupPublishBatchDialog();
+    openPublishBatchDialog(job);
+  }
+
+  // 导航时停止发送后续请求，已经发出的请求仍由发布机处理。
+  window.addEventListener("beforeunload", () => {
+    if (publishBatch?.phase === "commit") publishBatch.stopped = true;
+  });
+  window.addEventListener("pagehide", () => {
+    if (publishBatch) {
+      publishBatch.stopped = true;
+      if (publishBatch.phase === "confirm") publishBatch.dialog.close();
+    }
+  });
+
   main.addEventListener("change", async (event) => {
     const input = event.target;
+    const selectedId = input.dataset.selectPublish;
+    if (input.id === "select-publishes" || selectedId) {
+      if (!panel.actionBlocked()) {
+        if (!selectedId) state.selectedPublishes = new Set(input.checked ? allPubs(state.work).map((p) => p.id) : []);
+        else if (input.checked) state.selectedPublishes.add(selectedId);
+        else state.selectedPublishes.delete(selectedId);
+      }
+      updatePublishSelection();
+      return;
+    }
     const publishId = input.dataset.aiLabel;
     if (!publishId) return;
     const cut = state.work.cuts.find((c) => c.publishes.some((p) => p.id === publishId));
@@ -1133,9 +1387,16 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   });
 
   main.addEventListener("click", (event) => {
-    const el = event.target.closest("[data-see],[data-see-open],[data-see-close],[data-copy-toggle],[data-open-history],[data-cut],[data-more],[data-skip],[data-retry],[data-retry-again],[data-retry-cancel],[data-ack],[data-drop],[data-ver],[data-copy-published-edit],[data-mark-published-edit],[data-discard-published-edit],[data-settle-work],[data-delete-path]");
+    const el = event.target.closest("[data-publish-batch],[data-see],[data-see-open],[data-see-close],[data-copy-toggle],[data-open-history],[data-cut],[data-more],[data-skip],[data-retry],[data-retry-again],[data-retry-cancel],[data-ack],[data-drop],[data-ver],[data-copy-published-edit],[data-mark-published-edit],[data-discard-published-edit],[data-settle-work],[data-delete-path]");
     if (!el || panel.actionBlocked()) return;
     const d = el.dataset;
+    if (d.publishBatch === "clear") {
+      state.selectedPublishes.clear();
+      updatePublishSelection();
+      main.querySelector("#select-publishes")?.focus();
+      return;
+    }
+    if (d.publishBatch) return startPublishBatch(d.publishBatch);
     if (d.deletePath) { if (!panel.guard()) void openDelete(el); return; }
     if (d.settleWork) {
       return act(async () => {
@@ -1238,7 +1499,8 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     main.innerHTML = `<div class="hd"><h1>作品详情</h1></div><a class="crumb" href="/works">← 作品</a><div class="panel empty">读不到这个作品：${esc(err.message)}</div>`;
   }
 
-  const editing = () => Boolean(state.ed || state.retryId || main.querySelector("[data-review-form], [data-action-controls]:disabled"));
+  const editing = () => Boolean(state.ed || state.retryId || main.querySelector("[data-review-form]") ||
+    (!publishBatch && main.querySelector("[data-action-controls]:disabled")));
   const canRefreshVerification = () => !editing() && !shell.hasUnsavedInput();
   let readingVerification = false;
   shell.subscribeStream(async () => {

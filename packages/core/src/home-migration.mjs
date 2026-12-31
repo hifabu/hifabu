@@ -797,6 +797,7 @@ export async function migrateHome({
           remove(workspace, true);
           remove(markerFile + ".next");
         });
+        // A reboot can stop a service that a previous rollback restored.
         await step("restoreSystem", async (halfway) => {
           if (started("profile") && journal.oldProfile === "legacy") {
             await system("profile", "legacy", "restoreSystem", { recovering: true });
@@ -809,7 +810,7 @@ export async function migrateHome({
             await system("legacyService", journal.oldService, "restoreSystem", { recovering: true });
           }
           if (started("recovery")) await system("recovery", "absent", "restoreSystem", { recovering: true });
-        });
+        }, { repeat: true });
         remove(journalFile);
         return outcome("rolled_back", journal.rollbackReason);
       } catch (error) {

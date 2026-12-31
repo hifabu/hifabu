@@ -60,6 +60,21 @@ test("退回还原文件或系统动作期间也能再次断电", async (t) => {
   }
 });
 
+test("系统退回已记为完成后再次断电，重跑会恢复旧服务", async (t) => {
+  const f = fixture(t);
+  const before = f.snapshots();
+  await crash(t, f.root, "selfCheck", "recorded");
+  await crash(t, f.root, "restoreSystem", "recorded");
+
+  const stateFile = systemFile(f.root);
+  const state = json(stateFile);
+  assert.equal(state.legacyService, "running");
+  put(stateFile, JSON.stringify({ ...state, legacyService: "stopped" }));
+
+  assertRolledBack(f, before, await migrateHome(options(f.root)));
+  assert.equal(existsSync(join(recoveryDir(f.root), "journal.json")), false);
+});
+
 test("两种迁移方向都与持续写入 maker 的另一个进程共存", async (t) => {
   for (const direction of ["complete", "rolled_back"]) {
     await t.test(direction, async (t) => {

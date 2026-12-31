@@ -306,11 +306,13 @@ test("ACC-brand-15 database and staged JSON conversion can resume independently"
   const mode = statSync(configFile).mode;
   const inboxDelivery = join(stateDir, "inbox-relay", "account-identifier", "deliveries", "record.json");
   const relayDelivery = join(stateDir, "relay", "deliveries", "record.json");
+  const scopedRelayDelivery = join(stateDir, "relay", "A".repeat(26), "deliveries", "record.json");
   const delivery = (layout) => ({ id: "record", manifest: { source: layout.state, title: legacy.state,
     cuts: [{ versions: [{ asset: "blob:hash", meta: { cover: layout.log, body: legacy.state } }] }] },
     blobs: [{ name: "source.mp4", sha256: "digest", size: 10 }], state: "downloaded" });
   putJson(inboxDelivery, delivery(legacy));
   putJson(relayDelivery, delivery(legacy));
+  putJson(scopedRelayDelivery, delivery(legacy));
   const versioned = { manifest: { schema: "hifabu.delivery/1", work: { title: legacy.state } } };
   const versionedFile = join(dirname(inboxDelivery), "v1.json");
   putJson(versionedFile, versioned);
@@ -328,13 +330,14 @@ test("ACC-brand-15 database and staged JSON conversion can resume independently"
   assert.equal(text(configFile), originalConfig);
   assert.deepEqual(migrateDatabasePaths(db, mappings), noChanges);
   assert.deepEqual(migrateJsonPaths(staged, mappings), { completed: true, issues: [], changed: {
-    "config.json": 1, "daemon.json": 1, "tasks/*.js.pid.json": 1, "relay/deliveries": 1, "inbox-relay/deliveries": 1,
+    "config.json": 1, "daemon.json": 1, "tasks/*.js.pid.json": 1, "relay/deliveries": 2, "inbox-relay/deliveries": 1,
   } });
   assert.deepEqual(json(configFile), { ...config(current), larger_than_safe: 9223372036854775807 });
   assert.match(text(configFile), /"larger_than_safe":9223372036854775807/);
   assert.equal(statSync(configFile).mode, mode);
   assert.deepEqual(json(inboxDelivery), delivery(current));
   assert.deepEqual(json(relayDelivery), delivery(current));
+  assert.deepEqual(json(scopedRelayDelivery), delivery(current));
   assert.equal(text(versionedFile), JSON.stringify(versioned));
   assert.deepEqual(json(daemonFile), { pid: 9, socket: current.socket, started_at: 200 });
   assert.deepEqual(json(taskFile), { pid: 10, stopFile: stopFile(current) });

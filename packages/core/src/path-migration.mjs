@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { chmodSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from "node:path";
 import { atomicWriteSync } from "./atomic-file.mjs";
+import { relayAccountId } from "../../cloud/src/relay-control.mjs";
 import { isVersionedDelivery } from "../../relay/src/delivery-v1.mjs";
 
 class MigrationProblem extends Error {
@@ -348,11 +349,16 @@ export function migrateJsonPaths({ configDir, stateDir, relayDir = join(stateDir
       record(join(directory, name), `${location}[${i}]`, category, deliveryRecord);
     }
   }
-  deliveries(join(relayDir, "deliveries"), "relay/deliveries", "relay/deliveries", deliveryRecord);
-  const inbox = join(stateDir, "inbox-relay");
-  for (const [i, scope] of list(inbox, "inbox-relay", (entry) => entry.isDirectory() || entry.isSymbolicLink()).entries()) {
-    deliveries(join(inbox, scope, "deliveries"), `inbox-relay[${i}]/deliveries`, "inbox-relay/deliveries");
+  function scopedDeliveries(directory, location, category, matchesScope) {
+    const scopes = list(directory, location, (entry) =>
+      matchesScope(entry.name) && (entry.isDirectory() || entry.isSymbolicLink()));
+    for (const [i, scope] of scopes.entries()) {
+      deliveries(join(directory, scope, "deliveries"), `${location}[${i}]/deliveries`, category);
+    }
   }
+  deliveries(join(relayDir, "deliveries"), "relay/deliveries", "relay/deliveries", deliveryRecord);
+  scopedDeliveries(relayDir, "relay", "relay/deliveries", (scope) => relayAccountId.test(scope));
+  scopedDeliveries(join(stateDir, "inbox-relay"), "inbox-relay", "inbox-relay/deliveries", () => true);
 
   return { completed: issues.length === 0, changed, issues };
 }

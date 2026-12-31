@@ -272,7 +272,7 @@ function syncFileMode(file, permissions) {
   }
 }
 
-function copyTree(from, to, destination, translateLink, build) {
+function copyTree(from, to, destination, translateLink, build, recorded) {
   const info = missing(from);
   if (info.isDirectory()) {
     makeDirectory(to);
@@ -280,7 +280,7 @@ function copyTree(from, to, destination, translateLink, build) {
       const child = join(from, name);
       if (build?.skip === child) continue;
       const targetName = build?.from === child ? basename(build.to) : name;
-      copyTree(child, join(to, targetName), join(destination, targetName), translateLink, build);
+      copyTree(child, join(to, targetName), join(destination, targetName), translateLink, build, recorded);
     }
     chmodSync(to, mode(info));
     sync(to, true);
@@ -300,6 +300,11 @@ function copyTree(from, to, destination, translateLink, build) {
     symlinkSync(linkValue, to, type);
   } else {
     problem("程序或配置里有无法安全复制的文件");
+  }
+  if (!info.isDirectory()) {
+    const stamp = signature(info);
+    if (stamp !== signature(missing(from))) problem("复制时旧程序或配置仍在变化，已停止迁移");
+    recorded.set(from, stamp);
   }
 }
 
@@ -388,7 +393,7 @@ function buildFiles(legacy, current) {
     !readFileSync(legacy.build).equals(readFileSync(replacement)))) {
     problem("旧程序中两份构建信息不同，没能安全合并");
   }
-  return { from: legacy.build, to: current.build, skip: replacement };
+  return { from: legacy.build, to: current.build, skip: replacement, skippedStamp: signature(missing(replacement)) };
 }
 
 function databaseSummary(db) {
@@ -404,8 +409,8 @@ function databaseSummary(db) {
 // in the private snapshot. Opening the original even read-only can create a
 // WAL or shared-memory file there.
 async function backupDatabase(legacy, snapshot, target, verifyClosed, halfway) {
-  const sourceFiles = sqliteFiles(legacy.db).filter((file) => file !== legacy.db + "-shm");
-  const before = sourceFiles.map((file) => signature(missing(file)));
+  const before = new Map(sqliteFiles(legacy.db).map((file) => [file, signature(missing(file))]));
+  const sourceFiles = [...before.keys()].filter((file) => file !== legacy.db + "-shm");
   for (const file of sourceFiles) {
     const info = missing(file);
     if (!info) continue;
@@ -414,10 +419,10 @@ async function backupDatabase(legacy, snapshot, target, verifyClosed, halfway) {
   }
   await halfway();
   await verifyClosed();
-  if (before.some((value, index) => value !== signature(missing(sourceFiles[index])))) {
+  if (sourceFiles.some((file) => before.get(file) !== signature(missing(file)))) {
     problem("复制时旧数据库仍在变化，已停止迁移");
   }
-  if (!before[0]) problem("旧数据库已不在原位置");
+  if (!before.get(legacy.db)) problem("旧数据库已不在原位置");
   // The private source may need to replay a hot journal before it is read.
   chmodSync(snapshot, 0o600);
   for (const suffix of ["-wal", "-journal"]) {
@@ -449,6 +454,7 @@ async function backupDatabase(legacy, snapshot, target, verifyClosed, halfway) {
     destination.close();
   }
   sync(target);
+  return before;
 }
 
 function safePath(root, tail) {
@@ -504,13 +510,14 @@ function checkedCopySource(root, file) {
   return info && (info.isFile() || info.isSymbolicLink()) ? info : null;
 }
 
-function cleanupPlan(root, files) {
+function cleanupPlan(root, files, copied) {
   const leaves = new Map();
   const dirs = new Map();
   for (const file of files) {
     const info = checkedCopySource(root, file);
-    if (!info) continue;
-    leaves.set(relative(root, file), signature(info));
+    const stamp = signature(info);
+    if (!stamp || stamp !== copied.get(file)) continue;
+    leaves.set(relative(root, file), stamp);
     for (let parent = dirname(file); contains(root, parent); parent = dirname(parent)) {
       dirs.set(relative(root, parent), identity(missing(parent)));
     }
@@ -877,11 +884,13 @@ export async function migrateHome({
       const { mappings, translateLink } = mappedPaths(legacy, current,
         { legacy: old.absolute, current: next.absolute }, journal.moves);
       const build = buildFiles(legacy, current);
+      const copied = { config: new Map(), program: new Map() };
+      if (build?.skippedStamp) copied.program.set(build.skip, build.skippedStamp);
       await step("copy", async (halfway) => {
         for (const key of ["program", "config"]) {
           if (missing(legacy[key])) {
             ensureParents(dirname(current[key]));
-            copyTree(legacy[key], stageFor(key), current[key], translateLink, key === "program" ? build : null);
+            copyTree(legacy[key], stageFor(key), current[key], translateLink, key === "program" ? build : null, copied[key]);
             publishCopy(key);
           }
           if (key === "program") await halfway();
@@ -892,7 +901,8 @@ export async function migrateHome({
         ensureParents(current.state);
         makeDirectory(workspace);
         await checkDatabaseClosed();
-        await backupDatabase(legacy, join(workspace, "database-snapshot"), stageFor("db"), checkDatabaseClosed, halfway);
+        const copiedDatabase = await backupDatabase(legacy, join(workspace, "database-snapshot"),
+          stageFor("db"), checkDatabaseClosed, halfway);
         publishCopy("db");
         const db = new DatabaseSync(current.db, { readOnly: true });
         try {
@@ -903,9 +913,9 @@ export async function migrateHome({
             ...programFiles.map((file) => resolve(legacy.program, file)),
           ].filter((file) => file && !contains(join(legacy.program, "bin"), file)) : [];
           journal.cleanup = {
-            program: cleanupPlan(legacy.program, program),
-            config: cleanupPlan(legacy.config, copiedConfigFiles(legacy, db)),
-            state: cleanupPlan(legacy.state, sqliteFiles(legacy.db)),
+            program: cleanupPlan(legacy.program, program, copied.program),
+            config: cleanupPlan(legacy.config, copiedConfigFiles(legacy, db), copied.config),
+            state: cleanupPlan(legacy.state, sqliteFiles(legacy.db), copiedDatabase),
           };
           // The old state directory is shared with compatibility artifacts.
           journal.cleanup.state.dirs = [];

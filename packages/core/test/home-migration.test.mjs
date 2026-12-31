@@ -546,4 +546,20 @@ if (process.argv[2] === "--migration-child") {
     assert.deepEqual(snapshot(source), before);
     assert.equal(readFileSync(join(dest, "app", "program.mjs"), "utf8"), "program");
   });
+
+  test("已复制的旧程序或配置后来被改写，清理时保留用户的新内容", async (t) => {
+    const f = fixture(t);
+    const oldProgram = join(f.legacy.program, "app", "program.mjs");
+    const result = await migrateHome(options(f.root, { checkpoint({ step, phase }) {
+      if (step === "copy" && phase === "recorded") {
+        put(oldProgram, "user edited program");
+        put(f.legacy.configFile, '{"userEdit":true}');
+      }
+    } }));
+    assert.equal(result.status, "complete", JSON.stringify(result));
+    assert.equal(readFileSync(oldProgram, "utf8"), "user edited program");
+    assert.equal(json(f.legacy.configFile).userEdit, true);
+    assert.equal(readFileSync(join(f.current.program, "app", "program.mjs"), "utf8"), "program");
+    assert.equal(json(f.current.configFile).inboxDir, join(f.current.state, "inbox-files"));
+  });
 }

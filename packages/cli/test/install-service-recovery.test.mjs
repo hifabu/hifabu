@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
-import { test } from "node:test";
+import { describe, test } from "node:test";
 import { homePathLayouts, migrationDirectory } from "../../core/src/home-paths.mjs";
 import { signalTestProcess, stopTestServices } from "../../../scripts/ci/test-service-processes.mjs";
 
@@ -26,7 +26,7 @@ function put(file, data) {
   writeFileSync(file, data);
 }
 
-function start(t, args, env) {
+function start(t, args, env, trace) {
   const child = spawn(process.execPath, ["--no-warnings", ...args], { env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
   let stdout = "", stderr = "";
   child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
@@ -39,6 +39,7 @@ function start(t, args, env) {
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     await done;
   });
+  trace?.watch(args, child, () => ({ stdout, stderr }));
   return { child, done, output: () => stdout + stderr };
 }
 
@@ -84,11 +85,16 @@ function prepareNode(dir) {
   else copyFileSync(process.execPath, dest);
 }
 
-async function fixture(t) {
+async function fixture(t, trace) {
   const root = mkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "hfr-"));
   t.after(async () => {
-    await stopTestServices([root]);
-    rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+    try {
+      await stopTestServices([root]);
+      rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+    } catch (err) {
+      trace?.report();
+      throw err;
+    }
   });
   const port = await reservePort();
   const { current, legacy } = homePathLayouts(root);
@@ -160,7 +166,8 @@ async function fixture(t) {
     const checkpoint = join(root, name + ".checkpoint");
     return { ...env, HFR_POINT: point, HFR_CHECKPOINT: checkpoint, HFR_PREFIX: current.program };
   };
-  return { env, directory, current, legacy, port, root, runtime, hook, helper, settings, recovery: join(directory, "install.recovery.json") };
+  return { env, directory, current, legacy, port, root, runtime, hook, helper, settings, trace,
+    recovery: join(directory, "install.recovery.json") };
 }
 
 function inputs(f, name, version, { node = false, cancelFile } = {}) {
@@ -179,7 +186,7 @@ function startHelper(t, f, action, input) {
 }
 
 async function cmd(t, f, ...args) {
-  return start(t, [appEntry(join(f.current.program, "app")), ...args], f.env).done;
+  return start(t, [appEntry(join(f.current.program, "app")), ...args], f.env, f.trace).done;
 }
 
 async function initialService(t, f) {
@@ -320,50 +327,106 @@ function updatesScript() {
   ].join("\n");
 }
 
-test("ACC-brand-24 更新器、安装脚本和助手同时强制结束后恢复，升级清理失败仍报成功", { timeout: 26000 }, async (t) => {
-  const f = await fixture(t);
-  await initialService(t, f);
-  const base = await localRelease(t);
-  const env = {
-    ...f.settings("update", "after-publish"), HFR_PREFIX: join(f.current.program, "app"),
-    HIFABU_UPDATE_API: base, HFR_NODE: process.execPath, HFR_HELPER: f.helper,
-    HFR_INPUT: inputs(f, "interrupted-app", "2.0.0"),
+async function updateScenario(t, point, run) {
+  const began = performance.now();
+  const steps = [];
+  const children = [];
+  let reported = false;
+  const trace = {
+    step(name) { steps.push({ name, ms: Math.round(performance.now() - began) }); },
+    watch(args, child, output) { children.push({ args, child, output }); },
+    report,
   };
-  const updateArgs = [appEntry(join(f.current.program, "app")), "update", "--now"];
-  const update = start(t, updateArgs, env);
-  await until(() => existsSync(env.HFR_CHECKPOINT), update.output);
-  const { helper, shell, updater } = JSON.parse(readFileSync(env.HFR_CHECKPOINT, "utf8"));
-  try {
-    assert.equal(updater, update.child.pid);
-    assert.equal(new Set([helper, shell, updater]).size, 3);
-  } finally {
-    update.child.kill("SIGKILL");
-    for (const pid of new Set([shell, helper])) signalTestProcess(pid, "SIGKILL");
+  function report() {
+    if (reported) return;
+    reported = true;
+    t.diagnostic(`当前步骤：${steps.at(-1).name}（经过 ${Math.round(performance.now() - began)} ms）`);
+    t.diagnostic(`已到达步骤：${steps.map(({ name, ms }) => `${ms} ms ${name}`).join(" → ")}`);
+    for (const { args, child, output } of children) {
+      const { stdout, stderr } = output();
+      t.diagnostic(`子进程 ${child.pid} ${args.join(" ")}（退出码 ${child.exitCode}，信号 ${child.signalCode}）\nstdout:\n${stdout}\nstderr:\n${stderr}`);
+    }
   }
-  assert.equal((await update.done).signal, "SIGKILL");
-  assert.ok(existsSync(f.recovery));
-  const recovered = await start(t, [sourceCli, "service", "start"], f.env).done;
-  assert.equal(recovered.code, 0, recovered.stderr + recovered.stdout);
-  await assertService(t, f, "1.0.0");
 
-  const full = { ...env, HFR_POINT: "journal-full", HFR_INPUT: inputs(f, "disk-full-app", "2.0.0") };
-  const failed = await start(t, updateArgs, full).done;
-  assert.equal(failed.code, 1, failed.stderr + failed.stdout);
-  assert.match(JSON.parse(failed.stdout).reason, /安装日志磁盘写满/);
-  assert.ok(!existsSync(f.recovery));
-  assert.ok(!readdirSync(f.directory).some((name) => name.startsWith("install.cleanup-")));
-  assert.ok(!readdirSync(f.current.program).some((name) => name.startsWith(".install-")));
-  await assertService(t, f, "1.0.0");
+  trace.step("准备独立安装目录");
+  t.signal.addEventListener("abort", report, { once: true });
+  try {
+    const f = await fixture(t, trace);
+    trace.step("初始化并启动旧服务");
+    await initialService(t, f);
+    trace.step("准备离线发布源和更新输入");
+    const env = {
+      ...f.settings("update", point), HFR_PREFIX: join(f.current.program, "app"),
+      HIFABU_UPDATE_API: await localRelease(t), HFR_NODE: process.execPath, HFR_HELPER: f.helper,
+      HFR_INPUT: inputs(f, "update-app", "2.0.0"),
+    };
+    const updateArgs = [appEntry(join(f.current.program, "app")), "update", "--now"];
+    await run(f, env, updateArgs, trace);
+    trace.step("清理测试进程和目录");
+  } catch (err) {
+    report();
+    throw err;
+  } finally {
+    t.after(() => { t.signal.removeEventListener("abort", report); });
+  }
+}
 
-  const next = { ...env, HFR_POINT: "busy-cleanup", HFR_INPUT: inputs(f, "new-app", "2.0.0") };
-  const successful = await start(t, ["--import", pathToFileURL(f.hook).href, ...updateArgs], next).done;
-  assert.equal(successful.code, 0, successful.stderr + successful.stdout);
-  assert.equal(JSON.parse(successful.stdout).updated, true);
-  assert.match(successful.stderr, /暂存目录稍后清理/);
-  assert.ok(!existsSync(f.recovery));
-  assert.ok(readdirSync(f.directory).some((name) => name.startsWith("install.cleanup-")));
-  const cleaned = await start(t, [sourceCli, "service", "start"], f.env).done;
-  assert.equal(cleaned.code, 0, cleaned.stderr + cleaned.stdout);
-  assert.ok(!readdirSync(f.directory).some((name) => name.startsWith("install.cleanup-")));
-  await assertService(t, f, "2.0.0");
+describe("ACC-brand-24 更新中断与清理", { timeout: 26000, concurrency: 3 }, () => {
+  test("更新器、安装脚本和助手同时强制结束后恢复", async (t) => {
+    await updateScenario(t, "after-publish", async (f, env, updateArgs, trace) => {
+      trace.step("等待更新发布程序");
+      const update = start(t, updateArgs, env, trace);
+      await until(() => existsSync(env.HFR_CHECKPOINT), update.output);
+      const { helper, shell, updater } = JSON.parse(readFileSync(env.HFR_CHECKPOINT, "utf8"));
+      trace.step("强制结束三个进程并核对恢复记录");
+      try {
+        assert.equal(updater, update.child.pid);
+        assert.equal(new Set([helper, shell, updater]).size, 3);
+      } finally {
+        update.child.kill("SIGKILL");
+        for (const pid of new Set([shell, helper])) signalTestProcess(pid, "SIGKILL");
+      }
+      assert.equal((await update.done).signal, "SIGKILL");
+      assert.ok(existsSync(f.recovery));
+
+      trace.step("启动服务触发恢复");
+      const recovered = await start(t, [sourceCli, "service", "start"], f.env, trace).done;
+      assert.equal(recovered.code, 0, recovered.stderr + recovered.stdout);
+      trace.step("核对恢复后的旧服务");
+      await assertService(t, f, "1.0.0");
+    });
+  });
+
+  test("写恢复记录时磁盘写满，升级失败并清除暂存", async (t) => {
+    await updateScenario(t, "journal-full", async (f, env, updateArgs, trace) => {
+      trace.step("更新时模拟恢复记录写入失败");
+      const failed = await start(t, updateArgs, env, trace).done;
+      assert.equal(failed.code, 1, failed.stderr + failed.stdout);
+      assert.match(JSON.parse(failed.stdout).reason, /安装日志磁盘写满/);
+      trace.step("核对暂存已清除且旧服务正常");
+      assert.ok(!existsSync(f.recovery));
+      assert.ok(!readdirSync(f.directory).some((name) => name.startsWith("install.cleanup-")));
+      assert.ok(!readdirSync(f.current.program).some((name) => name.startsWith(".install-")));
+      await assertService(t, f, "1.0.0");
+    });
+  });
+
+  test("提交后清理被占用仍报成功，下次命令继续清理", async (t) => {
+    await updateScenario(t, "busy-cleanup", async (f, env, updateArgs, trace) => {
+      trace.step("等待更新提交并报告暂存被占用");
+      const successful = await start(t, ["--import", pathToFileURL(f.hook).href, ...updateArgs], env, trace).done;
+      assert.equal(successful.code, 0, successful.stderr + successful.stdout);
+      assert.equal(JSON.parse(successful.stdout).updated, true);
+      assert.match(successful.stderr, /暂存目录稍后清理/);
+      assert.ok(!existsSync(f.recovery));
+      assert.ok(readdirSync(f.directory).some((name) => name.startsWith("install.cleanup-")));
+
+      trace.step("运行下一条服务命令完成清理");
+      const cleaned = await start(t, [sourceCli, "service", "start"], f.env, trace).done;
+      assert.equal(cleaned.code, 0, cleaned.stderr + cleaned.stdout);
+      assert.ok(!readdirSync(f.directory).some((name) => name.startsWith("install.cleanup-")));
+      trace.step("核对清理后的新服务");
+      await assertService(t, f, "2.0.0");
+    });
+  });
 });

@@ -298,7 +298,7 @@ test("ACC-delete-13 删过的作品先认出来：账号组没了也不提示去
   assert.notEqual((await f.handlers["relay.accept"](answer(question))).workId, f.workId);
 });
 
-test("ACC-delete-06/10/11/13 直连与中转共享询问，重新收下直连的投递回报新作品", async (t) => {
+test("ACC-delete-06/10/11/13/18/19 直连保留原发布状态，重新收下生成待确认的新稿，中转旧回执保持原样", async (t) => {
   const f = await fixture(t, "direct");
   const accountId = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
   const device = { deviceId: "01ARZ3NDEKTSV4RRFFQ69G5FAX", accountId };
@@ -331,16 +331,28 @@ test("ACC-delete-06/10/11/13 直连与中转共享询问，重新收下直连的
   const originalPublishes = original.summary.drafts.map(({ publishId }) => publishId);
   assert.ok(originalPublishes.length);
   const readFrozen = () => getDeliveryStatus({ url: directUrl, token: direct.pullToken, id: originalId });
-  remove(receiver, "work.delete", { workId: f.workId });
+  const [published, pending] = originalPublishes;
+  core.transitionPublish(published, "queued");
+  core.transitionPublish(published, "auto_running");
+  core.transitionPublish(published, "published_limited", { patch: { published_at: Date.now(), external_id: "BV0123456789" } });
+  remove(receiver, "publish.delete", { publishId: published });
+  const partial = await getDeliveryStatus({ ...cfg, id: originalId });
+  assert.deepEqual(partial.summary.drafts.map(({ publishId }) => publishId), [pending]);
+  assert.deepEqual(partial.summary.deleted.map(({ publishId, state, reason }) => [publishId, state, reason]),
+    [[published, "published_limited", "已发布，发布机上已删除"]]);
+  assert.match(deliveryStatusView(partial).message, /已发布，发布机上已删除/);
+  assert.equal(remove(receiver, "publish.delete", { publishId: pending }).workRemoved, true);
   const before = snapshot();
   const remoteId = await f.send();
   await receiver["relay.pull"]();
   const [old] = receiver["relay.status"]().waiting;
   assert.equal(old.id, remoteId);
+  assert.match(old.reason, /平台上的作品还在.*重新收下/);
   const id = await f.send(manifest(), cfg);
   await inbox.pendingPull();
   const waiting = receiver["relay.status"]().waiting;
   assert.deepEqual(waiting.map((row) => [row.id, row.route, row.errorCode]), [[id, "direct", "delivery_work_deleted"]]);
+  assert.match(waiting[0].reason, /平台上的作品还在.*重新收下/);
   assert.deepEqual(snapshot(), before);
   assert.throws(() => receiver["relay.decline"](answer(old)), { code: "delivery_question_stale" });
   const fresh = await receiver["relay.accept"](answer(waiting[0]));
@@ -349,12 +361,21 @@ test("ACC-delete-06/10/11/13 直连与中转共享询问，重新收下直连的
   const receipt = await getDeliveryStatus({ url: directUrl, token: direct.pullToken, id });
   assert.equal(receipt.state, "ingested");
   assert.equal(receipt.summary.workId, fresh.workId);
+  assert.equal(receipt.summary.drafts.length, originalPublishes.length);
+  for (const { publishId } of receipt.summary.drafts) {
+    assert.equal(store.getPublish(publishId).state, "pending_confirm");
+    assert.ok(!originalPublishes.includes(publishId));
+  }
   const reread = await getDeliveryStatus({ ...cfg, id: originalId });
   assert.equal(reread.summary.workDeleted, true);
   assert.equal(reread.summary.workId, f.workId);
   assert.deepEqual(reread.summary.drafts, []);
   assert.deepEqual(reread.summary.deleted.map(({ publishId }) => publishId).sort(), originalPublishes.sort());
-  assert.ok(reread.summary.deleted.every(({ state, deleted }) => state === "canceled" && deleted));
+  assert.deepEqual(new Map(reread.summary.deleted.map(({ publishId, state, deleted }) => [publishId, [state, deleted]])),
+    new Map([[published, ["published_limited", true]], [pending, ["canceled", true]]]));
+  assert.equal(deliveryStatusView(reread).label, "已删除");
+  assert.match(deliveryStatusView(reread).message, /已发布，发布机上已删除/);
+  assert.deepEqual((await f.read(f.initialId)).summary.deleted, undefined);
   assert.equal((await readFrozen()).summary.workDeleted, undefined);
   assert.deepEqual((await readFrozen()).summary, original.summary);
   const { id: _id, group, manifest: frozenManifest, blobs } = original;
@@ -391,7 +412,7 @@ test("ACC-delete-04/07/12、ACC-iface-02 还留着已发布记录的作品照常
   const publishRow = () => core.open().prepare("SELECT * FROM publish WHERE id = ?").get(sent);
   const published = publishRow();
   const publishedCopy = store.resolvePublishCopy(sent);
-  assert.equal(remove(f.handlers, "work.delete", { workId: f.workId }).workRemoved, false);
+  assert.equal(remove(f.handlers, "publish.delete", { publishId: deleted }).workRemoved, undefined);
   const id = await f.send(manifest("第一期", ["long.mp4", "second.mp4"]));
   assert.deepEqual((await f.handlers["relay.pull"]()).ingested, [id]);
   const work = store.showWork(f.workId);

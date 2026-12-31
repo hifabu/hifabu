@@ -230,7 +230,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     blocked, blockerHtml, isCopyBlocker, loginAdvisory, loginAccountId, pendingLoginHtml, reconfirmReason,
     nowBlocked, nowBlockHtml, sendingNow, isEditable, editableOf, skippedRow, canceledRow, duplicateNotes, duplicateHint, pausedOf,
     canDrop, forcedPrivate, needsAttention, dropMessage, openPublished, publishedLinkLabel, studioLabel, studioHome, studioVideo, markPublic,
-    detHtml, reloginText, reloginLink, planAt, needsTime, seenOf, approveTogether, chooseTime, fitDeleteMenus,
+    detHtml, reloginText, reloginLink, planAt, needsTime, seenOf, approveTogether, chooseTime, fitDeleteMenus, deletePlatformNotice,
   } = panel;
   fitDeleteMenus(document.getElementById("main"));
 
@@ -540,7 +540,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   }
 
   const deletePublishPath = (id) => `/api/publishes/${encodeURIComponent(id)}/delete`;
-  const draftDeletePath = (p) => ["pending_confirm", "queued", "failed", "blocked", "expired", "skipped", "canceled"].includes(p.state)
+  const draftDeletePath = (p) => PUBLISHED.has(p.state) || ["pending_confirm", "queued", "failed", "blocked", "expired", "skipped", "canceled"].includes(p.state)
     ? deletePublishPath(p.id) : "";
 
   function moreMenu(items, label = "更多操作", deletePath = "", deleteLabel = "删除") {
@@ -571,8 +571,9 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       const list = await VK.request(path, { method: "POST", body: {} });
       if (!current()) return;
       if (!(list.removesWork || list.delete?.length)) {
-        slot.innerHTML = anchor.hasAttribute("data-delete-empty")
-          ? '<span class="delete-menu-note">没有可删的内容</span>' : "";
+        const blocked = list.blocked?.map(({ reason, nextStep }) => [reason, nextStep].filter(Boolean).join("。"));
+        slot.innerHTML = blocked?.length || anchor.hasAttribute("data-delete-empty")
+          ? `<span class="delete-menu-note">${esc(blocked?.join("；") || "没有可删的内容")}</span>` : "";
         return;
       }
       slot.innerHTML = `<button class="more-item" type="button" data-delete-path="${esc(path)}">${esc(anchor.dataset.deleteLabel)}</button>`;
@@ -614,7 +615,8 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       const section = (label, rows) => `<p><b>${label}${rows.length} 条</b></p>` +
         (rows.length ? `<ul>${rows.map((row) => `<li>${esc([row.cutTitle, pfName(row.platform), row.account].filter(Boolean).join(" · "))}：${esc(row.reason)}${row.nextStep ? `。${esc(row.nextStep)}` : ""}</li>`).join("")}</ul>` : "");
       deleteList.innerHTML = `<p>「${esc(list.title)}」${list.removesWork ? "将从作品列表移除。" : ""}</p>` +
-        section(list.canDelete ? "将删除 " : "可删 ", list.delete) + section("留下 ", list.keep) + section("不能删 ", list.blocked) +
+        section(list.canDelete ? "将删除 " : "可删 ", list.delete) + (list.keep.length ? section("保留历史记录 ", list.keep) : "") +
+        (list.blocked.length ? section("不能删 ", list.blocked) : "") +
         `<p class="sub">${esc(list.note)}</p>`;
       deleteConfirm.disabled = !list.canDelete;
     }
@@ -1209,6 +1211,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   async function runPublishBatch(job) {
     const deleting = job.action === "delete";
     let succeeded = 0;
+    let workRemoved = false;
     const issues = [];
     const uncertain = [];
     job.phase = "commit";
@@ -1230,6 +1233,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
           : await VK.skipPublish(item.id);
         if (deleting ? result.deleted?.includes(item.id) : result.publishId === item.id && result.state === "skipped") {
           succeeded++;
+          if (deleting && result.workRemoved) workRemoved = true;
           state.selectedPublishes.delete(item.id);
         } else {
           uncertain.push(item);
@@ -1241,12 +1245,16 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     }
 
     let latest;
-    if (!job.stopped) {
+    if (workRemoved) latest = new Map();
+    else if (!job.stopped) {
       try {
         await load();
         latest = new Map(allPubs(state.work).map((p) => [p.id, p]));
       } catch (err) {
-        issues.push({ label: "作品页", reason: `刷新失败：${err.message}` });
+        if (deleting && err.code === "work_deleted") {
+          workRemoved = true;
+          latest = new Map();
+        } else issues.push({ label: "作品页", reason: `刷新失败：${err.message}` });
       }
     }
     let verified = 0;
@@ -1268,6 +1276,12 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     job.phase = "done";
     job.dialog?.close();
     endPublishBatch();
+    if (workRemoved && !job.stopped) {
+      const details = state.batchResult.issues.map(({ label, reason }) => `${label}：${reason}`);
+      window.sessionStorage?.setItem("vk.deleteResult", [summary, ...details].join("。"));
+      location.assign("/works");
+      return;
+    }
     render();
     main.querySelector("[data-publish-batch-result]")?.focus();
     if (!job.stopped) void shell.refreshTodo?.(null, { notify: true })?.catch(() => {});
@@ -1301,7 +1315,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       progress.textContent = job.items.length ? "" : "这次没有可删的平台稿。";
       plan.innerHTML = (job.items.length ? `<p>将删除 ${job.items.length} 条</p>${batchIssues(job.items)}` : "") +
         (job.skipped.length ? `<p>跳过 ${job.skipped.length} 条</p>${batchIssues(job.skipped)}` : "") +
-        "<p>已经发到平台上的内容不会被删。</p>";
+        `<p>${esc(deletePlatformNotice)}</p>`;
       confirm.textContent = `确认删除（${job.items.length} 条）`;
       confirm.hidden = !job.items.length;
       cancel.disabled = confirm.disabled = false;

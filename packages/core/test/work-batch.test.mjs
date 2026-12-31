@@ -112,40 +112,42 @@ function deleteApi(work, commits, override = async () => {}) {
     }
     assert.deepEqual(Object.keys(body), []);
     const row = { publishId: id, platform: publish.platform, account: publish.accountName };
-    const blocked = publish.state === "published";
+    const blocked = ["auto_running", "draft_running"].includes(publish.state);
     return {
       preview: true, canDelete: !blocked, version: `preview-${id}`,
       delete: blocked ? [] : [row],
-      blocked: blocked ? [{ ...row, reason: "已发布", nextStep: "到平台处理" }] : [],
+      blocked: blocked ? [{ ...row, reason: "正在发布", nextStep: "等它结束再看" }] : [],
     };
   };
 }
 
-test("ACC-delete-16 混选删除只确认一次，逐条照原清单执行，冲突和跳过保留勾选", async () => {
+test("ACC-delete-16/17 混选删除含已发布稿，只确认一次，冲突和正在发布的稿保留勾选", async () => {
   const work = fixture();
+  work.cuts[0].publishes.push({ id: "running", platform: "shipinhao", accountName: "在发账号", state: "auto_running" });
   const commits = [];
   const page = await openPage(work, { request: deleteApi(work, commits, async (id) => {
     if (id === "queued") throw Object.assign(new Error("清单变了，请重新查看"), { code: "delete_list_changed" });
   }) });
   assert.equal(page.control("[data-batch-actions]").hidden, true);
   await page.all();
-  assert.equal(page.control("[data-batch-count]").textContent, "已选 4 条");
+  assert.equal(page.control("[data-batch-count]").textContent, "已选 5 条");
   await page.click("delete");
   assert.deepEqual(commits, []);
   assert.equal(page.opens(), 1);
   assert.match(page.control("[data-batch-plan]").innerHTML, /YouTube · 等待频道[\s\S]*B站 · 预约频道/);
-  assert.match(page.control("[data-batch-plan]").innerHTML, /TikTok · 已发账号：已发布。到平台处理/);
-  assert.match(page.control("[data-batch-plan]").innerHTML, /已经发到平台上的内容不会被删/);
+  assert.match(page.control("[data-batch-plan]").innerHTML, /TikTok · 已发账号/);
+  assert.match(page.control("[data-batch-plan]").innerHTML, /视频号 · 在发账号：正在发布。等它结束再看/);
+  assert.match(page.control("[data-batch-plan]").innerHTML, /平台上的作品还在，要撤下请到平台处理/);
   await page.confirm();
-  assert.deepEqual(commits, [["pending", "preview-pending"], ["queued", "preview-queued"], ["other", "preview-other"]]);
+  assert.deepEqual(commits, [["pending", "preview-pending"], ["queued", "preview-queued"], ["published", "preview-published"], ["other", "preview-other"]]);
   assert.equal(page.opens(), 1);
-  assert.match(page.main.innerHTML, /删了 2 条，没删成 1 条，跳过 1 条/);
+  assert.match(page.main.innerHTML, /删了 3 条，没删成 1 条，跳过 1 条/);
   assert.match(page.main.innerHTML, /清单变了，请重新查看/);
-  assert.doesNotMatch(page.main.innerHTML, /data-select-publish="(?:pending|other)"/);
-  assert.ok(page.checked("queued") && page.checked("published"));
+  assert.doesNotMatch(page.main.innerHTML, /data-select-publish="(?:pending|published|other)"/);
+  assert.ok(page.checked("queued") && page.checked("running"));
   await page.click("clear");
   assert.equal(page.control("[data-batch-actions]").hidden, true);
-  assert.ok(!page.checked("queued") && !page.checked("published"));
+  assert.ok(!page.checked("queued") && !page.checked("running"));
 });
 
 test("ACC-delete-16 混选挂起仅提交待确认稿，单条失败不阻断且保持勾选", async () => {
@@ -183,7 +185,7 @@ test("ACC-delete-16 操作中刷新保留还在的稿件选择，去掉已消失
   await page.all();
   await page.click("delete");
   const running = page.confirm();
-  assert.equal(page.control("[data-batch-progress]").textContent, "正在删第 1 / 3 条");
+  assert.equal(page.control("[data-batch-progress]").textContent, "正在删第 1 / 4 条");
   work.cuts[0].publishes.pop();
   await page.refresh();
   assert.equal(page.control("[data-action-controls]").disabled, true);
@@ -192,9 +194,9 @@ test("ACC-delete-16 操作中刷新保留还在的稿件选择，去掉已消失
   assert.doesNotMatch(page.main.innerHTML, /data-select-publish="other"/);
   release();
   await running;
-  assert.deepEqual(commits.map(([id]) => id), ["pending", "queued"]);
+  assert.deepEqual(commits.map(([id]) => id), ["pending", "queued", "published"]);
   assert.match(page.main.innerHTML, /这条已不在作品页/);
-  assert.equal(page.control("[data-batch-count]").textContent, "已选 1 条");
+  assert.equal(page.control("[data-batch-count]").textContent, "已选 0 条");
 });
 
 test("ACC-delete-16 删除没收到回执时重新读取实际状态，只有明确回执计入已删", async () => {
@@ -217,15 +219,16 @@ test("ACC-delete-16 删除没收到回执时重新读取实际状态，只有明
 test("ACC-delete-16 预览没有可删稿件时不给确认按钮，取消后保留勾选", async () => {
   const commits = [];
   const work = fixture();
+  work.cuts[0].publishes.push({ id: "running", platform: "shipinhao", accountName: "在发账号", state: "auto_running" });
   const page = await openPage(work, { request: deleteApi(work, commits) });
-  await page.select("published");
+  await page.select("running");
   await page.click("delete");
   assert.equal(page.control("[data-batch-confirm]").hidden, true);
   await page.confirm();
   assert.deepEqual(commits, []);
   page.dialog.close();
   assert.equal(page.control("[data-action-controls]").disabled, false);
-  assert.equal(page.checked("published"), true);
+  assert.equal(page.checked("running"), true);
 });
 
 test("ACC-delete-16 页面离开后不发送下一条删除", async () => {

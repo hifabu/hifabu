@@ -18,7 +18,7 @@ import { offlineError } from "./daemon.mjs";
 import { inactiveInboxStatus } from "./publisher-inbox.mjs";
 import { ping, pullOnce } from "../../relay/src/index.mjs";
 import { listDeliveries, relayConnectionKey } from "../../relay/src/client.mjs";
-import { deletedDeliveryDeclined, deletedDeliveryQuestion, deletedDraftMessage, publisherDeclined, supersededDelivery, WORK_DELETED_DELIVERY } from "../../relay/src/status.mjs";
+import { deletedDeliveryDeclined, deletedDeliveryQuestion, deletedDeliveryReceipt, publisherDeclined, supersededDelivery, WORK_DELETED_DELIVERY } from "../../relay/src/status.mjs";
 import { deliveryInboxPaths, verifyDeliveryInbox } from "../../relay/src/puller.mjs";
 import { ACCEPTED_DELIVERY_SCHEMAS, DELIVERY_FEATURES, assertCutPlatforms, deliveryFileKey, isVersionedDelivery, looksLikeLocalPath, usesCutCovers, usesCutTargets, usesPublishTimes } from "../../relay/src/delivery-v1.mjs";
 import { queueCollect, queueListNow, MAX_ATTEMPTS } from "./runner.mjs";
@@ -411,6 +411,20 @@ async function collectAccountList(run, budget, adapters, { now = Date.now, rando
  * `updater.apply({ now })` 由 CLI 那一层给（更新要动服务和程序目录）。
  */
 export function createCoreHandlers({ adapters = [], log = () => {}, doctor = null, updater = null, uploadQueue = null, machineRelay = () => null, inbox = () => null, rescheduleDelivery, offline = false, collectClock = {}, samples = {} } = {}) {
+  function deletionContext({ version, workId, publishId }) {
+    if (version == null || offline) return { log };
+    try {
+      const access = samples.access?.();
+      return { log, cloudAccount: access?.current() ? access.account : null };
+    } catch (err) {
+      const message = "这次无法核对发布机的 Hifabu 账号，删除记录只留在本机。";
+      log(`[stats] ${message}`);
+      emit({ type: "stats.delete_account_unavailable", severity: "warn", payload: {
+        workId, publishId, error_code: err.code ?? "cloud_credential_unreadable", message,
+      } });
+      return { log };
+    }
+  }
   const byPlatform = new Map(adapters.map((a) => [a.platform, a]));
   const listPlatforms = Object.fromEntries(adapters.filter((a) => ["api", "web"].includes(a.list)).map((a) => [a.platform, a.list]));
   let collectionHold = (id) => egress.pausedAccountIds().includes(id) ? "网络出口的位置变了，恢复后再采集" : null;
@@ -1097,7 +1111,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       for (const x of r.created) created.push({ cutId: cut.id, publishId: x.publishId });
       for (const x of r.skipped) (refreshed.has(x.publishId) ? updated : kept).push({ cutId: cut.id, publishId: x.publishId });
       for (const row of store.deletedDeliveryDrafts(cut.id, group.id)) {
-        deleted.push({ ...row, cutId: cut.id, cut: cut.title, state: "canceled", deleted: true, reason: deletedDraftMessage });
+        deleted.push(deletedDeliveryReceipt({ ...row, cutId: cut.id, cut: cut.title }));
       }
       for (const x of r.rejected) rejected.push({ ...x, account: accountNames.get(x.accountId) || x.handle, cutId: cut.id });
       const keptForCut = [];
@@ -1445,7 +1459,9 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         const question = store.getDeletedDelivery(accountId, d.id);
         if (question?.state === "waiting") {
           const { workId, version } = question;
-          throw Object.assign(new Error(deletedDeliveryQuestion), { code: WORK_DELETED_DELIVERY, action: { workId, version } });
+          const reason = store.workHasDeletedPublishedDrafts(workId)
+            ? `平台上的作品还在。${deletedDeliveryQuestion}` : deletedDeliveryQuestion;
+          throw Object.assign(new Error(reason), { code: WORK_DELETED_DELIVERY, action: { workId, version } });
         }
         const result = store.inTransaction(() => {
           const known = getDeliveryRecord(cfg, d.id);
@@ -1861,7 +1877,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
 
     "work.settle": store.settleWork,
     "work.delete": (args) => {
-      const result = store.deleteWork(args, { log });
+      const result = store.deleteWork(args, deletionContext(args));
       for (const id of result.deleted ?? []) retryReady.delete(id);
       return result;
     },
@@ -2499,7 +2515,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     },
 
     "publish.delete": (args) => {
-      const result = store.deletePublish(args);
+      const result = store.deletePublish(args, deletionContext(args));
       if (!result.preview) retryReady.delete(args.publishId);
       return result;
     },

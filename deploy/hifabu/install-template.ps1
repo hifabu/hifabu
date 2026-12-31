@@ -34,6 +34,55 @@
         [Environment]::SetEnvironmentVariable($name, $value, 'Process')
     }
 
+    function Invoke-InstallHelper($node, $entry, $module, $inputs, $cancelFile) {
+        # Keep the helper outside the PowerShell console's Ctrl-C process group.
+        # Cancellation is sent explicitly so the helper can finish its rollback.
+        $info = New-Object Diagnostics.ProcessStartInfo
+        $info.FileName = $node
+        $info.Arguments = '--no-warnings "{0}" "{1}" "{2}"' -f $entry, $module, $inputs
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $info.StandardOutputEncoding = $utf8
+        $info.StandardErrorEncoding = $utf8
+        $process = [Diagnostics.Process]::Start($info)
+        $stdout = $process.StandardOutput.ReadLineAsync()
+        $stderr = $process.StandardError.ReadLineAsync()
+        $pump = {
+            while ($null -ne $stdout -and $stdout.IsCompleted) {
+                $line = $stdout.GetAwaiter().GetResult()
+                $stdout = $null
+                if ($null -ne $line) {
+                    [Console]::WriteLine($line)
+                    $stdout = $process.StandardOutput.ReadLineAsync()
+                }
+            }
+            while ($null -ne $stderr -and $stderr.IsCompleted) {
+                $line = $stderr.GetAwaiter().GetResult()
+                $stderr = $null
+                if ($null -ne $line) {
+                    [Console]::Error.WriteLine($line)
+                    $stderr = $process.StandardError.ReadLineAsync()
+                }
+            }
+        }
+        try {
+            while (!$process.HasExited -or $null -ne $stdout -or $null -ne $stderr) {
+                . $pump
+                Start-Sleep -Milliseconds 25
+            }
+            return $process.ExitCode
+        } finally {
+            if (!$process.HasExited) {
+                [IO.File]::WriteAllText($cancelFile, 'SIGINT', $utf8)
+                while (!$process.WaitForExit(25)) { . $pump }
+            }
+            . $pump
+            $process.Dispose()
+        }
+    }
+
     function Save-Asset($asset, $output, $name, $overrideUrl) {
         if (!$asset -or $asset.sha256 -cnotmatch '^[0-9a-f]{64}$') {
             throw "发版清单缺少 $name 的 SHA-256"
@@ -235,8 +284,9 @@ exit /b %ERRORLEVEL%
         [IO.File]::Copy($nodeExe, $helperNode)
         $resultFile = Join-Path $stage 'install-result.json'
         $configFile = Join-Path $stage 'installer-input.json'
+        $cancelFile = Join-Path $stage 'install-cancelled'
         $inputData = @{ shellPid = $PID; app = $appStage; node = (Split-Path -Parent $nodeExe)
-                        result = $resultFile; bin = $binInputs }
+                        result = $resultFile; bin = $binInputs; cancelFile = $cancelFile }
         [IO.File]::WriteAllText($configFile, ($inputData | ConvertTo-Json -Depth 4), $utf8)
         $helper = Join-Path $stage 'install.mjs'
         $helperCode = @'
@@ -252,8 +302,8 @@ try {
 }
 '@
         [IO.File]::WriteAllText($helper, $helperCode, $utf8)
-        & $helperNode --no-warnings $helper (Join-Path $appStage 'packages/cli/src/service.mjs') $configFile
-        if ($LASTEXITCODE -ne 0) { throw '安装程序或后台服务失败，见上方原因' }
+        $helperExit = Invoke-InstallHelper $helperNode $helper (Join-Path $appStage 'packages/cli/src/service.mjs') $configFile $cancelFile
+        if ($helperExit -ne 0) { throw '安装程序或后台服务失败，见上方原因' }
         $resultData = Get-Content -LiteralPath $resultFile -Raw -Encoding UTF8 | ConvertFrom-Json
         $env:Path = "$(Join-Path $resultData.prefix 'bin');$env:Path"
         $address = "http://127.0.0.1:$($resultData.port)"

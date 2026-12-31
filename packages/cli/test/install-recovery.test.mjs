@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,7 +11,7 @@ import {
   acquireHomeUse, homeChangeEnv, homePathLayouts, migrationDirectory, tryMigrationLock,
 } from "../../core/src/home-paths.mjs";
 import {
-  installFileIdentity, installMove, installStage, saveInstallRecovery,
+  installFileIdentity, installMove, installStage, saveInstallRecovery, trackInstallStage,
 } from "../../core/src/update.mjs";
 
 const cli = fileURLToPath(new URL("../src/hifabu.mjs", import.meta.url));
@@ -66,7 +66,7 @@ function installRecovery(f, { phase = "changing" } = {}) {
     if (index < 4) put(original, "old:" + name);
     return { name, original, backup: join(stage, "backup", name), before: installFileIdentity(original) };
   });
-  const record = { version: 1, id, prefix, stage, marker, entries, phase, previous: null, next: null, servicePhase: null };
+  const record = { version: 2, id, prefix, stage, marker, entries, phase, previous: null, next: null, servicePhase: null };
   mkdirSync(f.directory, { recursive: true });
   put(marker, "1234\n");
   saveInstallRecovery(f.directory, record);
@@ -123,7 +123,7 @@ test("ACC-brand-24 持锁者死亡后令牌失效，服务变更等待紧随其�
 test("ACC-brand-24 换文件或还原中断后可重试，已提交只清理，备份缺失时保留现场", { timeout: 16000 }, async (t) => {
   const cases = [
     "before-stop", "after-node-backup", "after-component", "after-app-backup", "after-app-publish",
-    "after-restore", "committed", "missing",
+    "after-restore", "committed", "missing", "replaced", "device-renumbered",
   ];
   for (const point of cases) {
     await t.test(point, async (t) => {
@@ -143,9 +143,30 @@ test("ACC-brand-24 换文件或还原中断后可重试，已提交只清理，�
         installMove(app.backup, app.original);
       }
       if (point === "missing") rmSync(app.backup);
+      if (point === "replaced") {
+        // Allocate the wrong file before removing the original to prevent inode reuse.
+        put(app.backup + ".foreign", "replaced");
+        rmSync(app.backup);
+        installMove(app.backup + ".foreign", app.backup);
+      }
 
-      const tried = await start(t, f.env).finished;
-      if (point === "missing") {
+      const shiftedDevice = ["--input-type=module", "-e", `
+        import fs from "node:fs";
+        import { syncBuiltinESMExports } from "node:module";
+        for (const name of ["statSync", "lstatSync"]) {
+          const stat = fs[name];
+          fs[name] = (...args) => {
+            const result = stat(...args);
+            if (typeof result?.dev === "bigint") result.dev += 12345n;
+            return result;
+          };
+        }
+        syncBuiltinESMExports();
+        process.argv.splice(1, 0, ${JSON.stringify(cli)});
+        await import(${JSON.stringify(new URL("../src/hifabu.mjs", import.meta.url).href)});
+      `, "service", "uninstall", "--service-only"];
+      const tried = await start(t, f.env, point === "device-renumbered" ? shiftedDevice : undefined).finished;
+      if (point === "missing" || point === "replaced") {
         assert.equal(tried.code, 1);
         assert.match(JSON.parse(tried.stdout).error.message, /备份对不上.*app/);
         assert.equal(readFileSync(node.backup, "utf8"), "old:node");
@@ -180,7 +201,8 @@ const interruptInstaller = `
   }
   fs.renameSync = (from, to) => {
     const original = join(prefix, entry);
-    const selected = (phase.includes("backup") && from === original) ||
+    const selected = (phase === "before-record" && to.endsWith("install.recovery.json")) ||
+      (phase.includes("backup") && from === original) ||
       (phase.includes("publish") && to === original);
     if (selected && phase.startsWith("before")) checkpoint();
     rename(from, to);
@@ -206,6 +228,11 @@ test("ACC-brand-24 真实安装助手在每次备份及发布边界被强制结�
       await t.test(`${phase} ${entry}`, async (t) => {
         const f = tempHome(t);
         const prefix = f.current.program;
+        if (phase === "after-backup" && entry === "app") {
+          const real = join(f.current.root, "another-volume", "program");
+          mkdirSync(real, { recursive: true });
+          symlinkSync(real, prefix, process.platform === "win32" ? "junction" : "dir");
+        }
         const itemFile = (dir, item) => join(dir, item, ...(item === "node" || item === "app" ? ["bytes"] : []));
         for (const file of entries) {
           put(itemFile(prefix, file), "old:" + file);
@@ -221,7 +248,8 @@ test("ACC-brand-24 真实安装助手在每次备份及发布边界被强制结�
         const interrupted = await helper.finished;
         assert.equal(interrupted.code, null, interrupted.stderr + interrupted.stdout);
         assert.equal(helper.child.signalCode, "SIGKILL");
-        assert.ok(existsSync(f.recovery));
+        const record = JSON.parse(readFileSync(f.recovery, "utf8"));
+        assert.equal(dirname(record.stage), realpathSync.native(prefix));
         const recovered = await start(t, f.env).finished;
         assert.equal(recovered.code, 0, recovered.stdout + recovered.stderr);
         for (const file of entries) assert.equal(readFileSync(itemFile(prefix, file), "utf8"), "old:" + file);
@@ -229,6 +257,78 @@ test("ACC-brand-24 真实安装助手在每次备份及发布边界被强制结�
       });
     }
   }
+});
+
+test("ACC-brand-24 强制结束在写安装恢复记录前，下一条命令清理暂存", { timeout: 8000 }, async (t) => {
+  const f = tempHome(t);
+  const prefix = f.current.program;
+  const download = join(f.current.root, "download");
+  put(join(download, "app", "new"), "new app");
+  put(join(download, "node", "new"), "new node");
+  put(join(download, "biliup.exe"), "new component");
+  const helper = start(t, f.env,
+    ["--input-type=module", "-e", interruptInstaller, "before-record", "app", String(process.pid), download, prefix]);
+  await waitCheckpoint(helper, join(download, "checkpoint"));
+  assert.equal(readdirSync(prefix).filter((name) => name.startsWith(".install-")).length, 1);
+  assert.ok(!existsSync(f.recovery));
+  helper.child.kill("SIGKILL");
+  await helper.finished;
+  const recovered = await start(t, f.env).finished;
+  assert.equal(recovered.code, 0, recovered.stdout + recovered.stderr);
+  assert.ok(!existsSync(prefix));
+  assert.ok(!readdirSync(f.directory).some((name) => name.startsWith("install.cleanup-")));
+});
+
+test("ACC-brand-24 已提交的备份被占用时保留清理记录，下个命令完成清理", { timeout: 10000 }, async (t) => {
+  const f = tempHome(t);
+  const record = installRecovery(f, { phase: "committed" });
+  trackInstallStage(f.directory, record);
+  swap(record.entries.find(({ name }) => name === "app"));
+  let tried;
+  if (process.platform === "win32") {
+    const runningNode = join(record.stage, "backup-node.exe");
+    copyFileSync(process.execPath, runningNode);
+    const busy = spawn(runningNode, ["-e", "console.log('ready');setInterval(() => {}, 1000)"], {
+      stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
+    });
+    const closed = new Promise((resolve) => busy.once("close", resolve));
+    t.after(async () => {
+      if (busy.exitCode === null && busy.signalCode === null) busy.kill("SIGKILL");
+      await closed;
+    });
+    await new Promise((resolve, reject) => {
+      busy.stdout.once("data", resolve);
+      busy.once("error", reject);
+      busy.once("exit", () => reject(new Error("备份中的 Node 未能保持运行")));
+    });
+    tried = await start(t, f.env).finished;
+    assert.ok(existsSync(runningNode), "运行中的 Windows 私有 Node 应能阻止删除备份");
+    busy.kill("SIGKILL");
+    await closed;
+  } else {
+    tried = await start(t, f.env, ["--input-type=module", "-e", `
+      import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      const remove = fs.rmSync;
+      fs.rmSync = (path, options) => {
+        if (path === ${JSON.stringify(record.stage)}) throw Object.assign(new Error("备份被占用"), { code: "EBUSY" });
+        remove(path, options);
+      };
+      syncBuiltinESMExports();
+      process.argv.splice(1, 0, ${JSON.stringify(cli)});
+      await import(${JSON.stringify(new URL("../src/hifabu.mjs", import.meta.url).href)});
+    `, "service", "uninstall", "--service-only"]).finished;
+  }
+  assert.equal(tried.code, 0, tried.stdout + tried.stderr);
+  assert.match(tried.stderr, /暂存目录稍后清理/);
+  assert.ok(!existsSync(f.recovery));
+  assert.ok(existsSync(record.stage));
+  assert.ok(readdirSync(f.directory).some((name) => name.startsWith("install.cleanup-")));
+  const cleaned = await start(t, f.env).finished;
+  assert.equal(cleaned.code, 0, cleaned.stdout + cleaned.stderr);
+  assert.ok(!existsSync(record.stage));
+  assert.ok(!readdirSync(f.directory).some((name) => name.startsWith("install.cleanup-")));
+  assert.equal(readFileSync(join(record.prefix, "app"), "utf8"), "new:app");
 });
 
 test("ACC-brand-24 更新持锁者或安装脚本中断后，仍在运行的助手停止改动并保留恢复记录", { timeout: 12000 }, async (t) => {

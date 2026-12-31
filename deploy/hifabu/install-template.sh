@@ -71,7 +71,15 @@ main() {
     exit "$code"
   }
   trap cleanup EXIT
-  trap 'if [ -n "$HELPER_PID" ]; then kill "$HELPER_PID" 2>/dev/null || true; wait "$HELPER_PID" || true; fi; exit 130' INT TERM
+  interrupt() {
+    trap '' INT TERM
+    if [ -n "$HELPER_PID" ]; then
+      kill -TERM "$HELPER_PID" 2>/dev/null || true
+      wait "$HELPER_PID" || true
+    fi
+    exit 130
+  }
+  trap interrupt INT TERM
 
   # ------------------------------------------------------------ 平台
   STEP="检查系统"

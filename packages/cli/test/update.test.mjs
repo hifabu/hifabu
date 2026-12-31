@@ -8,7 +8,7 @@ import { createServer, request } from "node:http";
 import { createServer as netServer } from "node:net";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, chmodSync, readdirSync, renameSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, chmodSync, readdirSync, renameSync, symlinkSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir, platform, arch } from "node:os";
 import { dirname, join } from "node:path";
@@ -322,7 +322,7 @@ async function installV1(h) {
   assert.equal(r.code, 0, r.stdout + r.stderr);
 }
 
-test("ACC-brand-12 从 0.4.45 升级和失败回滚都沿用旧目录", { skip: posixOnly, timeout: 120000 }, async (t) => {
+async function assertUpdateInLegacyHome(t, { release, version, commit, oldStampOnly, linkedPrefix = false }) {
   const h = await newHome(t);
   const prefix = join(h.home, ".versekit");
   const configDir = join(h.home, ".config", "versekit");
@@ -333,16 +333,21 @@ test("ACC-brand-12 从 0.4.45 升级和失败回滚都沿用旧目录", { skip: 
   const newStamp = join(prefix, "app", ".hifabu-build.json");
   mkdirSync(configDir, { recursive: true });
   writeFileSync(join(configDir, "config.json"), "{}");
-  mkdirSync(prefix);
+  if (linkedPrefix) {
+    const real = join(h.home, "volume", "program");
+    mkdirSync(real, { recursive: true });
+    symlinkSync(real, prefix, "dir");
+    h.env.HIFABU_PREFIX = prefix;
+  } else mkdirSync(prefix);
   mkdirSync(maker, { recursive: true });
   writeFileSync(join(maker, "keep.txt"), "maker data");
   h.prefix = prefix;
-  servedRelease = "app-0445";
+  servedRelease = release;
   const installed = await sh(h, "bash", [INSTALL_SH]);
   assert.equal(installed.code, 0, installed.stdout + installed.stderr);
-  if (oldSource.status !== 0) rmSync(newStamp);
-  else assert.ok(!existsSync(newStamp), "0.4.45 安装器只生成旧构建戳");
-  assert.equal(appVersion(h), "0.4.45");
+  if (oldStampOnly && oldSource.status !== 0) rmSync(newStamp);
+  else if (oldStampOnly) assert.ok(!existsSync(newStamp), "0.4.45 安装器只生成旧构建戳");
+  assert.equal(appVersion(h), version);
   const group = await hifabu(h, "group", "add", "旧目录保留");
   assert.equal(group.code, 0, group.stderr);
 
@@ -362,9 +367,10 @@ test("ACC-brand-12 从 0.4.45 升级和失败回滚都沿用旧目录", { skip: 
   assert.equal(failed.code, 1, failed.stdout + failed.stderr);
   assert.equal(json(failed).rolledBack, true);
   assert.match(json(failed).reason, /没通过自检/);
-  assert.equal(appVersion(h), "0.4.45");
-  assert.equal(JSON.parse(readFileSync(oldStamp, "utf8")).commit, OLD_COMMIT);
-  assert.ok(!existsSync(newStamp));
+  assert.equal(appVersion(h), version);
+  assert.equal(JSON.parse(readFileSync(oldStamp, "utf8")).commit, commit);
+  if (oldStampOnly) assert.ok(!existsSync(newStamp));
+  else assert.deepEqual(readFileSync(oldStamp), readFileSync(newStamp));
   await assertLegacyData();
 
   servedRelease = "app-2";
@@ -374,7 +380,15 @@ test("ACC-brand-12 从 0.4.45 升级和失败回滚都沿用旧目录", { skip: 
   assert.equal(appVersion(h), "9.9.9");
   assert.deepEqual(readFileSync(oldStamp), readFileSync(newStamp));
   await assertLegacyData();
+}
+
+test("ACC-brand-12 从 0.4.45 升级和失败回滚都沿用旧目录", { skip: posixOnly, timeout: 120000 }, async (t) => {
+  await assertUpdateInLegacyHome(t, { release: "app-0445", version: "0.4.45", commit: OLD_COMMIT, oldStampOnly: true });
   t.diagnostic(oldSource.status === 0 ? `0.4.45 tag ${OLD_COMMIT}` : "0.4.45 offline compatibility fixture");
+});
+
+test("ACC-brand-24 本版更新器在旧数据和链接程序目录上完成自检回退与升级", { skip: posixOnly, timeout: 30000 }, async (t) => {
+  await assertUpdateInLegacyHome(t, { release: "app-1", version: "0.1.0", commit: A, oldStampOnly: false, linkedPrefix: true });
 });
 
 for (const manager of ["launchd", "systemd"]) {

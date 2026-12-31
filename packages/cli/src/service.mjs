@@ -23,7 +23,7 @@ import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { createServer } from "node:net";
 import { pathToFileURL } from "node:url";
 import { request } from "node:http";
-import { paths, emit } from "../../core/src/index.mjs";
+import { paths, emit, close as closeCoreDatabase } from "../../core/src/index.mjs";
 import * as updates from "../../core/src/update.mjs";
 import { createCloudHandlers } from "./cloud.mjs";
 import { APP_ROOT, cliEntry } from "./entry.mjs";
@@ -42,6 +42,7 @@ function guardChange() {
   const scope = changeScope.getStore();
   if (!scope) return;
   scope.checkParent?.();
+  scope.interruption?.check();
   assertHomeChange(scope.env);
 }
 const run = (cmd, args, opts = {}) => {
@@ -50,6 +51,7 @@ const run = (cmd, args, opts = {}) => {
 };
 
 async function withExclusiveUse(scope, operation, { force = false } = {}) {
+  guardChange();
   if (!force && !changeNeedsHomeUse(scope.env)) return operation();
   // A child uses the outer owner's lease. Only that process can retain SQLite handles.
   if (scope.inherited) {
@@ -61,10 +63,13 @@ async function withExclusiveUse(scope, operation, { force = false } = {}) {
       await waitForInstallerFile(path("use-granted"), guardChange);
       return await operation();
     } finally {
-      guardChange();
+      assertHomeChange(scope.env);
       writeFileSync(path("use-finished"), "");
     }
   }
+  // The update state write opened a cached connection and retained a shared
+  // use lease. This process cannot upgrade that lease to exclusive in place.
+  closeCoreDatabase();
   let release;
   while (!(release = tryExclusiveHomeUse(scope.change))) {
     if (!scope.waitedForUse) scope.log("有进程正在使用数据目录，稍等");
@@ -86,13 +91,20 @@ async function withChange(env, operation, options = {}) {
     return operation(active);
   }
   const log = options.log ?? ((message) => process.stderr.write(message + "\n"));
-  const lease = await acquireHomeChange(env, { log, check: options.checkParent });
+  const check = () => {
+    options.checkParent?.();
+    options.interruption?.check();
+  };
+  const lease = await acquireHomeChange(env, { log, check });
   const scope = { ...lease, env: homeChangeEnv(lease.change, env), log, checkParent: options.checkParent, handoff: options.handoff,
-    logRestored: options.logRestored ?? log };
+    logRestored: options.logRestored ?? log, interruption: options.interruption };
   try {
     return await changeScope.run(scope, async () => {
       guardChange();
-      if (!scope.inherited) await recoverInstallation(scope, options.reinstall);
+      if (!scope.inherited) {
+        sweepInstallStages(scope);
+        await resumeInstallation(scope, options.reinstall);
+      }
       const use = !scope.inherited && options.sharedUse ? await acquireHomeUse(env, { program: true }) : null;
       try {
         return await operation(scope);
@@ -103,6 +115,44 @@ async function withChange(env, operation, options = {}) {
   } finally {
     lease.release();
   }
+}
+
+async function withInstallInterrupt(operation) {
+  let signal;
+  let recovering = false;
+  const interruption = {
+    get signal() { return signal; },
+    get recovering() { return recovering; },
+    request(name) {
+      if (signal || recovering) return;
+      signal = name;
+      interruption.forward?.();
+    },
+    check() {
+      if (signal && !recovering) {
+        throw Object.assign(new Error(`安装已中断（${signal}）`), { code: "install_interrupted" });
+      }
+    },
+    async recover(action) {
+      recovering = true;
+      try { return await action(); } finally { recovering = false; }
+    },
+  };
+  const interrupt = () => interruption.request("SIGINT");
+  const terminate = () => interruption.request("SIGTERM");
+  process.on("SIGINT", interrupt);
+  process.on("SIGTERM", terminate);
+  try {
+    return await operation(interruption);
+  } finally {
+    process.off("SIGINT", interrupt);
+    process.off("SIGTERM", terminate);
+  }
+}
+
+function resumeInstallation(scope, reinstall = false) {
+  const action = () => recoverInstallation(scope, reinstall);
+  return scope.interruption ? scope.interruption.recover(action) : action();
 }
 
 export const labelOf = (env = process.env) => readEnv("HIFABU_SERVICE_LABEL", env) || DEFAULT_LABEL;
@@ -215,14 +265,32 @@ async function removeInstallRegistration(meta) {
 
 function clearRecovery(scope, record) {
   guardChange();
-  updates.clearInstallRecovery(scope.change.directory, record);
-  if (record.binCreated && !existsSync(join(record.prefix, "bin", process.platform === "win32" ? "hifabu.cmd" : "hifabu"))) {
-    for (const dir of [join(record.prefix, "bin"), ...(record.prefixCreated ? [record.prefix] : [])]) {
-      try { rmdirSync(dir); } catch (err) {
-        if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(err.code)) throw err;
-      }
-    }
+  const { directory } = scope.change;
+  updates.trackInstallStage(directory, record);
+  updates.clearInstallRecovery(directory, record);
+  tryRemoveInstallStage(scope, record);
+}
+
+function tryRemoveInstallStage(scope, stage) {
+  guardChange();
+  try {
+    updates.removeInstallStage(scope.change.directory, stage);
+  } catch (err) {
+    scope.log(`暂存目录稍后清理：${stage.stage}（${err.message}）`);
   }
+}
+
+function sweepInstallStages(scope) {
+  const { directory } = scope.change;
+  const active = pendingInstall(scope)?.id;
+  let stages;
+  try {
+    stages = updates.pendingInstallStages(directory, active);
+  } catch (err) {
+    scope.log(`安装清理记录无法读取：${err.message}`);
+    return;
+  }
+  for (const stage of stages) tryRemoveInstallStage(scope, stage);
 }
 
 function movePrepared(from, to) {
@@ -261,21 +329,29 @@ function requireInstallerParent(pid) {
 }
 
 /** The verified package supplies the helper. The script itself only prepares its inputs. */
-export async function installPrepared({ shellPid, app, node, bin, result }) {
+export function installPrepared(input) {
+  return withInstallInterrupt((interruption) => installPreparedWithSignal(input, interruption));
+}
+
+async function installPreparedWithSignal({ shellPid, app, node, bin, result, cancelFile }, interruption) {
   let env = process.env;
   const handoff = env.HIFABU_INSTALL_HANDOFF;
   const checkParent = () => {
-    requireInstallerParent(Number(shellPid));
+    if (cancelFile && existsSync(cancelFile)) interruption.request("SIGINT");
     if (handoff) {
       requireInstallerParent(Number(env.HIFABU_INSTALL_UPDATE_PID));
       if (existsSync(join(handoff, "cancelled"))) throw installError("更新进程未能取得安装资格");
+      if (existsSync(join(handoff, "interrupted"))) interruption.request("SIGTERM");
     }
+    // A signalled shell can leave while its helper is still rolling back. A
+    // missing shell without a handled signal always leaves the scene intact.
+    if (!(interruption.signal && interruption.recovering)) requireInstallerParent(Number(shellPid));
   };
   checkParent();
   if (handoff) {
     writeFileSync(join(handoff, "ready"), "");
     const granted = join(handoff, "granted.json");
-    await waitForInstallerFile(granted, checkParent);
+    await waitForInstallerFile(granted, () => { checkParent(); interruption.check(); });
     const { id, options } = JSON.parse(readFileSync(granted, "utf8"));
     env = homeChangeEnv({ id }, { ...env, ...options });
   }
@@ -302,7 +378,7 @@ export async function installPrepared({ shellPid, app, node, bin, result }) {
     const stage = updates.installStage(prefix, id);
     const marker = join(paths().state, "install.in-progress");
     const record = {
-      version: 1, id, prefix, stage, marker, legacyPrevious, phase: "changing", servicePhase: null,
+      version: 2, id, prefix, stage, marker, legacyPrevious, phase: "changing", servicePhase: null,
       previous, previousProgram, next: null, prefixCreated: !existsSync(prefix), binCreated: !existsSync(join(prefix, "bin")),
       entries: [],
     };
@@ -313,8 +389,10 @@ export async function installPrepared({ shellPid, app, node, bin, result }) {
       const original = join(prefix, name);
       record.entries.push({ name, original, backup: join(stage, "backup", name), before: updates.installFileIdentity(original) });
     }
+    let recorded = false;
     try {
       guardChange();
+      updates.trackInstallStage(scope.change.directory, record);
       mkdirSync(stage, { recursive: true, mode: 0o700 });
       // Assemble durable, same-volume incoming entries before changing the installation.
       for (const [name, source] of Object.entries(sources)) {
@@ -329,6 +407,7 @@ export async function installPrepared({ shellPid, app, node, bin, result }) {
       updates.syncInstallDirectory(dirname(stage));
       guardChange();
       updates.saveInstallRecovery(scope.change.directory, record);
+      recorded = true;
       if (previous) {
         record.servicePhase = "stopping";
         updates.saveInstallRecovery(scope.change.directory, record);
@@ -382,18 +461,19 @@ export async function installPrepared({ shellPid, app, node, bin, result }) {
       }
       writeFileSync(result, JSON.stringify({ prefix, port, old, oldRelease }));
     } catch (err) {
-      if (!scope.inherited) {
-        try {
+      try {
+        await interruption.recover(async () => {
           guardChange();
-          if (!(await recoverInstallation(scope))) updates.installRemove(stage, true);
-          if (old.fromInstall && !upgrading) emitInstallFailure(err.message);
-        } catch (recovery) {
-          console.error(`未能恢复升级前的后台服务：${recovery.message}；现场保留在 ${stage}`);
-        }
+          if (!recorded && pendingInstall(scope)?.id !== id) tryRemoveInstallStage(scope, record);
+          else if (!scope.inherited) await recoverInstallation(scope);
+          if (!scope.inherited && old.fromInstall && !upgrading) emitInstallFailure(err.message);
+        });
+      } catch (recovery) {
+        console.error(`未能恢复升级前的后台服务：${recovery.message}；现场保留在 ${stage}`);
       }
       throw err;
     }
-  }, { checkParent, handoff, reinstall: true, log,
+  }, { checkParent, handoff, reinstall: true, log, interruption,
     logRestored: process.platform === "win32" ? (message) => console.log(`› ${message}`) : log });
 }
 
@@ -424,14 +504,18 @@ function commitInstallation(scope, record) {
   guardChange();
   record.phase = "committed";
   updates.saveInstallRecovery(scope.change.directory, record);
-  finishCommittedInstallation(scope, record);
+  try {
+    finishCommittedInstallation(scope, record);
+  } catch (err) {
+    scope.log(`安装已提交，暂存目录稍后清理：${record.stage}（${err.message}）`);
+  }
 }
 
 function finishCommittedInstallation(scope, record) {
   guardChange();
   if (record.legacyPrevious) {
     const app = record.entries.find(({ name }) => name === "app");
-    if (app?.before && updates.installFileIdentity(app.backup) === app.before) {
+    if (app?.before && updates.matchesInstallIdentity(app.backup, app.before)) {
       updates.installMove(app.backup, join(record.prefix, "app.prev"));
     }
   }
@@ -448,7 +532,7 @@ async function recoverInstallation(scope, reinstall = false) {
   let plan;
   try {
     plan = updates.installRestorePlan(record);
-    if (record.previous?.definition && updates.installFileIdentity(savedServiceDefinition(record)) !== record.previous.definition) {
+    if (record.previous?.definition && !updates.matchesInstallIdentity(savedServiceDefinition(record), record.previous.definition)) {
       throw Object.assign(installError(`安装备份对不上，已保留现场：${savedServiceDefinition(record)}`),
         { missingInstallBackup: true });
     }
@@ -457,6 +541,7 @@ async function recoverInstallation(scope, reinstall = false) {
     // Keep the unmatched files and record available for diagnosis. The fresh
     // transaction owns only the installation currently present on disk.
     guardChange();
+    updates.forgetInstallStage(scope.change.directory, record.id);
     updates.archiveInstallRecovery(scope.change.directory, record);
     scope.replacingDamagedInstall = true;
     scope.log(err.message);
@@ -1661,7 +1746,7 @@ function runInstall(script, env, log) {
       resolve({ code, stdout, stderr });
     });
   });
-  return { finished, get exited() { return exited; } };
+  return { finished, get exited() { return exited; }, interrupt: () => child.kill("SIGTERM") };
 }
 
 function preparesBeforeLock(script) {
@@ -1745,12 +1830,16 @@ async function restorePrev(layout, previous, env) {
  * 更新一次。`now` 为 true 时调用方已经决定不看空闲（CLI --now / 守护进程已判过）。
  * 返回 { updated, message, ... }；安装后自检失败时退回旧版本。
  */
-export async function applyUpdate({ log = () => {}, env = process.env, requestId = null } = {}) {
+export function applyUpdate(options = {}) {
+  return withInstallInterrupt((interruption) => applyUpdateWithSignal(options, interruption));
+}
+
+async function applyUpdateWithSignal({ log = () => {}, env = process.env, requestId = null }, interruption) {
   env = withoutHomeChange(env);
   const root = homePaths(env).root;
   const directory = migrationDirectory(root);
-  if (migrationState(directory).journal || existsSync(join(directory, "install.recovery.json"))) {
-    await withChange(env, () => {}, { log });
+  if (migrationState(directory).journal || existsSync(join(directory, "install.recovery.json")) || updates.hasPendingInstallStage(directory)) {
+    await withChange(env, () => {}, { log, interruption });
   }
   let layout = installLayout(env);
   if (!layout.installed) throw new Error("这份程序不是用安装命令装出来的（在源码目录里直接跑），没法自动更新：用 git pull");
@@ -1769,6 +1858,7 @@ export async function applyUpdate({ log = () => {}, env = process.env, requestId
     throw err;
   }
   const { check } = release;
+  interruption.check();
   const upToDate = () => ({ ok: true, updated: false, message: "已是最新", version: current.version,
     display: updates.displayVersion(current), commit: current.commit });
   if (check.upToDate) return upToDate();
@@ -1797,6 +1887,7 @@ export async function applyUpdate({ log = () => {}, env = process.env, requestId
     let installerPayload;
     try {
       installerPayload = await release.downloadInstaller(process.platform);
+      interruption.check();
       writeFileSync(installer, installerPayload, { mode: 0o600 });
     } catch (err) {
       if (err instanceof updates.ReleaseDownloadError) return downloadFailed(err.message);
@@ -1815,6 +1906,10 @@ export async function applyUpdate({ log = () => {}, env = process.env, requestId
       baseEnv.HIFABU_INSTALL_HANDOFF = work;
       baseEnv.HIFABU_INSTALL_UPDATE_PID = String(process.pid);
       prepared = runInstall(installer, { ...baseEnv, HIFABU_PREFIX: layout.prefix }, log);
+      interruption.forward = () => {
+        try { writeFileSync(join(work, "interrupted"), ""); }
+        catch (err) { log(`通知安装助手中断失败：${err.message}`); }
+      };
       if (!(await installerRequested(prepared, join(work, "ready")))) {
         const reason = why(await prepared.finished);
         return reason.startsWith("下载失败：") ? downloadFailed(reason) : failed(reason, { untouched: true });
@@ -1837,27 +1932,47 @@ export async function applyUpdate({ log = () => {}, env = process.env, requestId
           HIFABU_SERVICE_LABEL: previous.label === LEGACY_LABEL ? DEFAULT_LABEL : previous.label,
           ...(meta?.manager ? { HIFABU_SERVICE_MANAGER: meta.manager } : {}),
         };
-        const r = prepared ? await finishPreparedUpdate(scope, prepared, options)
-          : await runInstall(installer, { ...scope.env, ...options }, log).finished;
-        if (r.code !== 0) {
-          const reason = why(r);
-          if (reason.startsWith("下载失败：") && !pendingInstall(scope)) return downloadFailed(reason);
-          const back = await recoverInstallation(scope).catch((err) => err);
-          return failed(reason + (back instanceof Error ? `；${back.message}` : ""),
-            back instanceof Error || r.stderr.includes("未能恢复升级前的后台服务") ? { restored: false } : {});
-        }
+        let legacyInstall;
+        try {
+          if (!prepared) {
+            legacyInstall = runInstall(installer, { ...scope.env, ...options }, log);
+            interruption.forward = legacyInstall.interrupt;
+          }
+          const r = prepared ? await finishPreparedUpdate(scope, prepared, options) : await legacyInstall.finished;
+          guardChange();
+          if (r.code !== 0) {
+            const reason = why(r);
+            if (reason.startsWith("下载失败：") && !pendingInstall(scope)) return downloadFailed(reason);
+            const back = await resumeInstallation(scope).catch((err) => err);
+            return failed(reason + (back instanceof Error ? `；${back.message}` : ""),
+              back instanceof Error || r.stderr.includes("未能恢复升级前的后台服务") ? { restored: false } : {});
+          }
 
-        const record = pendingInstall(scope);
-        const newPort = record?.next?.port ?? port;
-        if (!(await waitHealthy(newPort, healthTimeoutMs(env)))) {
-          const back = await (record ? recoverInstallation(scope).then(() => ({ up: true }))
-            : restorePrev(layout, previous, scope.env)).catch((err) => ({ up: false, error: err.message }));
-          return failed(`新版本起来后 ${Math.round(healthTimeoutMs(env) / 1000)} 秒内没通过自检（${HEALTH_PATH}）${back.up ? "" : `；退回时服务也没起来：${back.error ?? "请运行 hifabu service status 看看"}`}`, { restored: Boolean(back.up) });
-        }
+          const record = pendingInstall(scope);
+          const newPort = record?.next?.port ?? port;
+          if (!(await waitHealthy(newPort, healthTimeoutMs(env)))) {
+            const back = await interruption.recover(() => record ? recoverInstallation(scope).then(() => ({ up: true }))
+              : restorePrev(layout, previous, scope.env)).catch((err) => ({ up: false, error: err.message }));
+            return failed(`新版本起来后 ${Math.round(healthTimeoutMs(env) / 1000)} 秒内没通过自检（${HEALTH_PATH}）${back.up ? "" : `；退回时服务也没起来：${back.error ?? "请运行 hifabu service status 看看"}`}`, { restored: Boolean(back.up) });
+          }
 
-        guardChange();
-        if (record) commitInstallation(scope, record);
-        else rmSync(join(layout.prefix, "app.prev"), { recursive: true, force: true });
+          guardChange();
+          if (record) commitInstallation(scope, record);
+          else rmSync(join(layout.prefix, "app.prev"), { recursive: true, force: true });
+        } catch (err) {
+          if (err.code !== "install_interrupted") throw err;
+          await (prepared ?? legacyInstall)?.finished;
+          const back = await interruption.recover(async () => {
+            if (pendingInstall(scope)) return { restored: await recoverInstallation(scope) };
+            if (legacyInstall && existsSync(join(layout.prefix, "app.prev"))) {
+              return { restored: Boolean((await restorePrev(layout, previous, scope.env)).up) };
+            }
+            return { untouched: true };
+          }).catch((failure) => ({ restored: false, error: failure.message }));
+          return failed(err.message + (back.error ? `；${back.error}` : ""), back);
+        } finally {
+          interruption.forward = undefined;
+        }
         const now = updates.buildInfo({ root: layout.app });
         updates.patchState({
           last_update: { at: Date.now(), from: current.commit, from_version: updates.displayVersion(current), to: now.commit ?? check.latest, version: now.version, display: updates.displayVersion(now), commits: check.commits, notes: check.notes },
@@ -1867,7 +1982,7 @@ export async function applyUpdate({ log = () => {}, env = process.env, requestId
         const message = `已更新到 ${updates.displayVersion(now)}（数据、账号、登录都保留）`;
         log(message);
         return { ok: true, updated: true, message, version: now.version, display: updates.displayVersion(now), commit: now.commit, commits: check.commits, notes: check.notes };
-      }, { log });
+      }, { log, interruption });
     } finally {
       if (prepared && !prepared.exited && !existsSync(join(work, "granted.json"))) {
         writeFileSync(join(work, "cancelled"), "");

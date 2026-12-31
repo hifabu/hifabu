@@ -89,7 +89,7 @@ test("ACC-v3-cal-05 状态只有四种；账号暂停时写「暂停中」", () 
   for (const [state, cal] of Object.entries(m)) ids[cal] = pub(w, accB, { state, scheduledAt: at(day, hour++), publishedAt: state === "published" ? at(day, hour - 1) : null });
   const rows = range(at(day, 0), at(day, 23)).rows;
   for (const [cal, id] of Object.entries(ids)) assert.equal(rows.find((r) => r.id === id).cal, cal);
-  assert.deepEqual(rows.map((r) => r.calLabel), ["等你确认", "已确认", "已发布", "出了问题"]);
+  assert.deepEqual(rows.map((r) => r.calLabel), ["等待确认", "已确认", "已发布", "出了问题"]);
   conn().prepare("UPDATE account SET is_manual = 1 WHERE id = ?").run(accB);
   const paused = range(at(day, 0), at(day, 23)).rows;
   assert.deepEqual(paused.map((r) => r.calLabel), ["暂停中", "暂停中", "已发布", "出了问题"]);

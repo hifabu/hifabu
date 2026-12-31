@@ -1,17 +1,23 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 const home = mkdtempSync(join(tmpdir(), "vk-review-"));
 process.env.HIFABU_HOME = home;
 const { close, emit, migrate, open, paths, transitionPublish } = await import("../src/index.mjs");
-const { addAccount, addGroup, createWork, createPublish, getPublish, publishAttemptEvidenceFile, showWork } = await import("../src/store.mjs");
+const { addAccount, addGroup, createWork, createPublish, getPublish, publishAttemptEvidenceFile, setAccountState, showWork } = await import("../src/store.mjs");
 const { buildHandlers } = await import("../src/adapters.mjs");
 const { validateAdapter } = await import("../src/contract.mjs");
 const { AdapterError } = await import("../src/errors.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
+const { startDaemon } = await import("../src/daemon.mjs");
+const { buildEditCard, callbackValues } = await import("../src/cards.mjs");
+const { handleCardEvent } = await import("../src/notify.mjs");
 const { applyPublishError } = await import("../src/publish-flow.mjs");
 const { createRunner, queuePublish } = await import("../src/runner.mjs");
 
@@ -141,6 +147,140 @@ test("ACC-unconfirmed-03 离线模式不碰适配器，核对失败留原因和�
   assert.deepEqual(JSON.parse(event.payload_json), { error_code: "auth", message: "没能核对小红书上的发布结果：账号需要重新登录" });
   assert.deepEqual(f.runs(), []);
 });
+
+test("ACC-words-06 CLI 确认已恢复的 YouTube 稿时如实提示核对发布结果", async (t) => {
+  const cli = fileURLToPath(new URL("../../cli/src/hifabu.mjs", import.meta.url));
+  const run = async (...args) => (await promisify(execFile)(process.execPath, [cli, "publish", ...args, "--human"])).stdout;
+  for (const [name, args] of [
+    ["publish now", (id) => ["now", id]],
+    ["publish approve --now", (id) => ["approve", "--publish", id, "--now"]],
+    ["publish approve", (id) => ["approve", "--publish", id]],
+  ]) {
+    await t.test(name, async () => {
+      const f = fixture({ platform: "youtube", offline: true });
+      const { publishId, handlers } = f;
+      f.unclear();
+      assert.equal(handlers["publish.drop"]({ publishId }).state, "canceled");
+      assert.equal(handlers["publish.restore"]({ publishId }).state, "pending_confirm");
+      assert.equal(f.row().error_code, "result_unconfirmed");
+      const daemon = await startDaemon({ handlers, port: 0, runQueue: false, offline: true });
+      try {
+        const stdout = await run(...args(publishId));
+        assert.equal(f.row().state, "notify_pending");
+        assert.equal(f.row().error_code, "result_unconfirmed");
+        assert.deepEqual(f.runs(), []);
+        assert.deepEqual(f.calls.publish, []);
+        assert.ok(stdout.includes(publishId));
+        assert.match(stdout, /YouTube 可能已收到这条稿。请先到平台核对发布结果，系统不会自动重发。/);
+        assert.doesNotMatch(stdout, /已确认|现在发布|定时发布/);
+      } finally {
+        await daemon.close();
+      }
+    });
+  }
+  await t.test("publish approve --cut --now 混合批次", async () => {
+    const f = fixture({ platform: "youtube", offline: true });
+    const { publishId, groupId, workId, handlers } = f;
+    f.unclear();
+    handlers["publish.drop"]({ publishId });
+    handlers["publish.restore"]({ publishId });
+    const ready = addAccount({ groupId, platform: "xiaohongshu", handle: "ready" });
+    const banned = addAccount({ groupId, platform: "douyin", handle: "banned" });
+    setAccountState(banned.id, "banned");
+    const queued = createPublish({ workId, accountId: ready.id });
+    const blocked = createPublish({ workId, accountId: banned.id });
+    const daemon = await startDaemon({ handlers, port: 0, runQueue: false, offline: true });
+    try {
+      const lines = (await run("approve", "--cut", queued.cutId, "--now")).trim().split("\n");
+      assert.match(lines[0], /^已确认 1 条；.*封禁.*没带上/);
+      assert.match(lines.find((line) => line.includes(queued.id)), /^已确认 .*现在发布/);
+      assert.equal(lines.find((line) => line.includes(publishId)), `${publishId}：YouTube 可能已收到这条稿。请先到平台核对发布结果，系统不会自动重发。`);
+      assert.equal(f.row().state, "notify_pending");
+      assert.deepEqual(f.runs(), []);
+      assert.equal(getPublish(queued.id).state, "queued");
+      assert.equal(getPublish(blocked.id).state, "pending_confirm");
+    } finally {
+      await daemon.close();
+    }
+  });
+  await t.test("publish.approve 返回的 message 只数真正确认的稿", () => {
+    const f = fixture({ platform: "youtube", offline: true });
+    const { publishId, groupId, workId, handlers } = f;
+    f.unclear();
+    handlers["publish.drop"]({ publishId });
+    handlers["publish.restore"]({ publishId });
+    const ready = addAccount({ groupId, platform: "xiaohongshu", handle: "message-ready" });
+    const banned = addAccount({ groupId, platform: "douyin", handle: "message-banned" });
+    setAccountState(banned.id, "banned");
+    const queued = createPublish({ workId, accountId: ready.id });
+    createPublish({ workId, accountId: banned.id });
+    const res = handlers["publish.approve"]({ cutId: queued.cutId, when: "now" });
+    assert.deepEqual(new Map(res.approved.map((a) => [a.publishId, a.state])), new Map([[publishId, "notify_pending"], [queued.id, "queued"]]));
+    assert.match(res.message, /^已确认 1 条；.*封禁.*没带上/);
+  });
+});
+
+for (const { when, mixed, legacy } of [
+  { when: "now" },
+  { when: "scheduled" },
+  { when: "now", mixed: true },
+  { when: "now", legacy: true },
+]) {
+  test(`ACC-words-06 飞书如实提示核对发布结果（${legacy ? "旧单条按钮" : mixed ? "混合批次" : when}）`, async () => {
+    const f = fixture({ platform: "youtube", offline: true });
+    const { publishId, groupId, workId, handlers } = f;
+    f.unclear();
+    assert.equal(handlers["publish.drop"]({ publishId }).state, "canceled");
+    assert.equal(handlers["publish.restore"]({ publishId }).state, "pending_confirm");
+    assert.equal(f.row().error_code, "result_unconfirmed");
+    let ready;
+    if (mixed) {
+      const { id: accountId } = addAccount({ groupId, platform: "douyin", handle: "ready" });
+      ready = createPublish({ workId, accountId });
+    }
+    const updates = [];
+    const channel = {
+      channel: "feishu",
+      async updateCard({ card }) { updates.push(card); },
+    };
+    const now = Date.now();
+    const binding = { external_user_id: "ou_owner" };
+    const click = (action) => handleCardEvent({
+      evt: { action_value: action, operator_id: binding.external_user_id, message_id: "om_test" },
+      channel, binding, handlers, now,
+    });
+    let result;
+    if (legacy) {
+      result = await click({ cmd: "publish.now", args: { publishId }, exp: now + 3600e3, key: `now:${publishId}` });
+    } else {
+      const edit = buildEditCard({ cut: { id: f.row().cut_id, title: f.title }, rows: [], now });
+      const show = callbackValues(edit).find((value) => value.cmd === "card.show");
+      assert.equal((await click(show)).ok, true);
+      const approve = callbackValues(updates.at(-1)).find((value) =>
+        value.cmd === "publish.approve" && (value.args.when ?? "scheduled") === when);
+      assert.ok(approve);
+      result = await click(approve);
+    }
+    assert.equal(result.ok, true);
+    const item = legacy ? result.result : result.result.approved.find((entry) => entry.publishId === publishId);
+    assert.equal(item.state, "notify_pending");
+    assert.equal(item.runId, null);
+    assert.equal(f.row().state, "notify_pending");
+    assert.equal(f.row().error_code, "result_unconfirmed");
+    assert.deepEqual(f.runs(), []);
+    const card = updates.at(-1);
+    const body = card.body.elements[0].content;
+    const review = "YouTube 可能已收到这条稿。请先到平台核对发布结果，系统不会自动重发。";
+    if (mixed) {
+      assert.deepEqual(body.split("\n"), ["已确认 1 条，现在发布：", "抖音　现在发布", review]);
+      assert.equal(getPublish(ready.id).state, "queued");
+      assert.equal(open().prepare("SELECT COUNT(*) n FROM run WHERE kind='publish' AND target_id=?").get(ready.id).n, 1);
+    } else {
+      assert.equal(body, review);
+      assert.match(card.header.title.content, /请核对发布结果/);
+    }
+  });
+}
 
 test("ACC-restore-01 抖音结果待确认稿恢复后清掉旧错误、按当前素材现算阻断，仍要确认才排队", () => {
   const currentAsset = join(home, "replaced-clip.mp4");

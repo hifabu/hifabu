@@ -17,7 +17,7 @@ import { LOGIN_TRACKED, takeCheckTrigger } from "./scheduler.mjs";
 import { recordLogin } from "./egress.mjs";
 import { computeLoginClock, loginRecords } from "./overview.mjs";
 import { componentBinary } from "./components.mjs";
-import { expireAccountLogin, getAccount, hasAccountLoginEvidence, migrateShipinhaoDrafts, recordInternationalExecution, pauseAccount, pauseForPlatformError, postStorageReady, recordAccountHealth } from "./store.mjs";
+import { expireAccountLogin, getAccount, hasAccountLoginEvidence, migrateShipinhaoDrafts, recordInternationalExecution, pauseAccount, pauseForPlatformError, postStorageReady, publishStateMessage, recordAccountHealth } from "./store.mjs";
 import { XHS_VERIFICATION_MESSAGE, XHS_VERIFICATION_TIMEOUT } from "./events.mjs";
 import { platformLabel } from "./cards.mjs";
 import { loadRouteSalt } from "./route-salt.mjs";
@@ -466,7 +466,7 @@ export function buildHandlers(adapters, {
       // 还停在 running）的平台稿才往下走；待确认、先不发、已取消以及以后新增的任何状态都不调适配器。
       // 第一道防线是「待确认的平台稿根本不排 run」；这里兜住遗留的或误排的 run。不静默：留事件。
       if (!RUNNABLE_PUBLISH_STATES.includes(row.state)) return writeWhileOwned(() => {
-        const message = `平台稿 ${publishId} 现在是 ${row.state}，不在可发状态（${RUNNABLE_PUBLISH_STATES.join(" / ")}）：没有调用适配器${row.state === "pending_confirm" ? "，等人确认后才会发" : ""}`;
+        const message = `平台稿 ${publishId}：${publishStateMessage(row)}，没有调用适配器${row.state === "pending_confirm" ? "，确认后才会发布" : ""}`;
         emit({
           type: "publish.not_runnable",
           severity: "warn",

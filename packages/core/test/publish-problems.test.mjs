@@ -235,13 +235,13 @@ test("ACC-problems-04/05/06/11、ACC-aigc-05 CLI 和 HTTP 派生同样的重试�
     assert.equal((await command("skip", "--publish", skip)).state, "skipped");
     const repeatedSkip = await post(`publishes/${skip}/skip`);
     assert.equal(repeatedSkip.status, 200);
-    assert.equal(repeatedSkip.data.message, "这条已经先不发了");
+    assert.equal(repeatedSkip.data.message, "这条已经挂起了");
     assert.equal((await post(`publishes/${skip}/unskip`)).data.state, "pending_confirm");
     assert.equal((await post(`publishes/${skip}/skip`)).data.state, "skipped");
     assert.equal((await command("unskip", skip)).state, "pending_confirm");
     const repeatedUnskip = await post(`publishes/${skip}/unskip`);
     assert.equal(repeatedUnskip.status, 200);
-    assert.equal(repeatedUnskip.data.message, "这条已经恢复为待确认了");
+    assert.equal(repeatedUnskip.data.message, "这条已经恢复为等待确认了");
     assert.equal((await post(`cuts/${f.cutIds[0]}/skip`, { publishId: skip })).data.error.code, "invalid_skip_target");
     await cliError("invalid_skip_target", "skip", "--cut", f.cutIds[0], "--publish", skip);
     await assert.rejects(() => runCli("publish", "skip"), /Command failed/);

@@ -275,7 +275,7 @@ test("ACC-edit-race-01：cut.edit 在事务里重读版本，另一个进程刚�
 
 test("ACC-edit-race-01：原有状态和冲突规则不放宽，三个命令的可编辑状态不统一", () => {
   const f = fixture();
-  assert.throws(() => h["publish.edit"]({ publishId: f.pub.bilibili, title: "x" }), /不在等确认/, "publish.edit 仍不收已确认的稿");
+  assert.throws(() => h["publish.edit"]({ publishId: f.pub.bilibili, title: "x" }), /不在等待确认/, "publish.edit 仍不收已确认的稿");
   assert.throws(() => h["cut.edit"]({ cutId: f.cut().id, rev: f.cut().rev + 1, generic: { title: "x" } }), { code: "E_REV_CONFLICT" });
   db().prepare("UPDATE publish SET state = 'auto_running' WHERE id = ?").run(f.pub.bilibili);
   assert.throws(() => sched.moveSchedule({ workId: f.workId, at: f.at + HOUR }), { code: "E_SCHEDULE_RUNNING" });

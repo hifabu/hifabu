@@ -871,7 +871,7 @@ test("ACC-ytvis-01 选择不公开后按 unlisted 上传，回读一致不提示
   assert.equal(row(id).state, "published");
   assert.equal(row(id).error_code, null);
   assert.equal(events(id, "publish.needs_followup").length, 0);
-  assert.throws(() => coreHandlers["publish.edit"]({ publishId: id, visibility: "public" }), /不在等确认/);
+  assert.throws(() => coreHandlers["publish.edit"]({ publishId: id, visibility: "public" }), /不在等待确认/);
 });
 
 for (const [visibility, privacyStatus] of [["friends", "unlisted"], ["private", "private"]]) {
@@ -945,7 +945,7 @@ test("强制私享（预约发）：YouTube 丢了 publishAt，到点不会公�
   const p = row(id);
   assert.equal(p.state, "published_limited");
   assert.equal(p.fallback_reason, "visibility_forced_private");
-  assert.equal(p.error_message, `YouTube 没有保留预约时间（${new Date(at).toISOString()}），这条现在是私享，到点不会自动公开。到 YouTube Studio 设成公开或重新预约。`);
+  assert.equal(p.error_message, `YouTube 没有保留定时发布的时间（${new Date(at).toISOString()}），这条现在是私享，到点不会自动公开。到 YouTube Studio 设成公开或重新设置定时发布。`);
 });
 
 test("视频已在 YouTube 上后，缩略图、字幕、播放列表失败只写进 notes（事件），不重传、不翻成失败", async () => {

@@ -171,7 +171,7 @@ export function judgeReadback(item, { id, wantedPrivacy, scheduled, publishAt })
     return { actual, notice: { code: "visibility_forced_private", message } };
   }
   if (lostSchedule) {
-    return { actual, notice: { code: "visibility_forced_private", message: `YouTube 没有保留预约时间（${publishAt}），这条现在是私享，到点不会自动公开。到 YouTube Studio 设成公开或重新预约。` } };
+    return { actual, notice: { code: "visibility_forced_private", message: `YouTube 没有保留定时发布的时间（${publishAt}），这条现在是私享，到点不会自动公开。到 YouTube Studio 设成公开或重新设置定时发布。` } };
   }
   return { actual, notice: null };
 }

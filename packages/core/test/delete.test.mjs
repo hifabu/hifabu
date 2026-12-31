@@ -2104,6 +2104,31 @@ test("ACC-delete-18 采全后又采一页，再登记删除仍可认定", async 
   assert.deepEqual(f.deletions().map(({ externalId }) => externalId), [item.externalId]);
 });
 
+for (const seenBefore of [false, true]) {
+  test(`ACC-delete-18 完整采集没见过的同名作品又在首页出现时不认定${seenBefore ? "，更早见过也不算" : ""}`, async () => {
+    const f = titleDeletionFixture();
+    const candidate = f.post("reappeared-same-title", f.publishedAt + 60e3);
+    const actual = f.post("late-same-title");
+    const older = { ...f.post("older", f.publishedAt - 11 * 60e3), shortTitle: "其他作品" };
+    let pages = [[candidate], [older]];
+    const list = titleListFixture(f, pagedTitleList(() => pages));
+    if (seenBefore) await list.run("collect_head");
+    pages = [[older]];
+    assert.deepEqual(await list.run(), { pages: 1, stopReason: "since" });
+    pages = [[candidate], [actual, older]];
+    assert.deepEqual(await list.run("collect_head"), { pages: 1, stopReason: "budget" });
+
+    f.removeTitlePublish(f.id, list.now());
+    assert.ok(f.read().some(({ externalId }) => externalId === candidate.externalId));
+    assert.deepEqual(f.deletions(), []);
+
+    assert.deepEqual(await list.run(), { pages: 2, stopReason: "since" });
+    assert.deepEqual(f.read().map(({ externalId }) => externalId).sort(),
+      [candidate, actual, older].map(({ externalId }) => externalId).sort());
+    assert.deepEqual(f.deletions(), []);
+  });
+}
+
 test("ACC-delete-18 同账号有不带发布时间的同名作品时保留两条且不补报", () => {
   const f = titleDeletionFixture();
   f.removeTitlePublish();

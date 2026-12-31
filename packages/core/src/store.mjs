@@ -2534,9 +2534,20 @@ function deletionTitleCoverage(accountId, scan) {
   return updated;
 }
 
+const DELETION_TITLE_SEEN_KEY = "collect.deletion_title_seen:";
+
+/** Remember which posts a completed round actually contained; later partial pages do not change this. */
+function rememberDeletionTitleRound(conn, accountId, { from, to }) {
+  conn.prepare(
+    `INSERT INTO meta (key, value) SELECT ? || id, ? FROM post WHERE account_id = ? AND last_seen_at = ? AND published_at >= ?
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+  ).run(DELETION_TITLE_SEEN_KEY, String(to), accountId, to, from);
+}
+
 /** Title links use a wider rule. For a deletion, both directions must be unique in the submission window. */
 function resolveDeletionTitles(conn, accountId, platform, scan = null) {
   if (!TITLE_MATCH_PLATFORMS.includes(copyPlatformOf(platform)) || !postStorageReady(conn)) return false;
+  if (scan) rememberDeletionTitleRound(conn, accountId, scan);
   const coverage = deletionTitleCoverage(accountId, scan);
   if (!coverage.length) return false;
   const hasPending = conn.prepare(
@@ -2578,11 +2589,12 @@ function resolveDeletionTitles(conn, accountId, platform, scan = null) {
   if (from > to) return false;
 
   const posts = conn.prepare(
-    `SELECT post.external_id AS externalId, post.title, post.published_at AS publishedAt, post.last_seen_at AS lastSeenAt,
+    `SELECT post.external_id AS externalId, post.title, post.published_at AS publishedAt, CAST(seen.value AS INTEGER) AS completeSeenAt,
             CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$') END AS matchKey
        FROM post LEFT JOIN meta m ON m.key = ? || post.id
+       LEFT JOIN meta seen ON seen.key = ? || post.id
       WHERE post.account_id = ? AND (post.published_at IS NULL OR post.published_at BETWEEN ? AND ?)`,
-  ).all(LIST_TITLE_KEY, accountId, from, to);
+  ).all(LIST_TITLE_KEY, DELETION_TITLE_SEEN_KEY, accountId, from, to);
   const owners = new Map();
   for (const post of posts) {
     const title = post.matchKey ?? titleMatchKey(platform, post);
@@ -2599,8 +2611,8 @@ function resolveDeletionTitles(conn, accountId, platform, scan = null) {
   for (const drafts of draftsByTitle.values()) {
     for (const { id, pending, covered, candidates } of drafts) {
       if (!pending || candidates.length !== 1) continue;
-      const [{ externalId, publishedAt, lastSeenAt }] = candidates;
-      if (publishedAt != null && owners.get(externalId) === 1 && !known.has(externalId) && covered.some(({ to }) => lastSeenAt >= to)) {
+      const [{ externalId, publishedAt, completeSeenAt }] = candidates;
+      if (publishedAt != null && owners.get(externalId) === 1 && !known.has(externalId) && covered.some(({ to }) => completeSeenAt === to)) {
         save.run(externalId, id);
         saved = true;
       }

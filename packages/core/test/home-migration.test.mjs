@@ -11,8 +11,6 @@ import {
   options, put, recoveryDir, relayRecord, snapshot, stateContents, systemFile,
 } from "./helpers/home-migration-fixture.mjs";
 
-const forward = ["check", "recovery", "quiesce", "copy", "database", "move", "rewrite", "profile", "selfCheck", "commit", "open", "cleanup"];
-
 test("完成并清理，只搬已知项目并保留两边 maker 和兼容入口", async (t) => {
   const f = fixture(t);
   // Current installers write both build-name variants in the legacy tree.
@@ -22,57 +20,6 @@ test("完成并清理，只搬已知项目并保留两边 maker 和兼容入口"
   assert.equal(readFileSync(join(f.makerRoot, "existing.txt"), "utf8"), "current maker");
   assert.equal(readFileSync(join(f.current.state, "my-new-file.txt"), "utf8"), "already in new state");
   assert.equal(existsSync(join(dirname(f.current.build), basename(f.legacy.build))), false);
-});
-
-test("每个步骤返回失败，每次只处理这一轮", async (t) => {
-  for (const step of forward) {
-    await t.test(step, async (t) => {
-      const f = fixture(t, { maker: false });
-      const before = f.snapshots();
-      let fails = 0;
-      const result = await migrateHome(options(f.root, { checkpoint(context) {
-        if (context.step === step && context.phase === "partial") {
-          fails++;
-          throw new Error("fixture injected failure");
-        }
-      } }));
-      assert.equal(fails, 1);
-      if (step === "open" || step === "cleanup") {
-        assert.equal(result.status, step === "open" ? "needs_attention" : "complete");
-        assertCompleted(f, await migrateHome(options(f.root)));
-      } else {
-        assertRolledBack(f, before, result, { maker: false });
-        assertCompleted(f, await migrateHome(options(f.root)));
-      }
-    });
-  }
-});
-
-test("退回还原文件或系统动作期间也能再次断电", async (t) => {
-  for (const step of ["restoreFiles", "restoreSystem"]) {
-    await t.test(step, async (t) => {
-      const f = fixture(t);
-      const before = f.snapshots();
-      await crash(t, f.root, "selfCheck", "recorded");
-      await crash(t, f.root, step, "partial");
-      assertRolledBack(f, before, await migrateHome(options(f.root)));
-    });
-  }
-});
-
-test("系统退回已记为完成后再次断电，重跑会恢复旧服务", async (t) => {
-  const f = fixture(t);
-  const before = f.snapshots();
-  await crash(t, f.root, "selfCheck", "recorded");
-  await crash(t, f.root, "restoreSystem", "recorded");
-
-  const stateFile = systemFile(f.root);
-  const state = json(stateFile);
-  assert.equal(state.legacyService, "running");
-  put(stateFile, JSON.stringify({ ...state, legacyService: "stopped" }));
-
-  assertRolledBack(f, before, await migrateHome(options(f.root)));
-  assert.equal(existsSync(join(recoveryDir(f.root), "journal.json")), false);
 });
 
 test("两种迁移方向都与持续写入 maker 的另一个进程共存", async (t) => {

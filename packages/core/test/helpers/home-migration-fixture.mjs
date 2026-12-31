@@ -244,7 +244,8 @@ if (process.argv[2] === "--migration-child") {
     const db = new DatabaseSync(homePathLayouts(root).legacy.db);
     db.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; INSERT INTO work(id, asset_path, source) VALUES(2, '/outside/a', '/outside/a')");
     process.send({ ready: true });
-    process.on("message", () => {});
+    // 闭包一直引用 db：否则垃圾回收会关库，WAL 文件随之消失。
+    process.on("message", () => db.isOpen);
   } else {
     const result = await migrateHome(options(root, { flags: detail.flags, async checkpoint(context) {
       if (context.step === detail.step && context.phase === detail.phase) {

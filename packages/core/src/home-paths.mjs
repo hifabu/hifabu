@@ -53,6 +53,18 @@ function dataLayout(root, name, fileStem) {
   };
 }
 
+/** Describe both layouts for a caller-supplied home without selecting or probing either one. */
+export function homePathLayouts(root) {
+  const describe = (name, stem, directory, index) => {
+    const program = join(root, directory);
+    return { ...dataLayout(root, name, stem), program, build: buildPaths(join(program, "app"))[index] };
+  };
+  return {
+    current: describe(currentName, currentName, currentProgram, 0),
+    legacy: describe(legacyName, legacyStem, legacyProgram, 1),
+  };
+}
+
 function hasPublisherData(layout, { ignoreMaker = false, optional = false } = {}) {
   return entries(layout.config, { optional }).length > 0 ||
     entries(layout.state, { optional }).some((entry) => !(ignoreMaker && entry.name === makerDirectory && entry.isDirectory()));

@@ -456,6 +456,69 @@ test("ACC-plugin-fb-11 / ACC-outdated-01: only the outdated relay blocks new fie
   assert.equal(transport.blobs.get(sha(bytes)).complete, true);
 });
 
+test("ACC-brand-13: the packaged plugin previews a direct delivery using either publisher pointer", async (t) => {
+  const { defer, exec, temp } = offlineCase(t);
+  const dir = temp();
+  const stateDir = join(dir, ".local", "state", "hifabu");
+  const dataDir = join(stateDir, "maker");
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const accountId = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+  writeFileSync(join(dataDir, "device.json"), pretty({
+    origin: "http://127.0.0.1:1", refreshToken: randomBytes(32).toString("base64url"),
+    email: "maker@example.test", role: "maker", accountId, relayEnabled: false, relayUrl: null,
+  }), { mode: 0o600 });
+
+  const { createPublisherInbox } = await import("../../core/src/publisher-inbox.mjs");
+  const deviceId = "01ARZ3NDEKTSV4RRFFQ69G5FAX";
+  const publisherName = "本机发布机";
+  const group = "常用组";
+  const inbox = createPublisherInbox({
+    stateDir, identity: () => ({ accountId, deviceId, refreshAt: Infinity }),
+    interfaces: () => ({}), refresh: async () => true, pull: async () => {}, preventSleep: () => () => {},
+    snapshot: () => ({ device: { id: deviceId, name: publisherName }, reportedAt: Date.now(), groups: [{ name: group, accounts: [] }] }),
+  });
+  defer(() => inbox.close());
+  await inbox.start();
+  assert.equal(inbox.status().receiving, true, inbox.status().error?.message);
+  assert.equal(existsSync(join(stateDir, "inbox.json")), true);
+  assert.equal(existsSync(join(dir, ".local", "state", "versekit", "inbox.json")), false);
+
+  const bytes = Buffer.from("local clip");
+  writeFileSync(join(dir, "clip.mp4"), bytes);
+  const manifest = join(dir, "cut.json");
+  writeFileSync(manifest, pretty({
+    schema: "hifabu.delivery/1", work: { key: "local/new-pointer", title: "这一期" },
+    target: { group }, cuts: [{ video: { name: "clip.mp4", size: bytes.length, sha256: sha(bytes) } }],
+  }));
+  const assertDirectPreview = async (home, dataArgs = []) => {
+    const env = { ...process.env, HOME: home, USERPROFILE: home, HIFABU_HOME: home };
+    delete env.HIFABU_DEVICE_TOKEN;
+    const { stdout } = await runMaker(exec, [...dataArgs, "--offline", "work", "push", manifest, "--dry-run", "--json"], { env });
+    const preview = JSON.parse(stdout);
+    assert.equal(preview.route, "direct");
+    assert.equal(preview.publisherName, publisherName);
+  };
+  await t.test("only the new pointer, with the default maker data directory", async () => {
+    await assertDirectPreview(dir);
+  });
+  await t.test("old pointer with the new state directory absent, then occupied by a file", async () => {
+    const home = join(dir, "legacy-home");
+    const pluginData = join(home, "plugin-data");
+    const stateRoot = join(home, ".local", "state");
+    const legacyState = join(stateRoot, "versekit");
+    const newState = join(stateRoot, "hifabu");
+    mkdirSync(pluginData, { recursive: true, mode: 0o700 });
+    mkdirSync(legacyState, { recursive: true, mode: 0o700 });
+    writeFileSync(join(pluginData, "device.json"), readFileSync(join(dataDir, "device.json")), { mode: 0o600 });
+    writeFileSync(join(legacyState, "inbox.json"), readFileSync(join(stateDir, "inbox.json")), { mode: 0o600 });
+    const dataArgs = ["--data", pluginData];
+    await assertDirectPreview(home, dataArgs);
+    writeFileSync(newState, "occupied", { flag: "wx" });
+    await assertDirectPreview(home, dataArgs);
+    assert.equal(readFileSync(newState, "utf8"), "occupied");
+  });
+});
+
 test("ACC-publish-at-14: the standalone plugin loads delivery order offline and falls back when missing or broken", async (t) => {
   const { exec, listen, temp, until } = offlineCase(t);
   const dir = temp();

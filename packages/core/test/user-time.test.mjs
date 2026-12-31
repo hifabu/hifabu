@@ -1385,6 +1385,26 @@ test("ACC-user-time-02 命令行带 --seen：看过后被占，整批不排并�
   }
 });
 
+test("ACC-aigc-06 升级前的 seen 照常确认，逐条改标注后旧页面照常刷新", () => {
+  for (const changed of [false, true]) {
+    const at = later(2 * DAY);
+    const f = fixture("升级前打开的页面", [{ platform: "youtube", source: "user", at }]);
+    const [publishId] = f.ids;
+    const { id: cutId, rev } = store.showWork(f.workId).cuts[0];
+    const { state, time_source, scheduled_at, requested_at } = row(publishId);
+    const facts = [rev, state, time_source, scheduled_at, requested_at, at];
+    const oldSeen = `${publishId}:${createHash("sha256").update(JSON.stringify(facts)).digest("hex").slice(0, 12)}:${at}`;
+    assert.equal(view(f, 0).seen, oldSeen);
+    if (changed) {
+      h["cut.edit"]({ cutId, rev, platforms: { [publishId]: { ai_label: false } } });
+      assert.throws(() => h["publish.approve"]({ publishId, seen: [oldSeen] }), { code: "confirm_stale" });
+      assert.equal(row(publishId).state, "pending_confirm");
+    }
+    h["publish.approve"]({ publishId, seen: changed ? seen(f) : [oldSeen] });
+    assert.equal(row(publishId).state, "queued");
+  }
+});
+
 // ================================================================== ACC-user-time-03（日历页面在 works-calendar-edit.test.mjs）
 
 const item = (id, to) => {

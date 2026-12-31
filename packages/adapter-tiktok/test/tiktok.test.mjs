@@ -109,8 +109,11 @@ test("ACC-cover-01 / ACC-acctname-06 / ACC-intl-submit-01/03/05/07 TikTok 网页
     const aborter = new AbortController();
     setCover(scenario === "missing" || submitTest ? `${cover}.missing` : cover);
     const aiGenerated = scenario !== "missing" && scenario !== "rejected";
-    core.open().prepare("UPDATE work SET meta_json = ? WHERE id = (SELECT work_id FROM publish WHERE id = ?)")
-      .run(JSON.stringify({ ai_generated: aiGenerated }), publishId);
+    const explicitAiLabel = scenario === "ok" || scenario === "missing";
+    db.prepare("UPDATE work SET meta_json = ? WHERE id = (SELECT work_id FROM publish WHERE id = ?)")
+      .run(JSON.stringify({ ai_generated: explicitAiLabel ? !aiGenerated : aiGenerated }), publishId);
+    db.prepare("UPDATE publish SET overrides_json = ? WHERE id = ?")
+      .run(explicitAiLabel ? json({ ai_label: aiGenerated }) : null, publishId);
     const uploads = [];
     const clicks = [];
     const destinations = [];

@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep, win32 } from "node:path";
-import { types } from "node:util";
+import { isDeepStrictEqual, types } from "node:util";
 import { open, newId, paths, DEFAULT_LANGUAGE, transitionPublish, emit, MISSED_WHILE_LOGGED_OUT, SHIPINHAO_PUBLIC_RECONFIRM, RESTORED_BY_OPERATOR, TIKTOK_APP_RECONFIRM, PUBLISH_TRANSITIONS } from "./index.mjs";
 import { queueCollect, queuePublish } from "./runner.mjs";
 import { CLICK_LEDGERS, INTERNATIONAL_SUBMISSION_PLATFORMS, coverFrameProblem, currentVideoIdentity, publishClickLedger, publishSubmissionLedger, resolvePublishAsset, videoFingerprint } from "./publish-flow.mjs";
@@ -17,7 +17,7 @@ import { DAILY_MS, LIST_DEEP, planCollectDetails } from "./collect-plan.mjs";
 import { planRules, takenTimes, takenSlots, blockingSlot, groupViolations, nearestAvailable, suggestGroup, violationAt, PUBLISH_EFFECTIVE_AT } from "./schedule-rules.mjs";
 import { TIME_SOURCES, timeSourceOf, timeUnset } from "./time-source.mjs";
 import { copyBlockers } from "./blockers.mjs";
-import { aiGeneratedOfWork, asObject, changedPublishedFields, checkWorkPlan, COPY_LIMITS, PUBLISHED_EDIT_FIELDS, copyFieldLabel, copyPlatformOf, copyViolations, effectiveCopy, nonEmpty, requireString, samePublishedField, textList } from "./plan-rules.mjs";
+import { aiGeneratedOfWork, aiLabelOf, asObject, changedPublishedFields, checkWorkPlan, COPY_LIMITS, PUBLISHED_EDIT_FIELDS, copyFieldLabel, copyPlatformOf, copyViolations, effectiveCopy, nonEmpty, requireString, samePublishedField, textList } from "./plan-rules.mjs";
 import { isVersionedDelivery } from "../../relay/src/delivery-v1.mjs";
 import { WORK_DELETED_DELIVERY } from "../../relay/src/status.mjs";
 import { deliveryWorkPlan } from "./maker-handlers.mjs";
@@ -28,6 +28,7 @@ import { readConfig } from "./config.mjs";
 import { XHS_VERIFICATION_TIMEOUT } from "./events.mjs";
 import { COLLECT_STALE_MS, collectionUnavailable } from "./stats-feedback.mjs";
 import { RETIRED_BILIBILI_AI_FOLLOWUP } from "./contract.mjs";
+import { findCommand } from "./commands.mjs";
 
 export { checkWorkPlan, COPY_LIMITS, copyFor, copyPlatformOf, copyViolations, effectiveCopy, normaliseCopy, unverifiedCopyPlatforms } from "./plan-rules.mjs";
 
@@ -1801,6 +1802,7 @@ function workView(work, coverAdapters, preflightDraft) {
         const now = Date.now();
         const schedule = suggestedSchedule(p, now);
         const capability = coverAdapters?.get(p.platform)?.cover ?? null;
+        const aiLabel = aiLabelOf(p.platform, { overrides, workMeta: work.meta_json, versionMeta: p.version_meta });
         const reconfirmReason = p.state === "pending_confirm" ? restoredReviewReason(conn, p.id, p.platform) : null;
         return {
         id: p.id,
@@ -1809,6 +1811,8 @@ function workView(work, coverAdapters, preflightDraft) {
         accountName: p.account_name,
         state: p.state,
         mode: p.mode,
+        aiLabel,
+        aiLabelEditable: aiLabel !== null && isEditable(p, now),
         ...(p.platform === "youtube" ? { visibility: youtubeVisibilityOf({ ...p, work_meta_json: work.meta_json }) } : {}),
         ...(p.platform === TIKTOK_API && overrides.tiktok?.commercial_content != null
           ? { tiktok: { ...overrides.tiktok, caption: overrides.caption ?? null } } : {}),
@@ -5372,8 +5376,8 @@ export function assertNotClaimed(conn, rows, { code = "publish_started" } = {}) 
   throw coded(code, `${names} 已经开始发布，这次修改没有保存`);
 }
 
-function assertYoutubeUploadNotStarted(conn, row) {
-  if (row.state === "queued" && publishClaimed(conn, row.id)) throw coded("publish_started", "这条 YouTube 稿已经开始发布，不能再改可见范围");
+function assertYoutubeUploadNotStarted(conn, row, field = "可见范围") {
+  if (row.state === "queued" && publishClaimed(conn, row.id)) throw coded("publish_started", `这条 YouTube 稿已经开始发布，不能再改${field}`);
 }
 
 function holdYoutubeUpload(conn, id, at, visibility) {
@@ -5618,21 +5622,34 @@ function editCutIn({ cutId, rev, language = null, generic = null, platforms = nu
   if (!cut) fail(`没有这支成片：${cutId}`);
   assertWorkNotDeleted(cut.work_id);
   if (!Number.isInteger(rev) || rev < 0) fail("rev 必须是整数：用打开编辑时读到的成片版本号");
-  if (cut.rev !== rev) throw coded("E_REV_CONFLICT", "这支成片刚在别处改过，重新打开再改", { rev: cut.rev });
+  const hasAiLabel = Object.values(platforms ?? {}).some((spec) => spec && Object.hasOwn(spec, "ai_label"));
+  const args = { cutId, rev, language, generic, platforms };
+  const receiptKey = hasAiLabel ? findCommand("cut.edit").idempotent(args) : null;
+  if (cut.rev !== rev) {
+    const receipt = receiptKey && readMeta(receiptKey);
+    if (receipt && isDeepStrictEqual(receipt.args, args)) {
+      for (const p of receipt.result.publishes) assertPublishNotDeleted({ ...p, id: p.publishId });
+      return receipt.result;
+    }
+    throw coded("E_REV_CONFLICT", "这支成片刚在别处改过，重新打开再改", { rev: cut.rev });
+  }
   const isObj = (v) => v && typeof v === "object" && !Array.isArray(v);
   if (generic != null && !isObj(generic)) fail("generic 必须是 { title, body, tags } 对象");
-  if (platforms != null && !isObj(platforms)) fail("platforms 必须是 { <平台稿 id>: { title, body, tags, at } } 对象");
+  if (platforms != null && !isObj(platforms)) fail("platforms 必须是以平台稿 id 为键的对象");
   if (!Object.keys(generic ?? {}).length && !Object.keys(platforms ?? {}).length) fail("要改什么？给 generic（通用文案）或 platforms（平台稿）");
 
   const work = conn.prepare("SELECT title, meta_json FROM work WHERE id = ?").get(cut.work_id);
   const versions = conn.prepare("SELECT * FROM cut_version WHERE cut_id = ? ORDER BY rowid").all(cut.id);
+  // 早期没挂成片的稿在作品页归到第一支。只给这些行新增标注编辑，其余字段沿用原入口。
+  const includesLegacy = hasAiLabel && conn.prepare("SELECT id FROM cut WHERE work_id = ? ORDER BY position, created_at LIMIT 1").get(cut.work_id)?.id === cut.id;
   const rows = conn
     .prepare(
-      `SELECT p.id, p.state, p.mode, p.visibility, p.scheduled_at, p.requested_at, p.time_source, p.account_id, p.version_id, p.overrides_json, a.platform, a.handle, a.display_name, v.meta_json AS version_meta
+      `SELECT p.id, p.cut_id, p.state, p.mode, p.visibility, p.scheduled_at, p.requested_at, p.time_source, p.account_id, p.version_id, p.overrides_json, a.platform, a.handle, a.display_name, v.meta_json AS version_meta
          FROM publish p JOIN account a ON a.id = p.account_id LEFT JOIN cut_version v ON v.id = p.version_id
-        WHERE p.cut_id = ? ORDER BY p.created_at, p.id`,
+        WHERE p.cut_id = ? OR (? AND p.cut_id IS NULL AND p.work_id = ?) ORDER BY p.created_at, p.id`,
     )
-    .all(cut.id);
+    .all(cut.id, includesLegacy ? 1 : 0, cut.work_id)
+    .filter((r) => r.cut_id === cut.id || (platforms[r.id] && Object.keys(platforms[r.id]).length === 1 && Object.hasOwn(platforms[r.id], "ai_label")));
 
   // 通用文案：写到语言版本的 meta.copy.default，并记下人改过哪些字段。
   let version = null;
@@ -5662,10 +5679,13 @@ function editCutIn({ cutId, rev, language = null, generic = null, platforms = nu
   const targets = new Map();
   for (const [publishId, spec] of Object.entries(platforms ?? {})) {
     const row = rows.find((r) => r.id === publishId) ?? fail(`成片「${cut.title}」下没有这条平台稿：${publishId}`);
-    if (!isObj(spec) || !Object.keys(spec).length) fail(`平台稿 ${publishId}：要改什么？给 title / body / tags / at`);
-    for (const k of Object.keys(spec)) if (![...COPY_FIELDS, "at", "visibility"].includes(k)) fail(`平台稿 ${publishId}：不认识「${k}」（只有 title / body / tags / at，YouTube 还有 visibility；现在发布还是定时发布在确认时选）`);
+    if (!isObj(spec) || !Object.keys(spec).length) fail(`平台稿 ${publishId}：没有要改的字段`);
+    for (const k of Object.keys(spec)) if (![...COPY_FIELDS, "at", "visibility", "ai_label"].includes(k)) fail(`平台稿 ${publishId}：不认识「${k}」（可改 title / body / tags / at，支持标注的平台可改 ai_label，YouTube 还可改 visibility）`);
+    if (Object.hasOwn(spec, "ai_label")) assertPublishNotDeleted(row);
     if (!isEditable(row, now)) {
-      fail(`${publishStateMessage(row)}，不能改`);
+      const message = `${publishStateMessage(row)}，不能改`;
+      if (Object.hasOwn(spec, "ai_label")) throw coded("ai_label_not_editable", message);
+      fail(message);
     }
     targets.set(publishId, { row, spec });
   }
@@ -5678,7 +5698,7 @@ function editCutIn({ cutId, rev, language = null, generic = null, platforms = nu
     const overrides = effectiveOverrides(row.overrides_json, row.state);
     const changes = {};
     for (const [k, v] of Object.entries(spec)) {
-      if (k === "at" || k === "visibility") continue;
+      if (k === "at" || k === "visibility" || k === "ai_label") continue;
       const own = ownCopyFields(row.overrides_json).includes(k);
       if (v === null) {
         // 改回跟通用：顶层和入库时写的都去掉。
@@ -5697,6 +5717,13 @@ function editCutIn({ cutId, rev, language = null, generic = null, platforms = nu
     if (Object.hasOwn(spec, "visibility")) {
       const previous = youtubeVisibilityOf({ ...row, work_meta_json: work.meta_json });
       changes.visibility = editYoutubeVisibility(row, overrides, spec.visibility, previous);
+    }
+    if (Object.hasOwn(spec, "ai_label")) {
+      const from = aiLabelOf(row.platform, { overrides, workMeta: work.meta_json, versionMeta: row.version_meta });
+      if (from === null) throw coded("ai_label_unsupported", `${platformName(row.platform)}的发布流程不支持标注 AI 生成`);
+      if (typeof spec.ai_label !== "boolean") throw coded("invalid_ai_label", "标注 AI 生成必须是 true 或 false");
+      overrides.ai_label = spec.ai_label;
+      changes.ai_label = { from, to: spec.ai_label };
     }
     let scheduledAt = row.scheduled_at;
     if ("at" in spec && spec.at !== null && (spec.at !== row.scheduled_at || timeUnset(row))) {
@@ -5721,10 +5748,14 @@ function editCutIn({ cutId, rev, language = null, generic = null, platforms = nu
   };
 
   // 从全部平台稿里找，不只看 after：到点被领走的稿已经不能单独编辑，但仍会继承通用文案。
-  for (const { row, changes } of after.values()) if (changes.visibility) assertYoutubeUploadNotStarted(conn, row);
+  for (const { row, changes } of after.values()) {
+    if (changes.visibility) assertYoutubeUploadNotStarted(conn, row);
+    if (changes.ai_label && row.platform === "youtube") assertYoutubeUploadNotStarted(conn, row, "AI 生成标注");
+  }
   assertNotClaimed(conn, rows.filter((row) => {
     const { was, next } = copiesOf(row);
-    return after.get(row.id)?.changes.at || JSON.stringify(was) !== JSON.stringify(next);
+    const changes = after.get(row.id)?.changes;
+    return changes?.at || changes?.ai_label || JSON.stringify(was) !== JSON.stringify(next);
   }));
 
   // 只拦这次新出现的超限（入库时就超的不拦无关的保存）。
@@ -5776,6 +5807,7 @@ function editCutIn({ cutId, rev, language = null, generic = null, platforms = nu
       ownFields: ownCopyFields(JSON.stringify(overrides)),
       scheduledAt,
       timeSource: changes.at ? "user" : timeSourceOf(row),
+      aiLabel: aiLabelOf(row.platform, { overrides, workMeta: work.meta_json, versionMeta: row.version_meta }),
       ...(row.platform === "youtube" ? { visibility: youtubeVisibilityOf({ ...row, visibility, overrides_json: overrides, work_meta_json: work.meta_json }) } : {}),
       changes,
     });
@@ -5785,7 +5817,7 @@ function editCutIn({ cutId, rev, language = null, generic = null, platforms = nu
   const note = moved.length
     ? moved.map((p) => `${platformName(p.platform)}改到${whenLabel(p.scheduledAt, now)}，不用再确认`).join("；")
     : confirmed.length ? "已确认的仍按原来的时间发" : null;
-  return {
+  const result = {
     cutId: cut.id,
     title: cut.title,
     rev: rev + 1,
@@ -5793,6 +5825,9 @@ function editCutIn({ cutId, rev, language = null, generic = null, platforms = nu
     publishes: out,
     ...(note ? { note } : {}),
   };
+  // 和版本推进一起提交，回执丢了也能重放原请求。不同请求仍按 rev 冲突处理。
+  if (receiptKey) putMeta(receiptKey, { args, result });
+  return result;
 }
 
 // ------------------------------------------------------------------ 发布方案 / 发布机心跳（#209）

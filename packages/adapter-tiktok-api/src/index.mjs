@@ -6,7 +6,7 @@
 //
 // 与应用审核表单里写的流程一致（审核视频要拍的就是这条路径）：
 //   · Direct Post：发布前 creator_info/query → video/init（FILE_UPLOAD，分片）→ 轮询 status/fetch。
-//     隐私级别只来自 creator_info、没选不能发；评论/合拍/拼接默认全关；AI 生成的作品带 is_aigc；不加水印。
+//     隐私级别只来自 creator_info、没选不能发；评论/合拍/拼接默认全关；按平台稿选择带 is_aigc；不加水印。
 //   · Send to drafts：inbox/video/init（video.upload），视频进 TikTok 收件箱，由人在 App 里编辑发布。
 //     状态是 draft_pending（已送到草稿箱），**不算已发布**。
 //
@@ -16,7 +16,7 @@ import { readEnv } from "../../core/src/env.mjs";
 import { existsSync, statSync, openSync, readSync, closeSync } from "node:fs";
 import { extname } from "node:path";
 import { open } from "../../core/src/index.mjs";
-import { aiGeneratedOfWork } from "../../core/src/plan-rules.mjs";
+import { aiLabelOf } from "../../core/src/plan-rules.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { publishSubmissionLedger, resolvePublishCopy } from "../../core/src/publish-flow.mjs";
 import { tiktokCoverTimestampForPost, tiktokDisclosureProblem } from "../../core/src/store.mjs";
@@ -76,7 +76,7 @@ export function postSettings(row) {
     brand_content_toggle: commercial && t.brand_content_toggle === true,
     caption: String(caption ?? "").trim().slice(0, MAX_CAPTION_CHARS),
     draft: overrides.draft === true || row.mode === "draft",
-    aigc: aiGeneratedOfWork(row.work_meta),
+    aigc: aiLabelOf("tiktok-api", { overrides, workMeta: row.work_meta }),
   };
 }
 
@@ -323,7 +323,7 @@ async function publish({ publishId, asset, copy: givenCopy = null, dryRun = fals
               brand_organic_toggle: settings.brand_organic_toggle,
               brand_content_toggle: settings.brand_content_toggle,
               ...(coverTimestampMs > 0 ? { video_cover_timestamp_ms: coverTimestampMs } : {}),
-              // 水印：不加。AI 生成的作品按平台要求打 is_aigc。
+              // 水印：不加。按这条平台稿的生效值提交 is_aigc。
               ...(settings.aigc ? { is_aigc: true } : {}),
             },
             source_info: sourceInfo,

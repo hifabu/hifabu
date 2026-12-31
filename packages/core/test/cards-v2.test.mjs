@@ -160,7 +160,7 @@ test("ACC-card-03 新作品第一张就是确认卡，数量按投递那一刻�
   assert.equal(card.header.subtitle.content, "长片 · 第 1 支，共 2 支");
   assert.equal(cb(card, "publish.approve").args.cutId, f.cutIds[0]);
   assert.doesNotMatch(text(card), /开始确认/);
-  assert.match(text(card), /AI 生成的内容，每个平台都会按要求标注/);
+  assert.doesNotMatch(text(card), /AI 生成的内容，每个平台都会按要求标注/);
   assert.equal(db().prepare("SELECT COUNT(*) n FROM run WHERE kind = 'publish'").get().n, 0);
 
   assert.equal((await deliverPending({ channel: ch, binding, now: sentAt + 5e3 })).sent, 0, "同一个事件不会发两次");
@@ -877,6 +877,39 @@ for (const mode of ["scheduled", "now"]) {
     const audit = db().prepare("SELECT name, origin, actor FROM command_audit WHERE idempotency_key = ?").get(action.key);
     assert.deepEqual({ ...audit }, { name: "publish.approve", origin: "feishu", actor: `feishu:${OPERATOR}` });
     assert.equal(ch.updates()[0].messageId, "om_1");
+  });
+}
+
+for (const changed of [false, true]) {
+  test(`ACC-aigc-06 未过期的确认卡点一次现在发布（${changed ? "发卡后关闭标注" : "稿件未改"}）`, async (t) => {
+    const f = fixture();
+    const cutId = f.cutIds[0];
+    const { id: accountId } = store.addAccount({ platform: "youtube", handle: "@yt", groupId: f.groupId });
+    const { id: publishId } = store.createPublish({ timeSource: "user", workId: f.workId, cutId, accountId, scheduledAt: Date.now() + H });
+    const ch = fakeChannel();
+    store.bindChannel("feishu", OPERATOR);
+    t.after(() => db().exec("DELETE FROM channel_binding; DELETE FROM meta WHERE key LIKE 'feishu.%';"));
+    const currentBinding = store.getBinding("feishu");
+    const now = f.T0 + NEW_WORK_DELAY_MS + 1e3;
+    await deliverPending({ channel: ch, binding: currentBinding, handlers, now });
+    const [{ card, messageId }] = ch.sent();
+    const action = cards.callbackValues(card).find((v) => v.cmd === "publish.approve" && v.args.when === "now");
+    if (changed) {
+      const { rev } = store.showWork(f.workId).cuts[0];
+      handlers["cut.edit"]({ cutId, rev, platforms: { [publishId]: { ai_label: false } } });
+    }
+    assert.ok(action.review.versions.some(([id]) => id === publishId));
+    const result = await handleCardEvent({
+      evt: { action_value: action, operator_id: OPERATOR, message_id: messageId },
+      channel: ch, binding: currentBinding, handlers, now: now + 1000,
+    });
+    assert.equal(result.ok, true);
+    assert.equal(stateOf(publishId), "queued");
+    const { buildRequest } = await import("../../adapter-youtube/src/index.mjs");
+    const { copy } = publishInputFor(publishId);
+    assert.equal(buildRequest({
+      copy, meta: JSON.parse(copy.metaJson), overrides: JSON.parse(copy.overridesJson ?? "{}"),
+    }).resource.status.containsSyntheticMedia, !changed);
   });
 }
 

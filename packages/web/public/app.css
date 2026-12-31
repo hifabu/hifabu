@@ -226,8 +226,11 @@ video.cv{pointer-events:none}
 .tkset .tk-tg.off{color:var(--ink2);cursor:not-allowed}
 .tkset .tk-meta,.tkset .tk-wm,.tkset .tk-load{font-size:12px;color:var(--ink2)}
 .tkset .tk-load.bad{color:var(--bad);font-weight:600}
-.tkset .tk-ai{display:flex;gap:10px;align-items:baseline;margin-top:12px;padding:8px 10px;border:1px solid var(--mark-line);border-radius:8px;background:var(--paper);font-size:13px}
-.tkset .tk-ai b{flex:none;font-size:12px;padding:1px 7px;border-radius:5px;background:var(--ink);color:#fffffe}
+.ai-label{font-size:13px;color:var(--ink2)}
+.ai-label label{display:inline-flex;align-items:center;gap:7px;min-height:32px;cursor:pointer}
+.ai-label input{margin:0;accent-color:var(--ink)}
+.ai-label-error{color:var(--bad)}
+.tkset .ai-label{margin-top:8px}
 .tkset .tk-wm{margin-top:6px}
 .tkset .tk-why{font-size:13px;color:var(--ink2)}
 .tkset .tk-res{margin-top:8px;font-size:13px;color:var(--ink2);overflow-wrap:anywhere}

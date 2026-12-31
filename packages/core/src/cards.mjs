@@ -395,7 +395,7 @@ function blockerGuidance(blocker, platform) {
 const YOUTUBE_VISIBILITY = { public: "公开", friends: "不公开", private: "私享" };
 
 /** 一支成片的确认卡。需要逐条确认的 TikTok 官方接口平台稿单独说明。 */
-export function buildConfirmCard({ cut, index, total, workTitle, aiGenerated = true, rows, groupId = null, groupName = null, now = Date.now(), cardKey = `cut:${cut.id}:${now}`, note = null, when = "scheduled", missing = [], perItem = [], arrival = null, seen = null, choice = null, versions = null }) {
+export function buildConfirmCard({ cut, index, total, workTitle, rows, groupId = null, groupName = null, now = Date.now(), cardKey = `cut:${cut.id}:${now}`, note = null, when = "scheduled", missing = [], perItem = [], arrival = null, seen = null, choice = null, versions = null }) {
   const immediate = when === "now";
   const lines = [];
   // 带问题的行写出原因，不算进确认按钮的条数；缺稿的平台列出原因（ACC-confirm-fb-09）。
@@ -462,7 +462,7 @@ export function buildConfirmCard({ cut, index, total, workTitle, aiGenerated = t
       ...lines,
       ...(arrival?.relaySummary ? [md(grey(arrival.relaySummary))] : []),
       ...(arrival?.blockedLines?.length ? [md(grey(`后续成片：${arrival.blockedLines.join("；")}。${WORK_PAGE_GUIDE}`))] : []),
-      md(grey((aiGenerated ? "AI 生成的内容，每个平台都会按要求标注。" : "") + "确认之后才会排进发布；没确认的到时间也不会发。")),
+      md(grey("确认之后才会排进发布；没确认的到时间也不会发。")),
       ...(ready.length
         ? [md(grey(`这支有 ${ready.length} 条可以确认。`)), ...keptNote, buttonRow(approve("scheduled", scheduledLabel), approve("now", "现在发布"))]
         : rows.length ? [md(`<font color='red'>这支成片的平台稿都有问题，先处理再确认。</font>`)] : []),

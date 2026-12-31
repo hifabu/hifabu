@@ -40,7 +40,6 @@ import { getAccount, getFeishuSettings, getFeishuDelivery, getRetiredBilibiliAiF
 import { RETIRED_BILIBILI_AI_FOLLOWUP } from "./contract.mjs";
 import { confirmChoice, deletedDrafts, isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopyOfRow, publishBlockers, confirmationBlockers, blockedSentences, internationalPublishReviewMessage, missingPlatformSettings, suggestedSchedule, youtubeVisibilityOf } from "./store.mjs";
 import { activePublishVerification } from "./overview.mjs";
-import { aiGeneratedOfWork } from "./plan-rules.mjs";
 import { timeUnset } from "./time-source.mjs";
 
 const RETRY_AFTER_MS = 60e3;
@@ -636,7 +635,6 @@ function renderConfirmIn(cutId, { handlers, now, note = null, when = "scheduled"
     index,
     total,
     workTitle: first.work_title,
-    aiGenerated: aiGeneratedOfWork(first.work_meta_json),
     rows: batch.map((r) => confirmCardRow(r, found, now)),
     missing,
     groupId: target.group_id,

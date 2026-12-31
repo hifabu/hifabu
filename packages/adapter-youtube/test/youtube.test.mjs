@@ -805,6 +805,20 @@ test("发布：标题、描述、标签来自平台稿，语言来自成片版�
   assert.equal(vid(id).status.containsSyntheticMedia, true, "改作品不会更新已发稿");
 });
 
+test("ACC-aigc-06 YouTube 提交逐条选择，优先于作品缺省", async () => {
+  reset();
+  for (const ai_label of [false, true]) {
+    const acct = await connectedAccount();
+    const publishId = plan(acct, { meta: { ai_generated: !ai_label }, approve: false });
+    const cut = store.showWork(row(publishId).work_id).cuts[0];
+    store.editCut({ cutId: cut.id, rev: cut.rev, platforms: { [publishId]: { ai_label } } });
+    store.approvePublishes({ publishId });
+    await drain();
+    assert.equal(row(publishId).state, "published");
+    assert.equal(mock.state.lastInsert.resource.status.containsSyntheticMedia, ai_label);
+  }
+});
+
 test("发布：竖版且在 Shorts 时长内的按 Shorts 处理（看比例与时长，不靠话题）；横版、过长的不算", async () => {
   reset();
   const a = await connectedAccount();

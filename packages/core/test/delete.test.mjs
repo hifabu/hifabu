@@ -2129,6 +2129,33 @@ for (const seenBefore of [false, true]) {
   });
 }
 
+for (const seenInDeep of [true, false]) {
+  test(`ACC-delete-18 90 天采全后再采全几轮 7 天，${seenInDeep ? "原有认定依据仍有效" : "90 天那轮没见过的作品不认定"}`, async () => {
+    const day = 86_400_000;
+    // The 7-day cutoff falls inside the submission window, so only the 90-day round covers it.
+    const f = titleDeletionFixture(undefined, { age: 7 * day - 5 * 60e3 });
+    const item = f.post("near-weekly-cutoff");
+    const older = { ...f.post("older", f.publishedAt - 11 * 60e3), shortTitle: "其他作品" };
+    const cutoffs = [];
+    let visible = seenInDeep ? [item, older] : [older];
+    const list = titleListFixture(f, pagedTitleList((since) => {
+      cutoffs.push(since);
+      return [visible.filter(({ publishedAt }) => publishedAt >= since)];
+    }));
+    assert.deepEqual(await list.run(), { pages: 1, stopReason: "since" });
+    visible = [item, older];
+    for (let round = 0; round < 3; round += 1) {
+      assert.deepEqual(await list.run("collect_daily"), { pages: 1, stopReason: "since" });
+    }
+    assert.ok(cutoffs[0] < f.publishedAt - 10 * 60e3);
+    for (const since of cutoffs.slice(1)) assert.ok(since > f.publishedAt - 10 * 60e3 && since < f.publishedAt);
+
+    f.removeTitlePublish(f.id, list.now());
+    assert.equal(f.read().some(({ externalId }) => externalId === item.externalId), !seenInDeep);
+    assert.deepEqual(f.deletions().map(({ externalId }) => externalId), seenInDeep ? [item.externalId] : []);
+  });
+}
+
 test("ACC-delete-18 同账号有不带发布时间的同名作品时保留两条且不补报", () => {
   const f = titleDeletionFixture();
   f.removeTitlePublish();

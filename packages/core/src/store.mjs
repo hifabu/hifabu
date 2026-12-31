@@ -2536,19 +2536,22 @@ function deletionTitleCoverage(accountId, scan) {
 
 const DELETION_TITLE_SEEN_KEY = "collect.deletion_title_seen:";
 
-/** Remember which posts a completed round actually contained; later partial pages do not change this. */
-function rememberDeletionTitleRound(conn, accountId, { from, to }) {
-  conn.prepare(
-    `INSERT INTO meta (key, value) SELECT ? || id, ? FROM post WHERE account_id = ? AND last_seen_at = ? AND published_at >= ?
-       ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
-  ).run(DELETION_TITLE_SEEN_KEY, String(to), accountId, to, from);
+/** Remember every completed round a post appeared in. A newer, narrower round must not erase wider evidence. */
+function rememberDeletionTitleRound(conn, accountId, { from, to }, coverage) {
+  const kept = new Set(coverage.map((round) => round.to));
+  const seen = conn.prepare("SELECT id FROM post WHERE account_id = ? AND last_seen_at = ? AND published_at >= ?").all(accountId, to, from);
+  for (const { id } of seen) {
+    const key = DELETION_TITLE_SEEN_KEY + id;
+    const rounds = (readMeta(key) ?? []).filter((at) => at !== to && kept.has(at));
+    putMeta(key, [...rounds, to]);
+  }
 }
 
 /** Title links use a wider rule. For a deletion, both directions must be unique in the submission window. */
 function resolveDeletionTitles(conn, accountId, platform, scan = null) {
   if (!TITLE_MATCH_PLATFORMS.includes(copyPlatformOf(platform)) || !postStorageReady(conn)) return false;
-  if (scan) rememberDeletionTitleRound(conn, accountId, scan);
   const coverage = deletionTitleCoverage(accountId, scan);
+  if (scan) rememberDeletionTitleRound(conn, accountId, scan, coverage);
   if (!coverage.length) return false;
   const hasPending = conn.prepare(
     `SELECT 1 FROM publish_deletion_push d JOIN publish p ON p.id = d.publish_id
@@ -2589,7 +2592,7 @@ function resolveDeletionTitles(conn, accountId, platform, scan = null) {
   if (from > to) return false;
 
   const posts = conn.prepare(
-    `SELECT post.external_id AS externalId, post.title, post.published_at AS publishedAt, CAST(seen.value AS INTEGER) AS completeSeenAt,
+    `SELECT post.external_id AS externalId, post.title, post.published_at AS publishedAt, seen.value AS completeRounds,
             CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$') END AS matchKey
        FROM post LEFT JOIN meta m ON m.key = ? || post.id
        LEFT JOIN meta seen ON seen.key = ? || post.id
@@ -2611,8 +2614,9 @@ function resolveDeletionTitles(conn, accountId, platform, scan = null) {
   for (const drafts of draftsByTitle.values()) {
     for (const { id, pending, covered, candidates } of drafts) {
       if (!pending || candidates.length !== 1) continue;
-      const [{ externalId, publishedAt, completeSeenAt }] = candidates;
-      if (publishedAt != null && owners.get(externalId) === 1 && !known.has(externalId) && covered.some(({ to }) => completeSeenAt === to)) {
+      const [{ externalId, publishedAt, completeRounds }] = candidates;
+      const seenIn = JSON.parse(completeRounds ?? "[]");
+      if (publishedAt != null && owners.get(externalId) === 1 && !known.has(externalId) && covered.some(({ to }) => seenIn.includes(to))) {
         save.run(externalId, id);
         saved = true;
       }

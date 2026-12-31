@@ -15,6 +15,18 @@
 *{box-sizing:border-box;margin:0;padding:0}
 /* display:flex/grid 会盖掉 hidden，这里强制生效 */
 [hidden]{display:none!important}
+.publish-selection,.publish-batch-actions{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px}
+.publish-selection{margin-bottom:8px}
+.publish-check{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-width:44px;min-height:44px;flex:none;cursor:pointer;font-size:13px}
+.publish-check input{accent-color:var(--ink);width:16px;height:16px;margin:0}
+.app .publish-batch-actions .btn{min-height:44px}
+.app [data-publish-batch="delete"],.delete-dialog [data-batch-confirm]{color:var(--bad)}
+.publish-batch-result{margin:0 0 12px;padding:8px 12px;font-size:13px;overflow-wrap:anywhere}
+.publish-batch-result p{margin:0}
+.publish-batch-result summary{min-height:44px;align-content:center;cursor:pointer}
+.publish-solo{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:start;gap:8px;margin-top:12px}
+.publish-solo .solo{margin-top:0}
+.plat-row .publish-check{margin-inline:-8px -4px}
 html{-webkit-text-size-adjust:100%}
 body{min-height:100vh;font:400 14px/1.5 var(--sans);color:var(--ink);background:var(--bg);font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased;caret-color:var(--ink)}
 ::selection{background:var(--mark);color:var(--ink)}

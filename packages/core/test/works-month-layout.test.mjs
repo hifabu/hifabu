@@ -202,9 +202,9 @@ test("ACC-layout-17 点：红、黄各画各的；都没有时没发完画墨圈
   const dots = (day) => mini(html, `2026-12-0${day}`).dots;
   assert.deepEqual([2, 3, 4, 5, 6, 7, 8].map(dots), [["wait"], ["bad"], ["wait"], ["bad", "wait"], ["sched"], ["pub"], []]);
   const label = (day) => mini(html, `2026-12-0${day}`).label;
-  assert.equal(label(2), "12 月 2 日，今天，1 个作品，有等你确认的");
+  assert.equal(label(2), "12 月 2 日，今天，1 个作品，有等待确认的");
   assert.equal(label(3), "12 月 3 日，3 个作品，有出问题的");
-  assert.equal(label(5), "12 月 5 日，2 个作品，有出问题的，有等你确认的");
+  assert.equal(label(5), "12 月 5 日，2 个作品，有出问题的，有等待确认的");
   assert.equal(label(6), "12 月 6 日，2 个作品，已确认");
   assert.equal(label(7), "12 月 7 日，1 个作品，已发布");
   assert.equal(label(8), "12 月 8 日，没有作品");

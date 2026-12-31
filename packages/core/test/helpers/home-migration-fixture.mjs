@@ -252,6 +252,8 @@ async function crash(t, root, step, phase, flags) {
 if (process.argv[2] === "--migration-child") {
   const [, , , task, root, payload] = process.argv;
   const detail = JSON.parse(payload);
+  // 测试进程被强制结束时轮不到 t.after 清理；子进程自己退出，否则 writer 会一直写到磁盘满。
+  process.once("disconnect", () => process.exit());
   if (task === "writer") {
     let count = 0;
     function write() {

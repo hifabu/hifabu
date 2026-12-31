@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -179,6 +179,45 @@ const keepLocalProbe = `
   const timeout = AbortSignal.timeout;
   AbortSignal.timeout = (ms) => ms === 500 ? new AbortController().signal : timeout(ms);
 `;
+
+test("ACC-brand-13: new local publisher pointer takes priority only when valid", async (t) => {
+  const current = { v: 1, port: 9981, kid: "current", inboxKey: secret(), deviceId: "new-publisher", accountId, pid: 123 };
+  const legacy = { ...current, port: 9982, kid: "legacy", deviceId: "old-publisher", pid: 456 };
+  const otherAccount = "01ARZ3NDEKTSV4RRFFQ69G5FAY";
+  const cases = [
+    { name: "only new", current, ids: [current.deviceId] },
+    { name: "only old", legacy, ids: [legacy.deviceId] },
+    { name: "both valid", current, legacy, ids: [current.deviceId] },
+    { name: "new process has exited", current: { ...current, pid: 789 }, legacy, ids: [legacy.deviceId] },
+    { name: "new record has an invalid key", current: { ...current, inboxKey: "invalid" }, legacy, ids: [legacy.deviceId] },
+    { name: "new record belongs to another account", current: { ...current, accountId: otherAccount }, legacy, ids: [legacy.deviceId] },
+    { name: "old record belongs to another account", current, legacy: { ...legacy, accountId: otherAccount }, ids: [current.deviceId] },
+    { name: "old record alone belongs to another account", legacy: { ...legacy, accountId: otherAccount }, ids: [] },
+    { name: "neither exists", ids: [] },
+  ];
+  if (process.platform !== "win32") {
+    cases.push(
+      { name: "new permissions are too broad", current, currentMode: 0o644, legacy, ids: [legacy.deviceId] },
+      { name: "old permissions are too broad", legacy, legacyMode: 0o644, ids: [] },
+    );
+  }
+  for (const { name, current: primary, legacy: fallback, currentMode, legacyMode, ids } of cases) {
+    await t.test(name, async () => {
+      const dataDir = temp();
+      const pointerPath = join(dataDir, "new.json");
+      const fallbackPointerPath = join(dataDir, "old.json");
+      if (primary) save(pointerPath, primary);
+      if (fallback) save(fallbackPointerPath, fallback);
+      if (currentMode) chmodSync(pointerPath, currentMode);
+      if (legacyMode) chmodSync(fallbackPointerPath, legacyMode);
+      const inbox = createMakerInbox({
+        dataDir, pointerPath, fallbackPointerPath, offline: true, remember: false,
+        pidAlive: (pid) => pid === current.pid || pid === legacy.pid,
+      });
+      assert.deepEqual((await inbox.publishers({ accountId })).map(({ id }) => id), ids);
+    });
+  }
+});
 
 test("ACC-direct-04: same computer, disconnected account service, five minute clock skew and cached receipt", async (t) => {
   const directory = temp();

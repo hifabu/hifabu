@@ -101,15 +101,17 @@ function mergePublisherSnapshots(cache, publishers, { live = new Map(), selected
   };
 }
 
-export function createMakerInbox({ dataDir, pointerPath, offline, saveJson, remember = true, pidAlive, fetchImpl = fetch, interfaces = networkInterfaces, now = Date.now }) {
+export function createMakerInbox({ dataDir, pointerPath, fallbackPointerPath, offline, saveJson, remember = true, pidAlive, fetchImpl = fetch, interfaces = networkInterfaces, now = Date.now }) {
   const cachePath = (cfg, kind) => join(dataDir, `inbox-${cfg.accountId}-${kind}.json`);
   const onlinePublishers = (cache) => registeredPublishers(cache?.publishers);
   const matchesGroup = (snapshot, group) => !group || snapshot?.groups?.some((entry) => entry?.name === group);
-  const readLocal = (cfg) => {
-    const local = privateJson(pointerPath);
+  const readPointer = (path, cfg) => {
+    const local = privateJson(path);
     return validInbox(local) && identifier.test(local.deviceId ?? "") && local.accountId === cfg.accountId &&
       Number.isSafeInteger(local.pid) && local.pid > 0 && pidAlive(local.pid) ? local : null;
   };
+  const readLocal = (cfg) => readPointer(pointerPath, cfg) ??
+    (fallbackPointerPath ? readPointer(fallbackPointerPath, cfg) : null);
   const diagnose = (cfg, selected, attempts) => {
     if (remember) saveJson(cachePath(cfg, "details"), { at: now(), selected, attempts });
   };

@@ -41,6 +41,7 @@ claude plugin install hifabu --marketplace https://hifabu.com/plugin/marketplace
 
 - 插件含本机 `bin/`，因此网页版 Claude 和 Cowork 无法安装。启动器先找系统 Node.js ≥ 22.13，再找插件数据目录里的 Node。两处均不可用时，经用户同意才调用 `hifabu-runtime` 从 nodejs.org 下载固定版本，校验 SHA-256 后安装到插件数据目录。
 - 浏览器授权使用 hifabu.com。找不到匹配的发布机时先更新列表，后台进程核对发布机身份后直接交付素材和 v1 清单。直接连不上但 Hifabu 传片可用时，会提示改走 Hifabu 传片并在后台上传，发布机再来取素材和交付清单。用 `hifabu status --details` 查看最近一次选路的结果和耗时。后台进程由使用 Hifabu 的操作启动。
+- 同机交付先检查 `~/.local/state/hifabu/inbox.json`。新位置没有通过权限、账号归属和进程存活校验的记录时，再检查旧状态目录中的 `inbox.json`。
 
 ### 数据、凭据与退出
 
@@ -59,13 +60,14 @@ claude plugin install hifabu --marketplace https://hifabu.com/plugin/marketplace
 
 交付与登录由 `lib/hifabu.mjs` 处理，首次入队时加载 `lib/delivery-order.mjs` 记录交付顺序；查看作品数据时加载 `lib/maker-stats.mjs`，提交或查询产品问题时加载 `lib/user-feedback.mjs`；为 TikTok 官方接口处理首帧封面时加载 `lib/first-frame.mjs`。这些文件随插件一起安装。
 
-此版本对应源码标签 [hifabu--v0.3.58](https://github.com/hifabu/hifabu/tree/hifabu--v0.3.58)，发布时建立。检出该标签，在仓库根目录运行：
+此版本对应源码标签 [hifabu--v0.3.59](https://github.com/hifabu/hifabu/tree/hifabu--v0.3.59)，发布时建立。检出该标签，在仓库根目录运行：
 
 ```sh
 node scripts/build-maker-client.mjs --out-dir ./rebuild
 shasum -a 256 ./rebuild/lib/delivery-order.mjs ./plugins/hifabu/lib/delivery-order.mjs
 shasum -a 256 ./rebuild/lib/first-frame.mjs ./plugins/hifabu/lib/first-frame.mjs
 shasum -a 256 ./rebuild/lib/hifabu.mjs ./plugins/hifabu/lib/hifabu.mjs
+shasum -a 256 ./rebuild/lib/maker-inbox.mjs ./plugins/hifabu/lib/maker-inbox.mjs
 shasum -a 256 ./rebuild/lib/maker-stats.mjs ./plugins/hifabu/lib/maker-stats.mjs
 shasum -a 256 ./rebuild/lib/user-feedback.mjs ./plugins/hifabu/lib/user-feedback.mjs
 ```

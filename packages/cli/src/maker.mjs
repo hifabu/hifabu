@@ -1058,8 +1058,11 @@ async function main() {
     if (!cfg) throw Object.assign(new Error("这台电脑还没登录 Hifabu。"), { code: "cloud_login_required", hint: "hifabu cloud login" });
     return cfg;
   };
+  const publisherState = join(readEnv("HIFABU_HOME") ?? homedir(), ".local", "state");
   const inbox = createMakerInbox({
-    dataDir, pointerPath: join(readEnv("HIFABU_HOME") ?? homedir(), ".local", "state", "versekit", "inbox.json"), offline, pidAlive,
+    dataDir, offline, pidAlive,
+    pointerPath: join(publisherState, "hifabu", "inbox.json"),
+    fallbackPointerPath: join(publisherState, "versekit", "inbox.json"),
     saveJson(path, data) {
       mkdirSync(dataDir, { recursive: true, mode: 0o700 });
       saveJson(path, data);

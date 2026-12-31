@@ -87,9 +87,13 @@ function prepareNode(dir) {
 
 async function fixture(t, trace) {
   const root = mkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "hfr-"));
+  const outputHolder = join(root, "installer-output");
   trace?.setRoot(root);
   t.after(async () => {
     try {
+      if (existsSync(outputHolder + ".pid")) {
+        signalTestProcess(Number(readFileSync(outputHolder + ".pid", "utf8")), "SIGKILL");
+      }
       await stopTestServices([root]);
       rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
     } catch (err) {
@@ -108,12 +112,25 @@ async function fixture(t, trace) {
   };
   const hook = join(root, "checkpoint.mjs");
   const helper = join(root, "prepare.mjs");
+  const holderScript = join(root, "hold-output.mjs");
+  put(holderScript, `
+    import assert from "node:assert/strict";
+    import { fstatSync, statSync, writeFileSync } from "node:fs";
+    import { dirname } from "node:path";
+    const [script, ready] = process.argv.slice(2);
+    for (const [index, suffix] of ["stdout", "stderr"].entries()) {
+      assert.equal(fstatSync(index + 1, { bigint: true }).ino, statSync(script + "." + suffix, { bigint: true }).ino);
+    }
+    writeFileSync(ready, dirname(script));
+    setInterval(() => {}, 1000);
+  `);
   put(hook, `
     import fs from "node:fs";
     import cp from "node:child_process";
     import { basename } from "node:path";
     import { syncBuiltinESMExports } from "node:module";
-    const { HFR_POINT: point, HFR_CHECKPOINT: file, HFR_PREFIX: prefix, HFR_TRACE: trace } = process.env;
+    const { HFR_POINT: point, HFR_CHECKPOINT: file, HFR_PREFIX: prefix, HFR_TRACE: trace,
+      HFR_OUTPUT_HOLDER: outputHolder } = process.env;
     const role = process.argv.includes("update") ? "updater" : "helper";
     const mark = trace && ((step) => {
       fs.appendFileSync(trace + "." + role + "." + process.pid, Date.now() + " " + role + " " + step + "\\n");
@@ -137,17 +154,33 @@ async function fixture(t, trace) {
         return value;
       };
     }
+    const sleeper = new Int32Array(new SharedArrayBuffer(4));
     function pause() {
       fs.writeFileSync(file, JSON.stringify({
         helper: process.pid, shell: Number(process.argv[2]), updater: Number(process.env.HIFABU_INSTALL_UPDATE_PID),
       }));
-      const sleeper = new Int32Array(new SharedArrayBuffer(4));
       while (!fs.existsSync(file + ".resume")) Atomics.wait(sleeper, 0, 0, 20);
     }
     const spawn = cp.spawn;
+    function holdInstallerOutput(script, stdio) {
+      const holder = spawn(process.execPath, [${JSON.stringify(holderScript)}, script, outputHolder + ".ready"],
+        { stdio, windowsHide: true });
+      holder.on("error", (error) => mark?.("output holder error " + error.message));
+      holder.unref();
+      if (holder.pid) fs.writeFileSync(outputHolder + ".pid", String(holder.pid));
+      // Launch the installer only once a real child holds both inherited files.
+      const deadline = Date.now() + 2500;
+      while (!fs.existsSync(outputHolder + ".ready") && Date.now() < deadline) Atomics.wait(sleeper, 0, 0, 20);
+      if (!fs.existsSync(outputHolder + ".ready")) throw new Error("installer output holder did not start");
+      mark?.("output holder ready pid=" + holder.pid);
+    }
     cp.spawn = (cmd, args, opts) => {
       const action = args.includes("service") && args[args.indexOf("service") + 1];
       if (point === "before-" + action) pause();
+      const script = args.at(-1);
+      if (outputHolder && role === "updater" && /(?:^|[\\\\/])install\\.(?:sh|ps1)$/.test(script)) {
+        holdInstallerOutput(script, opts.stdio);
+      }
       const child = spawn(cmd, args, opts);
       if (mark) {
         const step = action ? "service " + action : args.includes("init") ? "init" : basename(cmd);
@@ -206,7 +239,7 @@ async function fixture(t, trace) {
     const checkpoint = join(root, name + ".checkpoint");
     return { ...env, HFR_POINT: point, HFR_CHECKPOINT: checkpoint, HFR_PREFIX: current.program };
   };
-  return { env, directory, current, legacy, port, root, runtime, hook, helper, settings, trace,
+  return { env, directory, current, legacy, port, root, runtime, hook, helper, settings, trace, outputHolder,
     recovery: join(directory, "install.recovery.json") };
 }
 
@@ -485,12 +518,18 @@ describe("ACC-brand-24 更新中断与清理", { timeout: 26000, concurrency: 3 
   test("提交后清理被占用仍报成功，下次命令继续清理", async (t) => {
     await updateScenario(t, "busy-cleanup", async (f, env, updateArgs, trace) => {
       trace.step("等待更新提交并报告暂存被占用");
-      const successful = await start(t, ["--import", pathToFileURL(f.hook).href, ...updateArgs], env, trace).done;
+      const update = start(t, ["--import", pathToFileURL(f.hook).href, ...updateArgs],
+        { ...env, HFR_OUTPUT_HOLDER: f.outputHolder }, trace);
+      const successful = await update.done;
       assert.equal(successful.code, 0, successful.stderr + successful.stdout);
       assert.equal(JSON.parse(successful.stdout).updated, true);
       assert.match(successful.stderr, /暂存目录稍后清理/);
       assert.ok(!existsSync(f.recovery));
       assert.ok(readdirSync(f.directory).some((name) => name.startsWith("install.cleanup-")));
+      const holderPid = Number(readFileSync(f.outputHolder + ".pid", "utf8"));
+      assert.ok(process.kill(holderPid, 0), "子进程仍持有安装器输出");
+      const work = readFileSync(f.outputHolder + ".ready", "utf8");
+      assert.ok(!existsSync(work), `更新临时目录未清除：${work}`);
 
       trace.step("运行下一条服务命令完成清理");
       const cleaned = await start(t, [sourceCli, "service", "start"], f.env, trace).done;

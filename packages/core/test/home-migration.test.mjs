@@ -1,0 +1,266 @@
+import assert from "node:assert/strict";
+import {
+  existsSync, linkSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync,
+} from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { migrateHome } from "../src/home-migration.mjs";
+import {
+  actionsFor, assertCompleted, assertRolledBack, child, crash, dbQuery, fixture, json,
+  options, put, recoveryDir, relayRecord, snapshot, stateContents, systemFile,
+} from "./helpers/home-migration-fixture.mjs";
+
+test("完成并清理，只搬已知项目并保留两边 maker 和兼容入口", async (t) => {
+  const f = fixture(t);
+  // Current installers write both build-name variants in the legacy tree.
+  put(join(dirname(f.legacy.build), basename(f.current.build)), readFileSync(f.legacy.build));
+  put(join(f.current.state, "my-new-file.txt"), "already in new state");
+  assertCompleted(f, await migrateHome(options(f.root)));
+  assert.equal(readFileSync(join(f.makerRoot, "existing.txt"), "utf8"), "current maker");
+  assert.equal(readFileSync(join(f.current.state, "my-new-file.txt"), "utf8"), "already in new state");
+  assert.equal(existsSync(join(dirname(f.current.build), basename(f.legacy.build))), false);
+});
+
+test("两种迁移方向都与持续写入 maker 的另一个进程共存", async (t) => {
+  for (const direction of ["complete", "rolled_back"]) {
+    await t.test(direction, async (t) => {
+      const f = fixture(t);
+      const before = f.snapshots();
+      const writer = child(t, "writer", f.root);
+      assert.deepEqual(await writer.message(), { ready: true });
+      if (direction === "rolled_back") await crash(t, f.root, "rewrite", "recorded");
+      const result = await migrateHome(options(f.root));
+      if (direction === "rolled_back") assertRolledBack(f, before, result);
+      else assertCompleted(f, result);
+      const reply = writer.message();
+      writer.proc.send({ stop: true });
+      const { count } = await reply;
+      await writer.done;
+      assert.ok(count > 1);
+      for (let i = 0; i < count; i++) assert.equal(readFileSync(join(f.makerRoot, `entry-${i}`), "utf8"), `maker data ${i}`);
+      assert.equal(readFileSync(join(f.makerRoot, "existing.txt"), "utf8"), "current maker");
+    });
+  }
+});
+
+test("新位置冲突、分区、空间或旧根目录链接不适用时保持原样", async (t) => {
+  for (const scenario of ["conflict", "partition", "space", "config-link", "state-link"]) {
+    await t.test(scenario, async (t) => {
+      const f = fixture(t);
+      if (scenario === "conflict") put(join(f.current.state, "route-salt"), "preexisting");
+      if (scenario.endsWith("-link")) {
+        const source = f.legacy[scenario.split("-")[0]];
+        renameSync(source, source + "-real");
+        symlinkSync(source + "-real", source, process.platform === "win32" ? "junction" : "dir");
+      }
+      const before = snapshot(f.root);
+      const result = await migrateHome(options(f.root, {
+        filesystem: {
+          device: (dir) => scenario === "partition" && dir === realpathSync(f.current.state) ? 1n : 0n,
+          available: () => scenario === "space" ? 0n : 1_000_000_000n,
+        },
+      }));
+      assert.equal(result.status, "not_applicable", JSON.stringify(result));
+      assert.match(result.reason, /继续使用旧目录/);
+      assert.deepEqual(snapshot(f.root), before);
+    });
+  }
+});
+
+test("搬迁对象在两边都存在或都不存在时保留现场", async (t) => {
+  for (const scenario of ["both", "neither"]) {
+    await t.test(scenario, async (t) => {
+      const f = fixture(t);
+      await crash(t, f.root, "move", "recorded");
+      const from = join(f.legacy.state, "route-salt");
+      const to = join(f.current.state, "route-salt");
+      if (scenario === "both") put(from, "unexpected old file");
+      else rmSync(to);
+      const before = snapshot(f.current.state);
+      const result = await migrateHome(options(f.root));
+      assert.equal(result.status, "needs_attention");
+      assert.match(result.reason, /现场已保留/);
+      assert.deepEqual(snapshot(f.current.state), before);
+      assert.equal(existsSync(f.legacy.db), true);
+      assert.equal(existsSync(from), scenario === "both");
+      assert.equal(json(systemFile(f.root)).legacyService, "stopped");
+    });
+  }
+});
+
+test("两个进程只有持锁者执行，强制结束后另一进程能接手", async (t) => {
+  const f = fixture(t);
+  const before = f.snapshots();
+  const owner = child(t, "hold", f.root, { step: "move", phase: "partial" });
+  assert.deepEqual(await owner.message(), { step: "move", phase: "partial" });
+  const contender = child(t, "run", f.root);
+  const busy = await contender.message();
+  assert.equal(busy.status, "needs_attention");
+  assert.match(busy.reason, /正在运行/);
+  await contender.done;
+  owner.close();
+  await owner.done;
+  const next = child(t, "run", f.root);
+  assertRolledBack(f, before, await next.message());
+  await next.done;
+});
+
+test("旧库含未合并 WAL，直到标记落盘旧库及事务文件保持原样", async (t) => {
+  const f = fixture(t);
+  const writer = child(t, "wal", f.root);
+  assert.deepEqual(await writer.message(), { ready: true });
+  writer.close();
+  await writer.done;
+  assert.ok(statSync(f.legacy.db + "-wal").size > 0);
+  const before = f.snapshots();
+  const canceled = await migrateHome(options(f.root, { checkpoint({ step, phase }) {
+    if (step === "selfCheck" && phase === "recorded") throw new Error("power lost");
+  } }));
+  assertRolledBack(f, before, canceled);
+  assertCompleted(f, await migrateHome(options(f.root)));
+  assert.deepEqual(dbQuery(f.current.db, "SELECT id, asset_path FROM work WHERE id=2"), [{ id: 2, asset_path: "/outside/a" }]);
+});
+
+test("飞书没改成可继续，返回不明时查询实际结果", async (t) => {
+  for (const flags of [{ profileUnavailable: true }, { profileLostReply: true }]) {
+    await t.test(Object.keys(flags)[0], async (t) => {
+      const f = fixture(t);
+      const result = await migrateHome(options(f.root, { flags }));
+      assertCompleted(f, result);
+      const profile = flags.profileUnavailable ? "legacy" : "current";
+      assert.equal(result.profile, profile);
+      assert.equal(json(systemFile(f.root)).profile, profile);
+    });
+  }
+});
+
+test("复制目录里的链接改指向副本，硬链接和旧原件保持不变", async (t) => {
+  const f = fixture(t);
+  const dir = join(f.legacy.config, "own");
+  put(join(dir, "file.txt"), "old original");
+  symlinkSync(dir, join(f.legacy.config, "alias"), process.platform === "win32" ? "junction" : "dir");
+  linkSync(f.legacy.configFile, join(dir, "config-hardlink.json"));
+  const external = join(f.root, "original.json");
+  linkSync(join(f.legacy.state, relayRecord), external);
+  const before = f.snapshots();
+  let verified = false;
+  const rolledBack = await migrateHome(options(f.root, { checkpoint({ step, phase }) {
+    if (step === "rewrite" && phase === "recorded") {
+      assert.equal(readFileSync(join(f.current.config, "alias", "file.txt"), "utf8"), "old original");
+      put(join(f.current.config, "alias", "file.txt"), "new copy");
+      assert.equal(readFileSync(join(dir, "file.txt"), "utf8"), "old original");
+      assert.equal(json(external).manifest.source, join(f.legacy.state, stateContents[0]));
+      assert.equal(json(join(dir, "config-hardlink.json")).inboxDir, join(f.legacy.state, "inbox-files"));
+      verified = true;
+      throw new Error("roll back after link verification");
+    }
+  } }));
+  assert.equal(verified, true, JSON.stringify(rolledBack));
+  assertRolledBack(f, before, rolledBack);
+  assert.equal(statSync(join(f.legacy.state, relayRecord)).ino, statSync(external).ino);
+  assertCompleted(f, await migrateHome(options(f.root)));
+  assert.equal(json(external).manifest.source, join(f.legacy.state, stateContents[0]));
+});
+
+test("链接到 maker 或旧目录中的可写状态文件时安全退回", async (t) => {
+  for (const direction of ["config", "state"]) {
+    await t.test(direction, async (t) => {
+      const f = fixture(t);
+      const type = process.platform === "win32" ? "junction" : "dir";
+      if (direction === "config") symlinkSync(f.makerRoot, join(f.legacy.config, "to-maker"), type);
+      else {
+        const deliveries = dirname(join(f.legacy.state, relayRecord));
+        const originals = join(f.legacy.state, "unrecognized-deliveries");
+        renameSync(deliveries, originals);
+        symlinkSync(originals, deliveries, type);
+      }
+      const before = f.snapshots();
+      assertRolledBack(f, before, await migrateHome(options(f.root)));
+      assert.equal(readFileSync(join(f.makerRoot, "existing.txt"), "utf8"), "current maker");
+    });
+  }
+});
+
+test("状态文件换名边界断电后还原原件，日志不含标题或凭据内容", async (t) => {
+  for (const phase of ["intent", "executed"]) {
+    await t.test(phase, async (t) => {
+      const f = fixture(t);
+      const before = f.snapshots();
+      await crash(t, f.root, "rewrite-state", phase);
+      const recovery = recoveryDir(f.root);
+      const journal = join(recovery, "journal.json");
+      const data = readFileSync(journal, "utf8");
+      assert.doesNotMatch(data, /fixture private title|fixture credential|renewal record/);
+      if (process.platform !== "win32") {
+        assert.equal(statSync(recovery).mode & 0o777, 0o700);
+        for (const file of [journal, join(recovery, "migration.lock")]) {
+          assert.equal(statSync(file).mode & 0o777, 0o600);
+        }
+      }
+      assertRolledBack(f, before, await migrateHome(options(f.root)));
+    });
+  }
+});
+
+test("没能确认新服务退出时留下现场且不启动旧服务", async (t) => {
+  const f = fixture(t);
+  const before = f.snapshots();
+  await crash(t, f.root, "selfCheck", "recorded");
+  const result = await migrateHome(options(f.root, { flags: { unknownStop: true } }));
+  assert.equal(result.status, "needs_attention");
+  assert.match(result.reason, /不能确认新服务已退出/);
+  assert.equal(json(systemFile(f.root)).legacyService, "stopped");
+  assert.ok(existsSync(f.current.db));
+  assertRolledBack(f, before, await migrateHome(options(f.root)));
+});
+
+test("清理中断后不覆盖新服务写入的数据", async (t) => {
+  const f = fixture(t);
+  await crash(t, f.root, "cleanup", "partial");
+  const db = new DatabaseSync(f.current.db);
+  try { db.exec("INSERT INTO work(id, asset_path) VALUES(7, '/new-content')"); } finally { db.close(); }
+  assertCompleted(f, await migrateHome(options(f.root)));
+  assert.deepEqual(dbQuery(f.current.db, "SELECT asset_path FROM work WHERE id=7"), [{ asset_path: "/new-content" }]);
+});
+
+test("有未关闭的数据库连接时不复制旧库", async (t) => {
+  const f = fixture(t);
+  const db = new DatabaseSync(f.legacy.db, { readOnly: true });
+  const before = f.snapshots();
+  const actions = actionsFor(f.root);
+  actions.database.read = () => "open";
+  try {
+    assertRolledBack(f, before, await migrateHome(options(f.root, { actions })));
+  } finally {
+    db.close();
+  }
+});
+
+test("自定义程序前缀只复制，成功后仍完整保留", async (t) => {
+  const f = fixture(t);
+  const source = join(f.root, "custom-prefix");
+  const dest = join(f.root, "new-custom-prefix");
+  renameSync(f.legacy.program, source);
+  const before = snapshot(source);
+  const result = await migrateHome(options(f.root, { programs: { legacy: source, current: dest } }));
+  assert.equal(result.status, "complete", JSON.stringify(result));
+  assert.deepEqual(snapshot(source), before);
+  assert.equal(readFileSync(join(dest, "app", "program.mjs"), "utf8"), "program");
+});
+
+test("已复制的旧程序或配置后来被改写，清理时保留用户的新内容", async (t) => {
+  const f = fixture(t);
+  const oldProgram = join(f.legacy.program, "app", "program.mjs");
+  const result = await migrateHome(options(f.root, { checkpoint({ step, phase }) {
+    if (step === "copy" && phase === "recorded") {
+      put(oldProgram, "user edited program");
+      put(f.legacy.configFile, '{"userEdit":true}');
+    }
+  } }));
+  assert.equal(result.status, "complete", JSON.stringify(result));
+  assert.equal(readFileSync(oldProgram, "utf8"), "user edited program");
+  assert.equal(json(f.legacy.configFile).userEdit, true);
+  assert.equal(readFileSync(join(f.current.program, "app", "program.mjs"), "utf8"), "program");
+  assert.equal(json(f.current.configFile).inboxDir, join(f.current.state, "inbox-files"));
+});

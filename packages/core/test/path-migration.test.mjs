@@ -282,42 +282,81 @@ test("ACC-brand-15 Windows legacy retries keep a drive-less source tied to the d
       Object.entries(unrelated).map(([key, value]) => [key, { delivery: delivery(value) }]),
     ) },
   });
+  const pushJob = { id: "push-pending", sent: 12, ...delivery(source) };
   setMeta(db, "relay.state", {
     ...pullState(source),
     pull_accounts: { scoped: { retries: { pending: { delivery: delivery(inboxSource) } } } },
+    push_jobs: [pushJob],
   });
-  const file = join(stateDir, "inbox-relay", "scope", "deliveries", "pending.json");
-  putJson(file, delivery(inboxSource));
+  const files = [
+    join(stateDir, "inbox-relay", "scope", "deliveries", "pending.json"),
+    join(stateDir, "relay", "deliveries", "pending.json"),
+    join(stateDir, "relay", "A".repeat(26), "deliveries", "pending.json"),
+  ];
+  for (const file of files) putJson(file, delivery(inboxSource));
   const config = { inboxDir: source };
   putJson(join(configDir, "config.json"), config);
-  const identity = (path) => ({ title: "episode", sourceKey: win32.resolve("G:\\", path) });
-  assert.equal(deletedDeliveryWork(identity(source)), "original");
-  assert.equal(deletedDeliveryWork(identity(inboxSource)), "original");
+  const identity = (drive, path) => ({ title: "episode", sourceKey: win32.resolve(drive + "\\", path) });
+  assert.equal(deletedDeliveryWork(identity("G:", source)), "original");
+  assert.equal(deletedDeliveryWork(identity("G:", inboxSource)), "original");
 
   assert.deepEqual(migrateDatabasePaths(db, mappings), { completed: true, issues: [], changed: {
     "work.source": 1, "meta.value (relay.legacy-root.*)": 1, "meta.value (relay.state)": 1,
   } });
   assert.deepEqual(migrateJsonPaths({ configDir, stateDir }, mappings),
-    { completed: true, issues: [], changed: { "inbox-relay/deliveries": 1 } });
+    { completed: true, issues: [], changed: { "inbox-relay/deliveries": 1, "relay/deliveries": 2 } });
   const saved = metaOf(db, "relay.state");
   const stored = saved.retries.pending.delivery.manifest.source;
   const scoped = saved.pull_accounts.scoped.retries.pending.delivery.manifest.source;
-  const fromFile = json(file);
+  const fromFiles = files.map(json);
   assert.equal(stored, to.slice(2) + "/episode\\part");
   assert.equal(scoped, to.slice(2) + "\\episode/part");
-  assert.deepEqual(fromFile, delivery(scoped));
+  for (const record of fromFiles) assert.deepEqual(record, delivery(scoped));
+  assert.deepEqual(saved.push_jobs, [{ ...pushJob, ...delivery(stored) }]);
   assert.deepEqual(saved.retries, pullState(stored).retries);
   assert.deepEqual(json(join(configDir, "config.json")), config);
   assert.equal(single(db, "work").source, win32.resolve(to, "episode/part"));
-  for (const replay of [stored, scoped, fromFile.manifest.source]) {
-    const retry = identity(replay);
-    assert.equal(deletedDeliveryWork(retry), "original");
-    assert.throws(() => assertDeliveryWorkKept(retry), { code: "delivery_work_deleted" });
-    assert.throws(() => add.run("replay", retry.sourceKey), /已经从发布机删除/);
+  const replays = [stored, scoped, saved.push_jobs[0].manifest.source, ...fromFiles.map(({ manifest }) => manifest.source)];
+  for (const drive of ["F:", "G:"]) {
+    for (const source of replays) {
+      const retry = identity(drive, source);
+      assert.equal(deletedDeliveryWork(retry), "original");
+      assert.throws(() => assertDeliveryWorkKept(retry), { code: "delivery_work_deleted" });
+      assert.throws(() => add.run("replay", retry.sourceKey), /已经从发布机删除/);
+    }
   }
   assert.equal(db.prepare("SELECT count(*) AS n FROM work").get().n, 1);
   assert.deepEqual(migrateDatabasePaths(db, mappings), noChanges);
   assert.deepEqual(migrateJsonPaths({ configDir, stateDir }, mappings), noChanges);
+});
+
+test("ACC-brand-15 a legacy source without a drive updates the original live work on the same volume", (t) => {
+  const { root, db, legacy, current, mappings } = fixture(t);
+  const withoutDrive = (path) => path.replace(/^[a-z]:/i, "");
+  const source = withoutDrive(join(legacy.state, "episode"));
+  const cwd = process.cwd();
+  // Windows resolves a drive-less source on the current drive. Use the state volume.
+  process.chdir(root);
+  try {
+    const first = work(source, join(legacy.state, "clip.mp4"), "episode", undefined, { relay: true });
+    const version = single(db, "cut_version");
+    assert.equal(single(db, "work").source, join(legacy.state, "episode"));
+    setMeta(db, "relay.state", { retries: { pending: { delivery: { manifest: { source, title: "episode" } } } } });
+
+    assert.equal(migrateDatabasePaths(db, mappings).completed, true);
+    const { manifest } = metaOf(db, "relay.state").retries.pending.delivery;
+    assert.equal(manifest.source, withoutDrive(join(current.state, "episode")));
+    const newAsset = join(current.state, "redelivery.mp4");
+    const replay = work(manifest.source, newAsset, manifest.title, undefined, { relay: true });
+    assert.equal(replay.id, first.id);
+    assert.equal(replay.updated, true);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM work").get().n, 1);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM cut_version").get().n, 1);
+    assert.equal(single(db, "cut_version").id, version.id);
+    assert.equal(single(db, "cut_version").asset_path, newAsset);
+  } finally {
+    process.chdir(cwd);
+  }
 });
 
 test("ACC-brand-15 real unique conflicts, malformed JSON, key collisions and late write failures roll back rows and guards", (t) => {

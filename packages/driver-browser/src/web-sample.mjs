@@ -7,6 +7,8 @@ const JSON_MIME = /^(?:application|text)\/(?:[\w.+-]+\+)?json(?:\s*;|$)/i;
 const HTTP_METHOD = /^(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)$/;
 const LOGIN_PATH = /\/(?:login|signin)(?:[./?#]|$)/i;
 const RISK_PATH = /\/(?:captcha|challenge|security[-_]verification|verify[-_]center)(?:[./?#]|$)/i;
+// Closing the background Chrome tab can take up to 5 seconds.
+const LOGIN_CLEANUP_MS = 5500;
 
 function samplePageState({ hosts, riskText, codePrompt, riskPath, loginPath, loginHosts, loginRoutes, loginNotice, inlineLoginNotice }, scroll) {
   const result = (state) => ({ state, url: location.href });
@@ -116,14 +118,17 @@ function observeJson(tab, hosts, { onRisk, noteLogin, isLoginRequest, isDataEndp
         const { response, type } = params;
         count(response, type);
         const url = URL.parse(response.url);
-        if (!allowed(url, hosts)) break;
+        if (!allowed(url, hosts)) {
+          requests.delete(requestId);
+          break;
+        }
         if ([412, 429].includes(response.status)) return onRisk(response.status);
-        if (response.status === 401 && (type === "Document" || JSON_MIME.test(response.mimeType))) return noteLogin("login_http");
         const json = response.status >= 200 && response.status < 300 && JSON_MIME.test(response.mimeType);
         if (json) lastActivity = Date.now();
         const entry = requests.get(requestId);
         if (!json || !entry || !isDataEndpoint(url)) {
           requests.delete(requestId);
+          if (response.status === 401 && (type === "Document" || JSON_MIME.test(response.mimeType))) noteLogin("login_http");
           break;
         }
         entry.url = response.url;
@@ -137,7 +142,7 @@ function observeJson(tab, hosts, { onRisk, noteLogin, isLoginRequest, isDataEndp
       }
       case "Network.loadingFinished": {
         const entry = requests.get(requestId);
-        if (entry?.bytes !== undefined) ready.push({ requestId, ...entry, finishedAt: Date.now() });
+        if (entry?.bytes !== undefined) ready.push({ requestId, ...entry });
         requests.delete(requestId);
         break;
       }
@@ -167,6 +172,9 @@ export function createBrowserSample({
     const timeout = AbortSignal.timeout(limits.timeoutMs);
     const stop = signal ? AbortSignal.any([signal, timeout]) : timeout;
     if (stop.aborted) return;
+    const cleanupMs = Math.min(LOGIN_CLEANUP_MS, Math.floor(limits.timeoutMs / 10));
+    const loginCutoff = AbortSignal.timeout(limits.timeoutMs - cleanupMs);
+    const loginWait = AbortSignal.any([stop, loginCutoff]);
 
     const diagnostic = { stage: "open_browser", responses: [] };
     onDiagnostic?.(diagnostic);
@@ -194,11 +202,14 @@ export function createBrowserSample({
       pageError ??= new AdapterError("auth", loginDetail);
       close();
     };
-    // QR widgets can preload on a signed-in page. Give data responses one grace period.
+    // QR widgets can preload on a signed-in page. Let work requests already in flight finish.
     const noteLogin = (reason) => {
       if (loginHint || pageError) return;
       diagnostic.reason = reason;
       loginHint = { reason, until: Date.now() + settleMs };
+    };
+    const stopWaitingForLogin = () => {
+      if (loginHint && !responses && !pageError && !stop.aborted) onAuth(loginHint.reason);
     };
     const knownHosts = [...hosts, ...loginHosts];
     const matchesLoginRequest = (url) => allowed(url, knownHosts) &&
@@ -231,7 +242,7 @@ export function createBrowserSample({
       const { state, url } = result;
       if (url !== "about:blank") diagnostic.url = url;
       if (state === "risk") onRisk();
-      if (state === "auth") noteLogin("login_page");
+      if (state === "auth") onAuth("login_page");
       if (state === "login_hint") {
         noteLogin("login_page");
         return "ready";
@@ -247,6 +258,7 @@ export function createBrowserSample({
       tab = await open({ accountId, background: true, preserveWindow: true });
       if (stop.aborted) return;
       stop.addEventListener("abort", close, { once: true });
+      loginCutoff.addEventListener("abort", stopWaitingForLogin, { once: true });
       observer = observeJson(tab, hosts, { onRisk, noteLogin, isLoginRequest: matchesLoginRequest, isDataEndpoint, diagnostic });
       await tab.send("Network.enable", { maxResourceBufferSize: limits.bytes, maxTotalBufferSize: limits.bytes * 2 });
       if (stop.aborted) return;
@@ -258,9 +270,8 @@ export function createBrowserSample({
       while (!stop.aborted && !pageError) {
         const state = await checkPage();
 
-        while ((state === "ready" || state === "auth") && observer.ready.length && !stop.aborted && !pageError) {
+        while (state === "ready" && observer.ready.length && !stop.aborted && !pageError) {
           const entry = observer.ready.shift();
-          if (!responses && loginHint && entry.finishedAt > loginHint.until) continue;
           diagnostic.stage = "read_response";
           if (entry.bytes > limits.bytes - bytes) {
             bodyFailure ??= "response_too_large";
@@ -306,14 +317,14 @@ export function createBrowserSample({
         diagnostic.stage = "wait_for_api";
         const now = Date.now();
         if (loginHint && !responses) {
-          if (now >= loginHint.until) {
+          const graceLeft = loginHint.until - now;
+          if (loginCutoff.aborted || (graceLeft <= 0 && !observer.pending && !observer.ready.length)) {
             onAuth(loginHint.reason);
             break;
           }
-          await delay(Math.min(pollMs, loginHint.until - now), undefined, { signal: stop });
+          await delay(graceLeft > 0 ? Math.min(pollMs, graceLeft) : pollMs, undefined, { signal: loginWait });
           continue;
         }
-        if (state === "auth") return;
         if (findingDetail && state === "ready" && now >= nextScroll) {
           const detail = URL.parse(await tab.eval(findDetail));
           if (pageError || stop.aborted) break;
@@ -348,6 +359,7 @@ export function createBrowserSample({
       }
     } finally {
       stop.removeEventListener("abort", close);
+      loginCutoff.removeEventListener("abort", stopWaitingForLogin);
       observer?.unlisten();
       close();
       await closing;

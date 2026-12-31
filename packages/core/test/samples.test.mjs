@@ -386,37 +386,48 @@ for (const { platform, makeSample, configUrl, configBody, workUrl, workList } of
 
 const wechatFrame = "https://open.weixin.qq.com/connect/qrconnect";
 
-function afterQrPoll(browser, workUrl, result, body) {
+function afterQrPoll(browser, workUrl, result, body, advancePastGrace) {
   const requestId = "work-list-request";
   return {
     ...browser,
     async open(options) {
       const tab = await browser.open(options);
       let started = false;
-      let timer;
+      let finishWorkRequest;
+      let advancedClock = false;
       return {
         ...tab,
         onEvent(listener) {
-          const unlisten = tab.onEvent((event) => {
+          return tab.onEvent((event) => {
             listener(event);
             if (started || event.method !== "Network.loadingFinished") return;
             started = true;
             const emit = (method, params = {}) => listener({ method, params: { requestId, ...params } });
             emit("Network.requestWillBeSent", { request: { url: workUrl, method: "POST" } });
-            if (result === "failed") emit("Network.loadingFailed");
+            if (result === "failed") finishWorkRequest = () => emit("Network.loadingFailed");
             if (result === "valid") {
-              timer = setTimeout(() => {
+              finishWorkRequest = () => {
                 emit("Network.responseReceived", {
                   type: "XHR", response: { url: workUrl, status: 200, mimeType: "application/json" },
                 });
                 emit("Network.loadingFinished");
-              }, 20);
+              };
             }
           });
-          return () => {
-            clearTimeout(timer);
-            unlisten();
-          };
+        },
+        async eval(...args) {
+          if (finishWorkRequest) {
+            if (advancePastGrace && !advancedClock) {
+              // Let the sampler check the expired grace period with the work request still pending.
+              advancePastGrace();
+              advancedClock = true;
+            } else {
+              finishWorkRequest();
+              finishWorkRequest = undefined;
+              browser.actions.push(["work-request-end", result]);
+            }
+          }
+          return tab.eval(...args);
         },
         async send(method, params) {
           if (method === "Network.getResponseBody" && params.requestId === requestId && result === "valid") {
@@ -454,13 +465,14 @@ for (const pending of [true, false]) {
     const driver = pending ? afterQrPoll(browser, workUrl, "pending") : browser;
     const { sample } = createDouyin({ driver: { openAccount: driver.open } });
     let endedBeforeDeadline;
+    const timeoutMs = 3200;
     const handlers = handlersFor(async (options) => {
       try {
-        await sample(options);
+        await sample({ ...options, limits: { ...options.limits, timeoutMs } });
       } finally {
         endedBeforeDeadline = !options.signal.aborted;
       }
-    }, { samplePlatform: "douyin", timeoutMs: 3200 });
+    }, { samplePlatform: "douyin", timeoutMs });
     await assertQrSampleLoginFailure(handlers, "douyin");
     assert.equal(endedBeforeDeadline, true);
     assert.deepEqual(browser.actions.at(-1), ["close", "sample-tab"]);
@@ -526,23 +538,34 @@ for (const fixture of [
   const platformPage = new URL(ADAPTER_SAMPLE_REQUESTS[platform].page);
   for (const [result, name] of [
     ["pending", "login evidence with a hung work request"],
-    ["failed", "login evidence with a failed work request"],
-    ["valid", "login evidence with valid work data during grace"],
+    ["failed", "login evidence with a work request that fails after grace"],
+    ["valid", "login evidence with valid work data after grace"],
   ]) {
-    test(`ACC-bi-13: ${platform} handles ${name}`, async () => {
+    test(`ACC-bi-13: ${platform} handles ${name}`, async (t) => {
       open().prepare("UPDATE account SET platform = ?, state = 'ok' WHERE id = ?").run(platform, account);
       const browser = mockBrowser({ [platformPage.href]: { responses: qrResponses } });
       const body = workList(0);
-      const driver = afterQrPoll(browser, workUrl, result, body);
-      const sample = makeSample(driver, 100);
+      const settleMs = 100;
+      const timeoutMs = 3200;
+      let advancePastGrace;
+      if (result !== "pending") {
+        const realNow = Date.now;
+        const startedAt = realNow();
+        let advancedAt;
+        t.mock.method(Date, "now", () => advancedAt === undefined
+          ? startedAt : startedAt + settleMs + 1 + realNow() - advancedAt);
+        advancePastGrace = () => { advancedAt = realNow(); };
+      }
+      const driver = afterQrPoll(browser, workUrl, result, body, advancePastGrace);
+      const sample = makeSample(driver, settleMs);
       let endedBeforeDeadline;
       const handlers = handlersFor(async (options) => {
         try {
-          await sample(options);
+          await sample({ ...options, limits: { ...options.limits, timeoutMs } });
         } finally {
           endedBeforeDeadline = !options.signal.aborted;
         }
-      }, { samplePlatform: platform, timeoutMs: 3200 });
+      }, { samplePlatform: platform, timeoutMs });
       const reads = () => browser.actions.filter(([action]) => action === "read");
       if (result === "valid") {
         const { sample: captured } = await capture(handlers);
@@ -557,10 +580,12 @@ for (const fixture of [
         assert.equal(endedBeforeDeadline, true);
         assert.deepEqual(reads(), []);
       }
+      assert.deepEqual(browser.actions.filter(([action]) => action === "work-request-end"),
+        result === "pending" ? [] : [["work-request-end", result]]);
       assert.deepEqual(browser.actions.at(-1), ["close", "sample-tab"]);
     });
   }
-  for (const { name, page, code, reason, location, state } of [
+  for (const { name, page, code, reason, location, state, queuedWork } of [
     {
       name: "foreign login redirect",
       page: { redirect: "https://example.invalid/login?token=fixture" },
@@ -579,6 +604,12 @@ for (const fixture of [
       location: { domain: new URL(loginPage).hostname, path: loginPath }, state: "expired",
     },
     {
+      name: "platform login page with a queued work response",
+      page: { redirect: loginPage, responses: [json(workUrl, JSON.stringify(workList(0)))] },
+      code: "samples_login_required", reason: "login_page", queuedWork: true,
+      location: { domain: new URL(loginPage).hostname, path: loginPath }, state: "expired",
+    },
+    {
       name: "embedded QR requests only", page: { responses: qrResponses },
       code: "samples_login_required", reason: "login_request",
       location: { domain: platformPage.hostname, path: platformPage.pathname }, state: "expired",
@@ -589,8 +620,9 @@ for (const fixture of [
       state: "ok",
     },
   ]) {
-    test(`ACC-bi-13: ${platform} classifies ${name}`, async () => {
+    test(`ACC-bi-13: ${platform} classifies ${name}`, async (t) => {
       open().prepare("UPDATE account SET platform = ?, state = 'ok' WHERE id = ?").run(platform, account);
+      if (queuedWork) t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
       const browser = mockBrowser({ [platformPage.href]: page });
       const handlers = handlersFor(makeSample(browser), { samplePlatform: platform });
       const read = () => browser.actions.filter(([action]) => action === "read");

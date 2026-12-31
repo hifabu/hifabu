@@ -8,6 +8,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 const HOME = mkdtempSync(join(tmpdir(), "vk-approve-"));
 process.env.HIFABU_HOME = HOME;
@@ -130,8 +133,36 @@ test("红线第二道防线：给待确认 / 先不发 / 已取消的平台稿�
     assert.equal(payload.error_code, "not_runnable");
     assert.equal(payload.state, t.state);
     assert.match(payload.message, /没有调用适配器/);
+    assert.doesNotMatch(payload.message, /\b(?:pending_confirm|skipped|canceled|queued|auto_running|draft_running)\b/);
   }
   assert.deepEqual(RUNNABLE_PUBLISH_STATES, ["queued", "auto_running", "draft_running"], "白名单，不是黑名单");
+});
+
+test("ACC-words-06 命令行帮助和确认、挂起、恢复的输出使用网页词汇", async () => {
+  const f = fixture();
+  const daemon = await startDaemon({ handlers: h, port: 0, runQueue: false, offline: true });
+  const cli = fileURLToPath(new URL("../../cli/src/hifabu.mjs", import.meta.url));
+  const run = async (...args) => (await promisify(execFile)(process.execPath, [cli, ...args, "--human"])).stdout;
+  const publishId = f.pub.bilibili;
+  try {
+    const help = await run("--help");
+    assert.match(help, /定时发布/);
+    assert.match(help, /现在发布/);
+    assert.match(help, /暂时挂起/);
+    assert.match(help, /确认后到开始上传前也可以换/);
+    assert.match(await run("publish", "skip", "--publish", publishId), new RegExp(`^${publishId} 已挂起`, "m"));
+    assert.equal(stateOf(publishId), "skipped");
+    assert.match(await run("publish", "unskip", publishId), new RegExp(`^${publishId} 已恢复为等待确认`, "m"));
+    assert.equal(stateOf(publishId), "pending_confirm");
+    assert.match(await run("publish", "approve", "--publish", publishId), /已确认 .*定时发布/);
+    assert.equal(stateOf(publishId), "queued");
+    const repeated = await run("publish", "approve", "--publish", publishId, "--now");
+    assert.match(repeated, /已经确认过了/);
+    assert.doesNotMatch(repeated, /现在发布/);
+    assert.match(await run("publish", "approve", "--publish", f.pub.xiaohongshu, "--now"), /已确认 .*现在发布/);
+  } finally {
+    await daemon.close();
+  }
 });
 
 test("重排 run 的旧路径不能把待确认推进队列：publish.retry、审批链接都拒绝", () => {
@@ -252,7 +283,7 @@ test("ACC-v2-confirm-03：这支先不发——整支跳过（含小红书）；
   }
   const skippedAgain = h["publish.skip"]({ cutId: f.cutId });
   assert.equal(skippedAgain.already, true);
-  assert.equal(skippedAgain.message, "这支已经先不发了");
+  assert.equal(skippedAgain.message, "这支已经挂起了");
   assert.deepEqual(skippedAgain.skipped, []);
   assert.equal(store.showWork(f.work.id).status.key, "skipped", "作品状态：先不发（不算等确认）");
   await runner().tick();
@@ -262,7 +293,7 @@ test("ACC-v2-confirm-03：这支先不发——整支跳过（含小红书）；
   const again = h["publish.approve"]({ cutId: f.cutId });
   assert.deepEqual(again.approved.map((a) => a.platform).sort(), ["bilibili", "tiktok", "xiaohongshu"]);
   assert.equal(stateOf(f.pub.xiaohongshu), "queued");
-  assert.throws(() => h["publish.skip"]({ cutId: f.cutId }), /没有等确认的平台稿可以跳过/);
+  assert.throws(() => h["publish.skip"]({ cutId: f.cutId }), /没有等待确认的平台稿可以挂起/);
 });
 
 test("ACC-words-03 用户错误文案不插入平台稿状态码", () => {
@@ -308,7 +339,7 @@ test("ACC-v2-confirm-04：拦过去时间、空改动、已确认的平台稿", 
   assert.throws(() => h["publish.edit"]({ publishId: f.pub.tiktok }), /至少一个/);
   assert.throws(() => h["publish.edit"]({ publishId: f.pub.tiktok, title: "   " }), /标题 不能为空/);
   h["publish.approve"]({ publishId: f.pub.tiktok });
-  assert.throws(() => h["publish.edit"]({ publishId: f.pub.tiktok, title: "晚了" }), /不在等确认/);
+  assert.throws(() => h["publish.edit"]({ publishId: f.pub.tiktok, title: "晚了" }), /不在等待确认/);
   // 先不发的还能改，改完再确认。
   h["publish.skip"]({ cutId: f.cutId });
   assert.equal(h["publish.edit"]({ publishId: f.pub.xiaohongshu, title: "跳过后再改" }).state, "skipped");

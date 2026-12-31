@@ -535,12 +535,12 @@ export function statsWithBaseline(rows) {
 // ------------------------------------------------------------------ hifabu today（ACC-v2-today-01）
 
 export const TODAY_DEFINITIONS = {
-  awaiting: "等确认的作品：有平台稿待确认、待手动处理或留在平台草稿中的作品，按成片分；「这支先不发」的不催",
+  awaiting: "等待确认的作品：有平台稿等待确认、待手动处理或留在平台草稿中的作品，按成片分；已挂起的成片不催",
   problems: "出了问题且尚未补上的平台稿、结果待核对的稿、还未标为知道了的锁成私享的稿，以及已发出待手动修改的稿",
   scheduled: "已确认等时间的队列：按计划时间从早到晚，没有时间的排最后",
   results: "最近发布满 24 小时的结果：发布已满 24 小时，最近的在前；倍数见 baseline",
   relogin: "要重新扫码的账号：只在需要时查登录的平台（视频号）登录过期了，扫完码自己消失",
-  others: "其他每个账号组各有几件事等处理：待确认的成片数 + 出了问题的平台稿数",
+  others: "其他每个账号组各有几件事等处理：等待确认的成片数 + 出了问题的平台稿数",
 };
 const RESULTS_LIMIT = 20;
 const AWAITING = new Set(["pending_confirm", "notify_pending", "draft_pending"]);

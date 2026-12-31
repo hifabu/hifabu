@@ -268,7 +268,7 @@ export const COMMANDS = [
   },
   {
     name: "work.settle",
-    summary: "收起作品剩下的平台稿，正在发布的稿继续发",
+    summary: "处理完毕：收起作品剩下的平台稿，正在发布的稿继续发",
     remote: false,
     localOnly: true,
     permission: "local",
@@ -304,7 +304,7 @@ export const COMMANDS = [
   },
   {
     name: "today",
-    summary: "现在要我做什么：等确认的作品（按成片）、出了问题的、已确认等时间的队列、满 24 小时的结果（含和平时比的倍数）；默认只看当前账号组，并列出其他组各有几件事",
+    summary: "现在要我做什么：等待确认的作品（按成片）、出了问题的、已确认等时间的队列、满 24 小时的结果（含和平时比的倍数）；默认只看当前账号组，并列出其他组各有几件事",
     remote: false,
     args: { group: "string?" },
     http: { method: "GET", path: "/api/today" },
@@ -579,7 +579,7 @@ export const COMMANDS = [
   },
   {
     name: "plan.apply",
-    summary: "按成片生成平台稿（待确认）：默认当前账号组里所有已接入平台各一条，建议时间守平台规则，文案取入库时写好的；已有平台稿的账号跳过",
+    summary: "按成片生成平台稿（等待确认）：默认当前账号组里所有已接入平台各一条，建议时间守平台规则，文案用交付时写好的；已有平台稿的账号跳过",
     remote: true,
     args: { cutId: "string", accounts: "string[]?", group: "string?" },
     idempotent: (a) => `plan.apply:${a.cutId}:${a.group ?? ""}:${[...(a.accounts ?? [])].sort().join(",")}`,
@@ -623,7 +623,7 @@ export const COMMANDS = [
   },
   {
     name: "machine.status",
-    summary: "发布机：守护进程心跳、排着要发、正在发、等你确认（与「今天」同一份数据）",
+    summary: "发布机：守护进程心跳、排着要发、正在发、等待确认（与「今天」同一份数据）",
     remote: false,
     args: { group: "string?" },
     http: { method: "GET", path: "/api/machine" },
@@ -877,7 +877,7 @@ export const COMMANDS = [
   },
   {
     name: "publish.restore",
-    summary: "把一条不发了且未发出过的平台稿恢复为待确认",
+    summary: "把一条不发了且未发出过的平台稿恢复为等待确认",
     permission: "local",
     remote: false,
     args: { publishId: "string" },
@@ -946,7 +946,7 @@ export const COMMANDS = [
   // 与 publish.confirm（notify 模式下确认已在 App 里发完）是两回事，与 approval.*（失败后的签名审批链接）也是两回事。
   {
     name: "publish.approve",
-    summary: "确认发布：给成片就确认这支的待确认平台稿（TikTok 官方接口需单独确认），给平台稿就只确认这一条。按时间发时，还没人定过时间的稿要带上看过的时间 at 和核对标记 seen 才确认；when=now 则现在发，受平台规则和账号状态限制",
+    summary: "确认发布：给成片就确认这支等待确认的平台稿（TikTok 官方接口需单独确认），给平台稿就只确认这一条。定时发布时，尚未确认发布时间的稿要带上看过的时间 at 和核对标记 seen 才确认；when=now 则现在发布，受平台规则和账号状态限制",
     remote: true,
     // seen：读数里每条稿的核对标记，可以只给它、跨同一作品的几支成片一起确认。at 是毫秒，time 是发布机钟面（网页用，要带 timeZone）。
     args: { cutId: "string?", publishId: "string?", when: "string?", at: "number?", time: "string?", timeZone: "string?", seen: "string[]?" },
@@ -955,12 +955,12 @@ export const COMMANDS = [
     ttlMs: 24 * 3600e3,
     http: { method: "POST", path: "/api/publishes/approve" },
     cli: { usage: "hifabu publish approve --cut <cutId> | --publish <publishId> [--now] [--at <时间> --seen <核对标记>]" },
-    card: { label: "按时间发", style: "primary", confirm: false },
+    card: { label: "定时发布", style: "primary", confirm: false },
     audit: "always",
   },
   {
     name: "cut.edit",
-    summary: "改一支成片的内容：通用文案、各平台单独写的字段、按时间发的时间，一次提交、带 rev（别处先改过就拒绝）",
+    summary: "改一支成片的内容：通用文案、各平台单独写的字段、定时发布的时间，一次提交、带 rev（别处先改过就拒绝）",
     remote: true,
     args: { cutId: "string", rev: "number", language: "string?", generic: "object?", platforms: "object?" },
     // rev 本身就是幂等保护：同一个 rev 只能成功一次。
@@ -973,14 +973,14 @@ export const COMMANDS = [
   },
   {
     name: "publish.now",
-    summary: "这条现在就发（确认并把建议时间改成现在）",
+    summary: "现在发布这一条（确认并把建议时间改成现在）",
     remote: true,
     args: { publishId: "string" },
     idempotent: (a) => `now:${a.publishId}`,
     ttlMs: 24 * 3600e3,
     http: { method: "POST", path: "/api/publishes/:publishId/now" },
     cli: { usage: "hifabu publish now <publishId>" },
-    card: { label: "现在发", style: "default", confirm: false },
+    card: { label: "现在发布", style: "default", confirm: false },
     audit: "always",
   },
   {
@@ -997,19 +997,19 @@ export const COMMANDS = [
   },
   {
     name: "publish.skip",
-    summary: "先不发：跳过一支成片或一条待确认平台稿，以后还能恢复",
+    summary: "暂时挂起一支成片或一条等待确认的平台稿，以后还能恢复",
     remote: true,
     args: { cutId: "string?", publishId: "string?" },
     idempotent: (a) => `skip:${a.cutId ?? a.publishId}`,
     ttlMs: 24 * 3600e3,
     http: { method: "POST", path: "/api/cuts/:cutId/skip", aliases: ["/api/publishes/:publishId/skip"] },
     cli: { usage: "hifabu publish skip --cut <cutId> | --publish <publishId>" },
-    card: { label: "这支先不发", style: "default", confirm: false },
+    card: { label: "暂时挂起", style: "default", confirm: false },
     audit: "always",
   },
   {
     name: "publish.unskip",
-    summary: "把一条先不发的平台稿恢复为待确认",
+    summary: "把一条已挂起的平台稿恢复为等待确认",
     remote: true,
     args: { publishId: "string" },
     idempotent: (a) => `unskip:${a.publishId}`,
@@ -1049,12 +1049,12 @@ export const COMMANDS = [
     ttlMs: 24 * 3600e3,
     http: { method: "POST", path: "/api/publishes/:publishId/edit" },
     cli: { usage: "hifabu publish edit <publishId> [--title <标题>] [--body <正文>] [--tags <话题,逗号分隔>] [--at <2026-11-10T20:00|2h>] [--privacy <级别>] [--comment|--no-comment] [--duet|--no-duet] [--stitch|--no-stitch] [--caption <文案>] [--draft|--no-draft] [--commercial|--no-commercial] [--brand-organic|--no-brand-organic] [--brand-content|--no-brand-content]" },
-    card: { label: "改标题、正文或时间", style: "default", confirm: false },
+    card: { label: "修改标题、正文或时间", style: "default", confirm: false },
     audit: "always",
   },
   {
     name: "publish.coverFrame",
-    summary: "为待确认的 TikTok 官方接口平台稿选一帧当封面",
+    summary: "为 TikTok 官方接口平台稿选一帧当封面，确认前可以换，确认后到开始上传前也可以换",
     permission: "local",
     localOnly: true,
     remote: false,
@@ -1855,7 +1855,7 @@ export const CLOUD_HOST_COMMANDS = [
  */
 export const CARD_VIEWS = [
   { name: "card.review", serves: "publish.approve", summary: "新作品卡片「开始确认」：发出第一支成片的确认卡" },
-  { name: "card.edit", serves: "publish.edit", summary: "确认卡「改标题或时间」/ 编辑卡切换「按时间发 / 现在发」：原地换成编辑表单" },
+  { name: "card.edit", serves: "publish.edit", summary: "确认卡「修改标题、正文或时间」/ 编辑卡切换「定时发布 / 现在发布」：原地换成编辑表单" },
   { name: "card.show", serves: "publish.approve", summary: "编辑卡「取消」：原地换回确认卡" },
 ];
 

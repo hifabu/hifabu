@@ -194,7 +194,7 @@ test("ACC-nolink-01：排队时能保存带链接的通用和专属文案，已�
   db.prepare("UPDATE publish SET overrides_json = ? WHERE id = ?")
     .run(JSON.stringify({ ...JSON.parse(copy.overridesJson), relayPublishedV1: frozen }), publishId);
   h["cut.edit"]({ cutId, rev: f.cut().rev, platforms: { [publishId]: { tags: [link] } } });
-  assert.throws(() => h["publish.edit"]({ publishId, body: link }), /不在等确认/);
+  assert.throws(() => h["publish.edit"]({ publishId, body: link }), /不在等待确认/);
   const saved = JSON.parse(store.getPublish(publishId).overrides_json);
   assert.deepEqual(saved.tags, [link]);
   assert.deepEqual(saved.relayPublishedV1, frozen);
@@ -254,7 +254,7 @@ test("ACC-v3-edit-07：Claude 再次入库同一个作品，不覆盖人改过�
 test("ACC-v3-time-01：现在发 / 预约发二选一；现在发没有时间字段，建议时间过期也不报错", () => {
   const f = fixture();
   core.open().prepare("UPDATE publish SET scheduled_at = ? WHERE id = ?").run(Date.now() - 5 * HOUR, f.pub.bilibili);
-  assert.throws(() => h["publish.approve"]({ cutId: f.cut().id, when: "later" }), /scheduled（预约发）或 now（现在发）/);
+  assert.throws(() => h["publish.approve"]({ cutId: f.cut().id, when: "later" }), /scheduled（定时发布）或 now（现在发布）/);
   const r = h["publish.approve"]({ cutId: f.cut().id, when: "now" });
   assert.equal(r.when, "now");
   assert.deepEqual(r.approved.map((a) => a.platform).sort(), ["bilibili", "xiaohongshu"]);

@@ -2299,7 +2299,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
           skipped.push({ ...who(account), publishId: existing.id, state: existing.state, ...(deleted ? { deleted } : {}), reason });
           if (requestedMs != null) {
             let keepReason = deleted || existing.state === "canceled" ? reason
-              : existing.state !== "pending_confirm" ? store.publishStateMessage({ ...existing, platform: account.platform })
+              : existing.state !== "pending_confirm" ? store.publishStateMessage({ ...existing, platform: account.platform }, { fromRelay })
               : existing.time_source === "user" ? "发布机上有人改过时间"
               : !deliveryOrder || !["system", "delivery"].includes(existing.time_source)
                 || existing.delivery_time_source !== deliveryOrder.source || existing.delivery_time_sequence == null ? "无法判断先后"
@@ -2361,7 +2361,8 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
               outcome?.keepReason ?? (deleted ? "这条平台稿已经删除，不会重新生成"
                 : existing.state === "canceled" ? "这条平台稿已经取消，需要在发布机恢复后再确认"
                 : "发布方案没有选中这个平台的账号"),
-              ...(suggestedAt != null ? [] : [existing.scheduled_at == null ? "原稿没有排期时间" : "原稿还没定时间"]),
+              ...(suggestedAt != null ? [] : [existing.scheduled_at == null ? "原稿没有排期时间"
+                : fromRelay ? "原稿还没定时间" : "原稿尚未确认发布时间"]),
             ].join("；");
             return { ...entry, suggestedAt, timeSource: timeSourceOf(existing), result: "kept", reason };
           }

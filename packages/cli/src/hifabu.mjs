@@ -1772,7 +1772,7 @@ async function cmdBootstrap() {
   return data;
 }
 
-const clock = (ms) => (ms == null ? "没定时间" : new Date(ms).toLocaleString());
+const clock = (ms) => (ms == null ? "尚未确认发布时间" : new Date(ms).toLocaleString());
 const ratio = (r) => (r.multiple == null ? `不比（${r.reason}）` : `${r.multiple} 倍 · ${r.verdictLabel}`);
 
 async function cmdToday() {
@@ -1780,7 +1780,7 @@ async function cmdToday() {
   if (!human) return out(data), data;
   console.log(`账号组：${data.group?.name ?? "全部"}`);
   for (const arrival of data.arrivals ?? []) console.log(arrival.message);
-  console.log(`\n等确认（${data.awaiting.length} 个作品）`);
+  console.log(`\n等待确认（${data.awaiting.length} 个作品）`);
   for (const w of data.awaiting) {
     for (const c of w.cuts) {
       console.log(`  ${w.title} / ${c.title}：${c.publishes.map((p) => p.platform).join("、")}`);
@@ -1872,7 +1872,7 @@ async function cmdWork() {
     if (!workId) throw new Error(`用法：${findCommand("work.settle").cli.usage}`);
     const data = await send("work.settle", { workId }, { log });
     if (human) {
-      console.log(`已收起 ${data.canceled.length + data.editsCleared.length} 条，作品页里可以逐条恢复`);
+      console.log(`处理完毕。已收起 ${data.canceled.length + data.editsCleared.length} 条，作品页里可以逐条恢复`);
       for (const row of data.running) console.log(row.message);
     } else out(data);
     return data;
@@ -2259,7 +2259,7 @@ async function cmdPlan() {
   const data = await send("plan.apply", args, { log });
   if (human) {
     console.log(`成片「${data.cutTitle}」（${data.cutId}，${data.language} 版）`);
-    console.log(`建了 ${data.created.length} 条平台稿（都是待确认，不会自动发）`);
+    console.log(`建了 ${data.created.length} 条平台稿（都是等待确认，确认前不会发布）`);
     for (const p of data.created) {
       console.log(`  ${p.platform.padEnd(12)}${shownAccountById(p).padEnd(16)}建议 ${clock(p.suggestedAt)}  ${p.publishId}`);
       console.log(`    标题：${p.title}${p.empty.includes("body") ? " · 没有正文" : ""}${p.empty.includes("tags") ? " · 没有话题" : ""}`);
@@ -2396,7 +2396,7 @@ async function cmdPublish() {
     });
     if (human && data.quota) {
       // 日历口径（作品页的周 / 月视图同一份数据）：时间、状态、平台、作品·成片。
-      for (const r of data.rows) console.log(`${fmtTime(r.at).padEnd(22)}${r.calLabel.padEnd(8)}${r.platform.padEnd(12)}${r.state === "pending_confirm" && r.timeSource === "system" ? "建议时间，还没定  " : ""}${r.title}${r.cutCount > 1 && r.cutTitle ? ` · ${r.cutTitle}` : ""}`);
+      for (const r of data.rows) console.log(`${fmtTime(r.at).padEnd(22)}${r.calLabel.padEnd(8)}${r.platform.padEnd(12)}${r.state === "pending_confirm" && r.timeSource === "system" ? "建议时间，尚未确认发布时间  " : ""}${r.title}${r.cutCount > 1 && r.cutTitle ? ` · ${r.cutTitle}` : ""}`);
       if (!data.rows.length) console.log("这段时间没有安排");
       for (const q of data.quota) {
         const cap = q.cap == null ? "不限" : `${q.used} / ${q.cap}${q.over ? "  超了" : ""}`;
@@ -2422,11 +2422,13 @@ async function cmdPublish() {
     // 没人定过时间的稿：不带 --at 会给出具体时间和一条带核对标记的命令，看过再运行它才确认（ACC-user-time-02）。
     const at = parseSchedule(val("--at"));
     const seen = val("--seen")?.split(",").filter(Boolean);
-    const data = await send("publish.approve", { cutId, publishId, when: has("--now") ? "now" : when, ...(at != null ? { at } : {}), ...(seen?.length ? { seen } : {}) }, { log });
+    const mode = has("--now") ? "now" : when;
+    const data = await send("publish.approve", { cutId, publishId, when: mode, ...(at != null ? { at } : {}), ...(seen?.length ? { seen } : {}) }, { log });
     if (human) {
       if (data.blocked?.length) console.log(data.message ?? [`已确认 ${data.approved.length} 条`,
         ...data.blocked.map((b) => `${platformLabelOf(b.platform)}：${b.reason}，没带上`)].join("；"));
-      for (const a of data.approved) console.log(`已确认 ${platformLabelOf(a.platform).padEnd(12)}${a.publishId}  ${a.scheduledAt ? fmtTime(a.scheduledAt) : "尽快"}${a.shifted ? `（原定 ${fmtTime(a.originalAt)}，已顺延）` : ""}`);
+      const action = data.already ? "" : mode === "now" ? "现在发布 · " : "定时发布 · ";
+      for (const a of data.approved) console.log(`已确认 ${platformLabelOf(a.platform).padEnd(12)}${a.publishId}  ${a.waitingForLogin ? "重新登录后发布 · " : action}${a.scheduledAt ? fmtTime(a.scheduledAt) : "尽快"}${a.shifted ? `（原定 ${fmtTime(a.originalAt)}，已顺延）` : ""}`);
       for (const x of data.held ?? []) console.log(`没发 ${platformLabelOf(x.platform)} ${x.publishId}：${x.reason}`);
       for (const x of data.incomplete ?? []) console.log(`还不能确认 ${platformLabelOf(x.platform)} ${x.publishId}：${x.reason}`);
       if (data.already) console.log(data.message);
@@ -2441,9 +2443,9 @@ async function cmdPublish() {
     if (!cutId && !publishId) throw new Error(`用法：${findCommand("publish.skip").cli.usage}`);
     const data = await send("publish.skip", { cutId, publishId }, { log });
     if (human) {
-      if (publishId) console.log(`${publishId} 先不发`);
-      else if (data.already) console.log(`「${data.title}」已经是先不发`);
-      else console.log(`先不发「${data.title}」：${data.skipped.map((x) => x.platform).join("、")}。${data.next}`);
+      if (publishId) console.log(`${publishId} 已挂起`);
+      else if (data.already) console.log(`「${data.title}」已经挂起`);
+      else console.log(`已挂起「${data.title}」：${data.skipped.map((x) => x.platform).join("、")}。${data.next}`);
       for (const x of data.deleted ?? []) console.log(`跳过 ${x.publishId}：${x.reason}`);
     } else out(data);
     return data;
@@ -2503,7 +2505,8 @@ async function cmdPublish() {
     const publishId = pos[2];
     if (!publishId) throw new Error(`用法：hifabu publish ${sub} <publishId>`);
     const data = await send(`publish.${sub}`, { publishId }, { log });
-    if (human) console.log(`${publishId} → ${data.state}${data.next ? `。${data.next}` : ""}`);
+    const status = sub === "manual" ? data.state : data.waitingForLogin ? "已确认，重新登录后发布" : "已确认现在发布";
+    if (human) console.log(`${publishId} → ${status}${data.next ? `。${data.next}` : ""}`);
     else out(data);
     return data;
   }
@@ -2536,7 +2539,8 @@ async function cmdPublish() {
       ...(wantsFollowup ? { followupKind } : {}),
     }, { log, ...(sub === "retry" ? { timeout: 120_000 } : {}) });
     if (human && wantsFollowup) console.log(`${publishId}：${data.message}`);
-    else if (human && sub === "restore") console.log([`${publishId} 已恢复为待确认`, data.reconfirmReason].filter(Boolean).join("\n"));
+    else if (human && sub === "restore") console.log([`${publishId} 已恢复为等待确认`, data.reconfirmReason].filter(Boolean).join("\n"));
+    else if (human && sub === "unskip") console.log(`${publishId} ${data.message ?? "已恢复为等待确认"}`);
     else if (human) console.log([`${publishId} → ${sub === "ack" ? "知道了" : data.state}`, data.message, data.next].filter(Boolean).join("\n"));
     else out(data);
     return data;
@@ -2582,7 +2586,7 @@ async function cmdPublish() {
       }
       console.log("没有写入任何行，也没有对外动作");
     } else {
-      console.log(`已创建 ${data.publishes.length} 条发布，等你确认（确认前不会发）：`);
+      console.log(`已创建 ${data.publishes.length} 条发布，等待确认（确认前不会发）：`);
       for (const p of data.publishes) console.log(`  ${p.platform.padEnd(12)}${shownAccount(getPublish(p.publishId) ?? p).padEnd(18)}${p.publishId}`);
       if (data.next) console.log(data.next);
     }
@@ -2673,7 +2677,7 @@ async function cmdMachine() {
     console.log(`发布机：${data.online ? "在线" : "不在线"}（${ago}）`);
     console.log(`排着要发：${data.queued.count} 条${data.queued.nextAt ? `，最近一条 ${clock(data.queued.nextAt)}` : ""}`);
     console.log(`正在发：${data.running.count || "没有"}`);
-    console.log(`等你确认：${data.awaiting.count} 条（没确认的到时间也不会发）`);
+    console.log(`等待确认：${data.awaiting.count} 条（没确认的到时间也不会发）`);
   } else out(data);
   return data;
 }
@@ -3031,7 +3035,7 @@ function usage() {
       // --group 是 #22 的组作用域，两者都是真实存在的参数，各留各的。
       "  hifabu account list [--group <组>] | add <platform> --group <组> --name <名字> | rename <accountId> --name <新名字> | remove <accountId> | mode <id> auto|manual | reauth <id>",
       `  ${findCommand("account.youtube.use-builtin").cli.usage}`,
-      "  hifabu today [--group <组>] [--human]   # 现在要我做什么：等确认 / 出问题 / 等时间 / 满 24 小时的结果",
+      "  hifabu today [--group <组>] [--human]   # 现在要我做什么：等待确认 / 出问题 / 等时间 / 满 24 小时的结果",
       "  hifabu work list [--group <组>] | show <workId> [--group <组>] | add <视频文件或图片目录> [--title <标题>] | add <清单.json>",
       `  ${findCommand("work.settle").cli.usage}`,
       `  ${findCommand("work.delete").cli.usage}`,
@@ -3049,17 +3053,20 @@ function usage() {
       ...COMMANDS.filter(({ name }) => name.startsWith("cloud.")).map(({ cli }) => `  ${cli.usage}`),
       ...COMMANDS.filter(({ name }) => name.startsWith("samples.")).map(({ cli }) => `  ${cli.usage}`),
       "  hifabu plan show / set / reset                              看、改、恢复默认的发布方案（哪种成片发到哪些平台）",
-      "  hifabu plan apply <cutId> [--accounts a,b] [--group <组>]   按成片和发布方案生成平台稿（待确认，建议时间守平台规则）",
-      "  hifabu machine [--group <组>]                               发布机：心跳、排着要发、正在发、等你确认",
+      "  hifabu plan apply <cutId> [--accounts a,b] [--group <组>]   按成片和发布方案生成平台稿（等待确认，建议时间守平台规则）",
+      "  hifabu machine [--group <组>]                               发布机：心跳、排着要发、正在发、等待确认",
       "  hifabu egress [recheck | geodb | accept [--yes --code <确认码>] | wait] [--group <组>]  发布机网络位置：查看、重新检查、下载位置库、确认新位置",
       "  hifabu egress <pass|revoke> --line <cn|intl> [--group <组>] [--code <确认码>]  预览、临时放行或撤销",
       "  hifabu publish <素材> --to tiktok,bilibili [--group <组>] [--title] [--schedule 2h] [--visibility] [--dry-run]",
       "  hifabu publish release|confirm <publishId>",
-      "  hifabu publish cover-frame <publishId> --ms <毫秒>",
-      ...["retry", "approve", "skip", "unskip", "drop", "restore", "delete", "ack", "confirm"].map((name) => `  ${findCommand(`publish.${name}`).cli.usage}`),
-      "      单条确认可用 --when next_available，按当前能发的最近时间排上；没人定过时间的先给出具体时间，看过再确认",
+      `  ${findCommand("publish.coverFrame").cli.usage}   ${findCommand("publish.coverFrame").summary}`,
+      ...["retry", "approve", "skip", "unskip", "drop", "restore", "delete", "ack", "confirm"].map((name) => {
+        const command = findCommand(`publish.${name}`);
+        return `  ${command.cli.usage}${["approve", "skip", "unskip"].includes(name) ? `   ${command.summary}` : ""}`;
+      }),
+      "      单条确认可用 --when next_available，按最近可用时间发布；尚未确认发布时间的稿会先给出具体时间，看过再确认",
       ...["publish.markEdited", "publish.discardEdit"].map((name) => `  ${findCommand(name).cli.usage}`),
-      "  hifabu publish now|manual <publishId>                          现在发 / 我自己发",
+      "  hifabu publish now|manual <publishId>                          现在发布 / 我自己发",
       `  ${findCommand("publish.reschedule").cli.usage}`,
       "  hifabu publish edit <publishId> [--title <标题>] [--at <时间>] [--visibility public|friends|private]  改标题、时间或 YouTube 的可见范围",
       "  hifabu cut edit <cutId> --rev <版本号> [--title ..] [--platforms <JSON>]  改成片内容（通用文案 + 各平台），一次提交",

@@ -266,7 +266,7 @@ test("只改标题、过去的时间、已确认的平台稿：原有行为不�
   assert.equal(h["publish.edit"]({ publishId: id, title: "新标题" }).title, "新标题");
   assert.throws(() => edit(id, Date.now() - 1000), /过去的时间/);
   h["publish.approve"]({ publishId: id });
-  assert.throws(() => edit(id, tomorrow() + 11 * H), /不在等确认/);
+  assert.throws(() => edit(id, tomorrow() + 11 * H), /不在等待确认/);
 });
 
 test("nearestAvailable：纯函数在多条夹击下找到合规点", (t) => {

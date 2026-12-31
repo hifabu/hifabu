@@ -1151,11 +1151,11 @@ export function coveredByFor(row) {
 export const WORK_STATUS_ORDER = ["problem", "awaiting_confirm", "scheduled", "skipped", "done", "covered"];
 export const WORK_STATUS_LABEL = {
   problem: "出了问题",
-  awaiting_confirm: "等确认",
+  awaiting_confirm: "等待确认",
   scheduled: "已确认等时间",
   done: "都发完了",
   none: "还没有平台稿",
-  skipped: "先不发",
+  skipped: "已挂起",
   canceled: "已取消",
   covered: "已用其他成片补上",
 };
@@ -3076,7 +3076,7 @@ const CAL_STATE = {
   published: "pub", published_limited: "pub",
   failed: "bad", blocked: "bad", expired: "bad",
 };
-const CAL_LABEL = { wait: "等你确认", sched: "已确认", pub: "已发布", bad: "出了问题" };
+const CAL_LABEL = { wait: "等待确认", sched: "已确认", pub: "已发布", bad: "出了问题" };
 const CAL_LIMIT = 2000;
 
 /**
@@ -3322,8 +3322,8 @@ export function whenLabel(t, now = Date.now()) {
 const platformName = (platform) => COPY_LIMITS[copyPlatformOf(platform)]?.label ?? (platform === "shipinhao" ? "视频号" : platform);
 
 const PUBLISH_STATE_COPY = {
-  pending_confirm: "还在等确认",
-  skipped: "已经先不发了",
+  pending_confirm: "仍在等待确认",
+  skipped: "已经挂起了",
   queued: "已经确认过了",
   auto_running: "已经开始发了",
   draft_running: "已经开始发了",
@@ -3337,9 +3337,10 @@ const PUBLISH_STATE_COPY = {
   canceled: "已经取消了",
 };
 
-export function publishStateMessage(row) {
+export function publishStateMessage(row, { fromRelay = false } = {}) {
   if (row.state === "canceled" && isPublishDeleted(row.id)) return deletedMessage(row);
-  return `${platformName(row.platform)}这条${PUBLISH_STATE_COPY[row.state] ?? "现在不能继续操作"}`;
+  const status = fromRelay && row.state === "skipped" ? "已经先不发了" : PUBLISH_STATE_COPY[row.state];
+  return `${platformName(row.platform)}这条${status ?? "现在不能继续操作"}`;
 }
 
 /**
@@ -3592,7 +3593,7 @@ function requireConfirmable(publishId, { acceptQueued = false } = {}) {
   const row = requireConfirmRow(publishId);
   if (row.removed_at != null) fail(`${label(row)} 已从账号组移除，这条平台稿不能再确认（${row.id}）`);
   if (!CONFIRMABLE_STATES.includes(row.state) && !(acceptQueued && row.state === "queued")) {
-    fail(`${publishStateMessage(row)}，不在等确认`);
+    fail(`${publishStateMessage(row)}，不在等待确认`);
   }
   return row;
 }
@@ -4163,7 +4164,7 @@ export function settleWork({ workId }) {
         published.push(row.id);
         if (!discardPendingEdit(row).already) editsCleared.push(row.id);
       } else if (PUBLISH_TRANSITIONS[row.state]?.includes("canceled")) {
-        transitionPublish(row.id, "canceled", { reason: "你标了这个作品都处理完了" });
+        transitionPublish(row.id, "canceled", { reason: "你将这个作品标记为处理完毕" });
         if (row.state === "queued") cancelQueuedPublishRuns(conn, row.id);
         canceled.push(row.id);
       }
@@ -4183,9 +4184,9 @@ export function restorePublish({ publishId }, preflightDraft) {
     if (!row) throw coded("publish_not_found", `没有这条平台稿：${publishId}`);
     assertPublishNotDeleted(row);
     if (!getAccount(row.account_id)) throw coded("account_removed", "这个账号已经移除，重新接入后再发");
-    if (row.state !== "canceled") throw coded("not_restorable", `${publishStateMessage(row)}，现在不能恢复为待确认`);
+    if (row.state !== "canceled") throw coded("not_restorable", `${publishStateMessage(row)}，现在不能恢复为等待确认`);
     if (hasPublishedRecord(conn, row)) {
-      throw coded("publish_already_sent", `${platformName(row.platform)}这条稿有已发出的记录，不能恢复为待确认`);
+      throw coded("publish_already_sent", `${platformName(row.platform)}这条稿有已发出的记录，不能恢复为等待确认`);
     }
     transitionPublish(publishId, "pending_confirm", {
       reason: RESTORED_BY_OPERATOR,
@@ -4918,7 +4919,7 @@ function admitOneIn(publishId, givenNow, { immediate, nextAvailable, acceptQueue
     }
     const { schedule, block } = immediate || nextAvailable ? approvalSlot(row, now, immediate, { nextAvailable }) : seenSlot(row, shown, now);
     if (block) {
-      const action = immediate ? "这条现在发不了" : "这条不能按时间发";
+      const action = immediate ? "这条现在无法发布" : "这条不能定时发布";
       throw coded(block.code, `${label(row)} ${action}：${block.reason}`, {
         suggestedAt: block.nextAt, reason: block.reason, publishId: row.id, platform: row.platform, ...(block.by ? { by: block.by } : {}),
         slotBlock: { id: row.id, scheduled_at: row.scheduled_at },
@@ -5023,7 +5024,7 @@ function assertSeen(rows, seen, now, { all = rows, reasons = [], whole = false }
   const lost = bad.size - changed.length;
   const choice = timeChoice(rows, now);
   const times = [
-    choice?.at != null && `按建议时间发 · ${whenLabel(choice.at, now)}`,
+    choice?.at != null && `按建议时间发布 · ${whenLabel(choice.at, now)}`,
     ...(choice?.fixed ?? []).filter((f) => bad.has(f.publishId) && !why.has(f.publishId) && f.at > now).map((f) => `${platformName(f.platform)} · ${whenLabel(f.at, now)}`),
   ].filter(Boolean);
   const what = [changed.length && `${namesOf(changed)}在你看过之后变了`, lost && `有 ${lost} 条稿已经不在了`].filter(Boolean).join("，");
@@ -5068,10 +5069,10 @@ function admitAtChosenTime(rows, { seen, at, missingClock = false, now, shown, f
   if (at == null || !seen) {
     const choice = timeChoice(rows, now, at ?? from);
     if (choice.split) throw choiceError("confirm_split", splitText(unset.filter((r) => choice.split.some((x) => x.publishId === r.id))), choice, { target });
-    if (choice.at == null) throw choiceError("time_not_chosen", `${namesOf(unset)}还没定时间，近期也没有能一起用的时间，请先给它们分别选时间。这次一条都没确认`, choice, { target });
+    if (choice.at == null) throw choiceError("time_not_chosen", `${namesOf(unset)}尚未确认发布时间，近期也没有能一起用的时间，请先给它们分别选时间。这次一条都没确认`, choice, { target });
     const kept = choice.fixed.map((f) => `${platformName(f.platform)}保持 ${whenLabel(f.at, now)}`).join("、");
     throw choiceError("time_not_chosen",
-      `${namesOf(unset)}还没定时间，这次一条都没确认。${at == null ? "按建议时间发" : "按这个时间发"} · ${whenLabel(choice.at, now)}${kept ? `；${kept}` : ""}`, choice, { target });
+      `${namesOf(unset)}尚未确认发布时间，这次一条都没确认。${at == null ? "按建议时间发布" : "按这个时间发布"} · ${whenLabel(choice.at, now)}${kept ? `；${kept}` : ""}`, choice, { target });
   }
   // 先全部核对完再写：定过时间的按各自的时间算好，选的时间和它们一起核对。
   const planned = planFixed(rows.filter((r) => !timeUnset(r)), shown, now);
@@ -5144,10 +5145,10 @@ function confirmBatch(all, preflightDraft) {
 export function approvePublishes({ cutId = null, publishId = null, when = "scheduled", seen = null, at = null, missingClock = false, now = null } = {}, preflightDraft) {
   if (!(seen && !cutId && !publishId) && Boolean(cutId) === Boolean(publishId)) fail("确认要指定一支成片或一条平台稿，二选一");
   if (!["scheduled", "now", "next_available"].includes(when)) {
-    fail(`发布方式只能是 scheduled（预约发）或 now（现在发），单条也可以选 next_available（按最近时间发），收到：${when}`);
+    fail(`发布方式只能是 scheduled（定时发布）或 now（现在发布），单条也可以选 next_available（按最近可用时间发布），收到：${when}`);
   }
-  if (when === "next_available" && !publishId) fail("按最近时间发要指定一条平台稿");
-  if (when !== "scheduled" && (at != null || seen)) fail("只有按时间发才能带发布时间和核对标记");
+  if (when === "next_available" && !publishId) fail("按最近可用时间发布要指定一条平台稿");
+  if (when !== "scheduled" && (at != null || seen)) fail("只有定时发布才能带发布时间和核对标记");
   if (at != null && !Number.isSafeInteger(at)) fail("发布时间必须是毫秒时间戳");
   if (seen && (!seen.length || seen.some((mark) => typeof mark !== "string" || !SEEN_MARK_RE.test(mark)))) fail("核对标记要用读数里给的原样");
   const immediate = when === "now";
@@ -5208,7 +5209,7 @@ function approveBatchRows({ cut, all, scope, deleted, when, seen, at, missingClo
       const message = cut ? "这支已经确认过了" : "这几条已经确认过了";
       return { ...(cut ? { cutId, title: cut.title } : {}), when, approved: [], perItem, already: true, message };
     }
-    refuseBatch(`${what}没有等确认的平台稿`, null, deleted.length ? "publish_deleted" : null);
+    refuseBatch(`${what}没有等待确认的平台稿`, null, deleted.length ? "publish_deleted" : null);
   }
   const held = [];
   const approved = [];
@@ -5269,9 +5270,9 @@ export function skipCut({ cutId }) {
       const rows = all.filter((r) => r.state === "pending_confirm");
       if (!rows.length) {
         if (all.some((r) => r.state === "skipped")) {
-          return { cutId, title: cut.title, skipped: [], already: true, message: "这支已经先不发了" };
+          return { cutId, title: cut.title, skipped: [], already: true, message: "这支已经挂起了" };
         }
-        refuseBatch(`成片「${cut.title}」没有等确认的平台稿可以跳过`, null, deleted.length ? "publish_deleted" : null);
+        refuseBatch(`成片「${cut.title}」没有等待确认的平台稿可以挂起`, null, deleted.length ? "publish_deleted" : null);
       }
       const skipped = rows.map((r) => {
         transitionPublish(r.id, "skipped", { reason: "skipped_by_operator" });
@@ -5318,11 +5319,11 @@ function withDeletedDrafts(rows, run) {
 }
 
 export function skipPublish({ cutId = null, publishId = null }) {
-  if (Boolean(cutId) === Boolean(publishId)) throw coded("invalid_skip_target", "先不发要指定一支成片或一条平台稿，二选一");
+  if (Boolean(cutId) === Boolean(publishId)) throw coded("invalid_skip_target", "暂时挂起要指定一支成片或一条平台稿，二选一");
   if (cutId) return skipCut({ cutId });
   return inTransaction(() => {
     const row = requireConfirmRow(publishId);
-    if (row.state === "skipped") return { publishId, state: row.state, already: true, message: "这条已经先不发了" };
+    if (row.state === "skipped") return { publishId, state: row.state, already: true, message: "这条已经挂起了" };
     if (row.state !== "pending_confirm") throw coded("not_skippable", `${publishStateMessage(row)}，改不了`);
     transitionPublish(publishId, "skipped", { reason: "skipped_by_operator", patch: { skipped_individually: 1 } });
     return { publishId, state: "skipped" };
@@ -5332,8 +5333,8 @@ export function skipPublish({ cutId = null, publishId = null }) {
 export function unskipPublish({ publishId }) {
   return inTransaction(() => {
     const row = requireConfirmRow(publishId);
-    if (row.state === "pending_confirm") return { publishId, state: row.state, already: true, message: "这条已经恢复为待确认了" };
-    if (row.state !== "skipped") throw coded("not_unskippable", `${publishStateMessage(row)}，不能恢复为待确认`);
+    if (row.state === "pending_confirm") return { publishId, state: row.state, already: true, message: "这条已经恢复为等待确认了" };
+    if (row.state !== "skipped") throw coded("not_unskippable", `${publishStateMessage(row)}，不能恢复为等待确认`);
     transitionPublish(publishId, "pending_confirm", { reason: "unskipped_by_operator", patch: { skipped_individually: 0 } });
     return { publishId, state: "pending_confirm" };
   });
@@ -5662,7 +5663,7 @@ function editCutIn({ cutId, rev, language = null, generic = null, platforms = nu
   for (const [publishId, spec] of Object.entries(platforms ?? {})) {
     const row = rows.find((r) => r.id === publishId) ?? fail(`成片「${cut.title}」下没有这条平台稿：${publishId}`);
     if (!isObj(spec) || !Object.keys(spec).length) fail(`平台稿 ${publishId}：要改什么？给 title / body / tags / at`);
-    for (const k of Object.keys(spec)) if (![...COPY_FIELDS, "at", "visibility"].includes(k)) fail(`平台稿 ${publishId}：不认识「${k}」（只有 title / body / tags / at，YouTube 还有 visibility；现在发还是按时间发在确认时选）`);
+    for (const k of Object.keys(spec)) if (![...COPY_FIELDS, "at", "visibility"].includes(k)) fail(`平台稿 ${publishId}：不认识「${k}」（只有 title / body / tags / at，YouTube 还有 visibility；现在发布还是定时发布在确认时选）`);
     if (!isEditable(row, now)) {
       fail(`${publishStateMessage(row)}，不能改`);
     }

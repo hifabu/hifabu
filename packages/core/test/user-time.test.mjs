@@ -397,7 +397,7 @@ test("ACC-user-time-01 飞书卡片：系统排的写「还没定时间」，另
   const ch = channel();
   const card = await arrival(ch);
   const block = (name) => card.body.elements.find((e) => e.content?.startsWith(`**${name}**`)).content;
-  assert.match(block("B站"), /还没定时间/);
+  assert.match(block("B站"), /尚未确认发布时间/);
   assert.doesNotMatch(block("B站"), /\d\d:\d\d|原定/);
   assert.match(block("抖音"), /\d\d:\d\d.*原定.*已顺延/);
   assert.match(block("小红书"), new RegExp(clock(row(f.ids[2]).scheduled_at).slice(11)));
@@ -706,7 +706,7 @@ test("ACC-user-time-02 不带时间或核对标记的旧入口确认不了系统
   const f = three("旧入口");
   const err = caught(() => h["publish.approve"]({ cutId: f.cuts[0] }));
   assert.equal(err.code, "time_not_chosen");
-  assert.match(err.message, /B站还没定时间，这次一条都没确认。按建议时间发 · .*\d\d:\d\d/);
+  assert.match(err.message, /B站尚未确认发布时间，这次一条都没确认。按建议时间发布 · .*\d\d:\d\d/);
   assert.equal(caught(() => h["publish.approve"]({ publishId: f.ids[0], at: later(DAY) })).code, "time_not_chosen", "没看过就给时间也不行");
   assert.deepEqual(state(f.ids).map(([s]) => s), f.ids.map(() => "pending_confirm"));
   const { approved: [late] } = h["publish.approve"]({ publishId: f.ids[1] });
@@ -722,7 +722,7 @@ test("ACC-user-time-02 飞书按钮写出具体时间，按看见的时间排上
   const f = fixture("飞书确认", [{ platform: "bilibili", source: "system", at }, { platform: "douyin", source: "user", at: own }]);
   const ch = channel();
   const card = await arrival(ch);
-  assert.match(JSON.stringify(card), new RegExp(`按建议时间发 · 明天 ${clock(at).slice(11)}`));
+  assert.match(JSON.stringify(card), new RegExp(`按建议时间发布 · 明天 ${clock(at).slice(11)}`));
   assert.match(JSON.stringify(card), new RegExp(`抖音保持 [^"]*${clock(own).slice(11)}`));
   await click(ch, button(card, "publish.approve"));
   assert.deepEqual(state(f.ids), [["queued", at, "user"], ["queued", own, "user"]]);
@@ -743,7 +743,7 @@ test("ACC-user-time-02 飞书：看过之后时间不能用了或稿子变了，
   const next = button(redrawn, "publish.approve");
   assert.ok(next, JSON.stringify(redrawn));
   assert.notEqual(next.args.at, at);
-  assert.match(JSON.stringify(redrawn), new RegExp(`按建议时间发 · [^"]*${clock(next.args.at).slice(11)}`));
+  assert.match(JSON.stringify(redrawn), new RegExp(`按建议时间发布 · [^"]*${clock(next.args.at).slice(11)}`));
 
   h["publish.edit"]({ publishId: f.ids[0], title: "别处改了标题" });
   const rev = store.showWork(f.workId).cuts[0].rev;
@@ -765,7 +765,7 @@ test("ACC-user-time-02 命令行：先打印具体时间和要运行的命令，
   try {
     const first = await run(["publish", "approve", "--cut", f.cuts[0]]);
     assert.equal(first.ok, false);
-    assert.match(first.text, new RegExp(`按建议时间发 · 明天 ${clock(at).slice(11)}`));
+    assert.match(first.text, new RegExp(`按建议时间发布 · 明天 ${clock(at).slice(11)}`));
     assert.deepEqual(state(f.ids).map(([s]) => s), ["pending_confirm", "pending_confirm"]);
     db().prepare("UPDATE publish SET scheduled_at = ? WHERE id = ?").run(at + HOUR, f.ids[0]);
     const second = await run(command(first.text));

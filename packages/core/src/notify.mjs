@@ -360,7 +360,7 @@ const REFRESHED_CARD_GUIDE = "卡片已刷新，再点一次";
 function describePlanApply({ created = [], rejected = [], skipped = [] } = {}) {
   const reasons = [...rejected, ...skipped].map(({ platform, reason }) =>
     `${platformLabel(platform)}：${cardGuidance(reason, "生成条件已变化")}`);
-  const summary = created.length ? `已补上 ${created.length} 条，等你确认。` : "这次没有补上平台稿。";
+  const summary = created.length ? `已补上 ${created.length} 条，等待确认。` : "这次没有补上平台稿。";
   return [summary, ...reasons].join("\n");
 }
 
@@ -369,7 +369,7 @@ const RESULT_TEXT = {
   "publish.retry": () => "已重新排队，马上会再试一次。",
   "publish.drop": () => "你选了不发了。记录留在作品页。",
   "publish.ack": (r) => r?.message ?? "已记下：你知道这条发布被锁成了私享。",
-  "publish.unskip": () => "已恢复为待确认。",
+  "publish.unskip": () => "已恢复为等待确认。",
   "publish.confirm": () => "已记下：这条由你确认发布。",
   "publish.release": () => "已放行公开。",
   "account.reauth": (r, { accountId }) => r?.started ? "已发起重新授权。" : accountReauthGuide(getAccount(accountId)?.platform),
@@ -665,8 +665,10 @@ function busyConfirmCard(parsed, message, { handlers, now, log }) {
     log(`[channel] 重画确认卡失败：${err.message}`);
   }
   const fallback = resultCard("发布机正忙", message, { ok: false });
+  const label = parsed.cmd === "publish.now" || when === "now" ? "现在发布"
+    : Number.isFinite(parsed.args?.at) ? `按建议时间发布 · ${formatWhen(parsed.args.at, now)}` : "定时发布";
   fallback.elements.push({ tag: "action", actions: [{
-    tag: "button", type: "primary", text: { tag: "plain_text", content: parsed.cmd === "publish.now" || when === "now" ? "现在发" : "按时间发" },
+    tag: "button", type: "primary", text: { tag: "plain_text", content: label },
     value: parsed,
   }] });
   return fallback;
@@ -841,7 +843,7 @@ function refreshExpiredCard({ parsed: { cmd, args = {} }, channel, evt, handlers
     const { first, rows } = undoRows(args);
     if (!rows.length) return null;
     return buildCardResult({
-      title: `${first.cut_title} · 先不发`, lines: [REFRESHED_CARD_GUIDE], groupName: groupNameOf(first.group_id),
+      title: `${first.cut_title} · 已挂起`, lines: [REFRESHED_CARD_GUIDE], groupName: groupNameOf(first.group_id),
       undo: undoAction(rows.map((r) => r.publish_id), `${args.publishId}:${now}`), now,
     });
   }
@@ -871,20 +873,20 @@ function resultFor(cmd, res, args, cutTitle, now, cutRows, key) {
   const deleted = deletionLines(r.deleted);
   if (cmd === "publish.skip") {
     const publishIds = r.skipped?.map((item) => item.publishId) ?? (args.publishId ? [args.publishId] : []);
-    return { title: `${cutTitle} · 先不发`, lines: args.publishId ? ["这条先不发。"] : ["这支先不发。", ...deleted], undo: undoAction(publishIds, key), now };
+    return { title: `${cutTitle} · 已挂起`, lines: args.publishId ? ["这条已挂起。"] : ["这支已挂起。", ...deleted], undo: undoAction(publishIds, key), now };
   }
   if (cmd === "publish.approve" && args.cutId) {
     const immediate = args.when === "now";
     const approved = r.approved ?? [];
     const heldForLogin = approved.some((a) => a.waitingForLogin);
-    const lines = [`已确认 ${approved.length} 条${heldForLogin ? "。" : immediate ? "，现在发：" : "，按时间发："}`];
-    for (const a of approved) lines.push(`${platformLabel(a.platform)}　${a.waitingForLogin ? reloginCardLine(a.platform, true) : immediate ? "现在发" : formatWhen(a.scheduledAt, now)}`);
+    const lines = [`已确认 ${approved.length} 条${heldForLogin ? "。" : immediate ? "，现在发布：" : "，定时发布："}`];
+    for (const a of approved) lines.push(`${platformLabel(a.platform)}　${a.waitingForLogin ? reloginCardLine(a.platform, true) : immediate ? "现在发布" : formatWhen(a.scheduledAt, now)}`);
     for (const x of r.removed ?? []) {
       const name = cutRows.find((row) => row.publish_id === x.publishId)?.display_name?.trim() || "账号";
       lines.push(`没带上：${platformLabel(x.platform)} ${name} 已从账号组移除`);
     }
     for (const x of r.blocked ?? []) lines.push(`没带上：${platformLabel(x.platform)} ${cardGuidance(x.reason, "这条稿还需要处理")}。${WORK_PAGE_GUIDE}`);
-    for (const x of r.held ?? []) lines.push(`等确认：${cardGuidance(x.reason, WORK_PAGE_GUIDE)}`);
+    for (const x of r.held ?? []) lines.push(`等待确认：${cardGuidance(x.reason, WORK_PAGE_GUIDE)}`);
     if (r.incomplete?.length) lines.push(TIKTOK_PRIVACY_GUIDE);
     else if (r.perItem?.length) lines.push(TIKTOK_REVIEW_GUIDE);
     return { title: `${cutTitle} · 已确认`, lines: [...lines, ...deleted] };
@@ -893,7 +895,7 @@ function resultFor(cmd, res, args, cutTitle, now, cutRows, key) {
   const who = platformLabel(item.platform ?? "xiaohongshu");
   if (item.waitingForLogin) return { title: `${who} · 已确认`, lines: [reloginCardLine(item.platform, true)] };
   if (cmd === "publish.approve") return { title: `${who} · 已确认`, lines: [`${who}　${formatWhen(item.scheduledAt, now)} 发。`] };
-  if (cmd === "publish.now") return { title: `${who} · 现在发`, lines: [`${who}　已排到现在发。`] };
+  if (cmd === "publish.now") return { title: `${who} · 现在发布`, lines: [`${who}　已确认现在发布。`] };
   return { title: `${who} · 你自己发`, lines: [`${who}　不自动发了：在 App 里发完后点「我已发布」。`] };
 }
 
@@ -1131,11 +1133,11 @@ async function undoSkip({ parsed, evt, channel, binding, handlers, log, now }) {
       groupName: groupNameOf(first?.group_id), undo: undoAction(remaining.map((r) => r.publish_id), `${parsed.key}:${now}`), now }), log);
     return { ok: false, message: lines.join("；"), ...(deleted.length ? { deleted } : {}) };
   }
-  const lines = rows.length ? ["已撤销，回到待确认。", ...notes] : notes.length ? notes : ["已经处理过。"];
+  const lines = rows.length ? ["已撤销，回到等待确认。", ...notes] : notes.length ? notes : ["已经处理过。"];
   const onlyDeleted = !rows.length && deleted.length > 0;
   const message = lines.join("\n");
   const card = cutId && renderConfirm(cutId, { handlers, now, note: { text: message, ...(onlyDeleted ? { error: true } : {}) } });
-  await updateCard(channel, evt, card || buildCardResult({ title: "没有等确认的平台稿", lines, ok: !onlyDeleted }), log);
+  await updateCard(channel, evt, card || buildCardResult({ title: "没有等待确认的平台稿", lines, ok: !onlyDeleted }), log);
   if (deleted.length) return { ok: !onlyDeleted, message, deleted };
   return { ok: true, message, ...(rows.length ? {} : { duplicate: true }) };
 }
@@ -1149,7 +1151,7 @@ async function fillMissingDrafts({ parsed, evt, channel, binding, handlers, log,
   const note = { error: !created, text: message };
   const card = typeof cutId === "string" && renderConfirm(cutId, { handlers, now, note, groupId: group });
   await updateCard(channel, evt, card || buildCardResult({
-    title: created ? "已补稿，等你确认" : "没有补上平台稿", lines: [message], ok: created,
+    title: created ? "已补稿，等待确认" : "没有补上平台稿", lines: [message], ok: created,
   }), log);
   log(`[card] 补稿：${message}`);
   return res;
@@ -1166,7 +1168,7 @@ async function handleNav({ cmd, parsed, args, evt, channel, binding, log, now, h
   const done = { ok: true, message: "已处理。" };
   const gone = async (cutId) => {
     const first = loadCut(cutId).first;
-    await updateCard(channel, evt, buildCardResult({ title: first?.cut_title ?? "这支成片", lines: ["这支成片已经处理过了，没有等确认的平台稿。"], groupName: groupNameOf(first?.group_id) }), log);
+    await updateCard(channel, evt, buildCardResult({ title: first?.cut_title ?? "这支成片", lines: ["这支成片已经处理过了，没有等待确认的平台稿。"], groupName: groupNameOf(first?.group_id) }), log);
     return done;
   };
 
@@ -1181,7 +1183,7 @@ async function handleNav({ cmd, parsed, args, evt, channel, binding, log, now, h
   async function reviewView() {
     const event = deliveredEvent(channel.channel, evt.message_id);
     const card = renderArrival(args.workId, { handlers, now, fromRelay: event?.payload?.fromRelay });
-    const updated = await updateCard(channel, evt, card ?? buildCardResult({ title: "新作品", lines: ["没有等确认的平台稿了。"] }), log);
+    const updated = await updateCard(channel, evt, card ?? buildCardResult({ title: "新作品", lines: ["没有等待确认的平台稿了。"] }), log);
     if (updated) recordNav({ cmd, parsed, args, operator: evt.operator_id, now, text: "started" });
     return done;
   }

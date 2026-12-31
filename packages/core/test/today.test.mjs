@@ -98,7 +98,7 @@ test("ACC-done-01/02 收走混合待办、保留已发布记录，恢复抖音�
   for (const id of result.canceled) {
     assert.equal(row(id).state, "canceled");
     const event = conn().prepare("SELECT payload_json FROM event WHERE type = 'publish.state_changed' AND publish_id = ?").get(id);
-    assert.equal(JSON.parse(event.payload_json).reason, "你标了这个作品都处理完了");
+    assert.equal(JSON.parse(event.payload_json).reason, "你将这个作品标记为处理完毕");
   }
   assert.equal(row(sent).state, "published");
   assert.deepEqual(JSON.parse(row(sent).overrides_json), { title: "原文案" });

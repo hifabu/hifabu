@@ -156,7 +156,7 @@ test("ACC-card-03 新作品第一张就是确认卡，数量按投递那一刻�
   const res = await deliverPending({ channel: ch, binding, now: sentAt });
   assert.equal(res.sent, 1);
   const card = ch.sent()[0].card;
-  assert.equal(card.header.title.content, `新到 ${f.title}，5 条等你确认`);
+  assert.equal(card.header.title.content, `新到 ${f.title}，5 条等待确认`);
   assert.equal(card.header.subtitle.content, "长片 · 第 1 支，共 2 支");
   assert.equal(cb(card, "publish.approve").args.cutId, f.cutIds[0]);
   assert.doesNotMatch(text(card), /开始确认/);
@@ -254,14 +254,14 @@ test("ACC-v2-card-02 确认卡片结构：schema 2.0、原地更新、每个平�
   const [approvalRow, actionsRow] = card.body.elements.filter((e) => e.tag === "column_set");
   const [approve, immediate] = approvalRow.columns.map((column) => column.elements[0]);
   assert.equal(approve.type, "primary");
-  assert.equal(approve.text.content, "按时间发");
-  assert.equal(immediate.text.content, "现在发");
+  assert.equal(approve.text.content, "定时发布");
+  assert.equal(immediate.text.content, "现在发布");
   assert.deepEqual(approve.behaviors[0].value.args, { cutId: f.cutIds[0] });
   assert.equal(approve.behaviors[0].value.cmd, "publish.approve");
   assert.equal(approve.behaviors[0].value.exp, now + cards.CARD_TTL_MS);
   assert.ok(approve.behaviors[0].value.key);
   const cols = actionsRow.columns;
-  assert.deepEqual(cols.map((c) => c.elements[0].text.content), ["改标题、正文或时间", "这支先不发"]);
+  assert.deepEqual(cols.map((c) => c.elements[0].text.content), ["修改标题、正文或时间", "暂时挂起"]);
   assert.deepEqual(cols.map((c) => c.elements[0].behaviors[0].value.cmd), ["card.edit", "publish.skip"]);
 });
 
@@ -329,7 +329,7 @@ test("ACC-v2-card-02 改标题或时间：上一张卡片原地换成表单；�
 
   const card = edit.card;
   assert.equal(card.schema, "2.0");
-  assert.equal(card.header.title.content, "长片 · 改标题、正文或时间");
+  assert.equal(card.header.title.content, "长片 · 修改标题、正文或时间");
   const form = card.body.elements.find((e) => e.tag === "form");
   assert.equal(form.name, `edit_${f.cutIds[0]}`);
   assert.deepEqual(
@@ -456,7 +456,7 @@ test("ACC-xhs-confirm-04 只有小红书待确认时也用成片卡，点完原�
   assert.equal(done.messageId, "om_c2");
   assert.equal(done.card.header.template, "grey");
   assert.equal(cards.callbackValues(done.card).length, 0, "按钮消失");
-  assert.match(text(done.card), /已确认 1 条，按时间发/);
+  assert.match(text(done.card), /已确认 1 条，定时发布/);
   assert.doesNotMatch(text(done.card), /小红书要你单独确认/);
   assert.equal(stateOf(f.pubs["1:xiaohongshu"]), "queued");
 });
@@ -470,7 +470,7 @@ test("ACC-v2-card-02 确认原地更新成灰色结果，内容带真实结果",
   assert.equal(done.header.template, "grey");
   assert.equal(done.header.title.content, "长片 · 已确认");
   assert.equal(cards.callbackValues(done).length, 0);
-  assert.match(text(done), /已确认 3 条，按时间发/);
+  assert.match(text(done), /已确认 3 条，定时发布/);
   assert.match(text(done), /抖音/);
   assert.match(text(done), /B站/);
   assert.match(text(done), /小红书/);
@@ -574,7 +574,7 @@ test("ACC-card-11 只生成按钮指定的账号稿，原消息新增待确认�
   assert.equal(db().prepare("SELECT COUNT(*) AS n FROM command_audit WHERE name = 'plan.apply'").get().n, 1);
   assert.deepEqual(ch.log.map((entry) => `${entry.op}:${entry.messageId}`), ["send:om_1", "update:om_1"]);
   const updated = ch.updates()[0].card;
-  assert.match(text(updated), /已补上 1 条，等你确认。/);
+  assert.match(text(updated), /已补上 1 条，等待确认。/);
   assert.equal(countRows(updated), 4);
   assert.ok(cb(updated, "publish.approve"));
   assert.deepEqual(cb(updated, "plan.apply").args.accounts, [late.id]);
@@ -603,10 +603,14 @@ test("ACC-card-11 补稿按钮过期只刷新，适配器变为不可用时补�
   assert.equal(db().prepare("SELECT COUNT(*) AS n FROM publish WHERE account_id = ?").get(missing.id).n, 0);
 });
 
-test("ACC-v2-card-02 重复点不会执行第二次：状态命令只审计一次，不重复更新、不重复发下一张", async () => {
+test("ACC-v2-card-02 / ACC-words-06 旧标签的确认卡重复点只执行一次，结果卡用新词", async () => {
   const f = fixture();
   const ch = fakeChannel();
   const first = await deliverNewWork(f, ch);
+  const approvalRow = first.body.elements.find((element) => element.tag === "column_set" &&
+    element.columns[0].elements[0].text.content === "定时发布");
+  approvalRow.columns[0].elements[0].text.content = "按时间发";
+  approvalRow.columns[1].elements[0].text.content = "现在发";
   const value = cb(first, "publish.approve");
   const immediate = cards.callbackValues(first).find((v) => v.cmd === "publish.approve" && v.args.when === "now");
   const [confirmed, concurrent] = await Promise.all([
@@ -616,6 +620,7 @@ test("ACC-v2-card-02 重复点不会执行第二次：状态命令只审计一�
   assert.equal(confirmed.ok, true);
   assert.equal(concurrent.duplicate, true);
   assert.equal(ch.updates().length, 1);
+  assert.match(text(ch.updates()[0].card), /已确认 3 条，定时发布/);
   const sentAfter = ch.sent().length;
   const updatesAfter = ch.updates().length;
   const second = await click(ch, first, "publish.approve", { messageId: "om_c1", value });
@@ -624,6 +629,12 @@ test("ACC-v2-card-02 重复点不会执行第二次：状态命令只审计一�
   assert.equal(ch.sent().length, sentAfter, "没有多发下一张");
   assert.equal(ch.updates().length, updatesAfter, "没有拿「已经执行过」盖掉结果");
   assert.equal(db().prepare("SELECT COUNT(*) n FROM run WHERE kind='publish' AND target_id = ?").get(f.pubs["0:douyin"]).n, 1, "只排了一次队");
+});
+
+test("ACC-words-06 确认卡、改单卡、结果卡和提醒卡没有旧词", () => {
+  for (const [kind, card] of Object.entries(cards.sampleCards())) {
+    assert.doesNotMatch(text(card), /现在发(?!布)|现在就发|按时间发|预约发|按建议时间发(?!布)|先不发|都处理完了|还没定时间|等你确认|看正文和话题/, kind);
+  }
 });
 
 test("ACC-card-01 过期确认按最新内容原地重画，只有点击新按钮才确认", async (t) => {
@@ -722,10 +733,10 @@ test("ACC-v2-card-03 账号组多于一个：每种卡片标题都带组名；�
   const many = fixture({ groupName: "美食号", twoGroups: true });
   const ch = fakeChannel();
   const confirm = await deliverNewWork(many, ch);
-  assert.equal(confirm.header.title.content, `美食号 · 新到 ${many.title}，6 条等你确认`);
+  assert.equal(confirm.header.title.content, `美食号 · 新到 ${many.title}，6 条等待确认`);
   assert.equal(confirm.header.subtitle.content, "长片 · 第 1 支，共 2 支");
   await click(ch, confirm, "card.edit", { messageId: "om_e" });
-  assert.equal(ch.updates().at(-1).card.header.title.content, "美食号 · 长片 · 改标题、正文或时间");
+  assert.equal(ch.updates().at(-1).card.header.title.content, "美食号 · 长片 · 修改标题、正文或时间");
   await click(ch, ch.updates().at(-1).card, "card.show", { messageId: "om_e" });
   await click(ch, ch.updates().at(-1).card, "publish.approve", { messageId: "om_e" });
   assert.equal(ch.sent().at(-1).card.header.title.content, "美食号 · 短片一 · 第 2 支，共 2 支");
@@ -737,7 +748,7 @@ test("ACC-v2-card-03 纯函数：groupName 为空不带前缀，有值才带", (
   assert.equal(cards.buildConfirmCard({ ...base }).header.title.content, "长片 · 第 1 支，共 1 支");
   assert.equal(cards.buildConfirmCard({ ...base, groupName: null }).header.title.content, "长片 · 第 1 支，共 1 支");
   assert.equal(cards.buildConfirmCard({ ...base, groupName: "旅行号" }).header.title.content, "旅行号 · 长片 · 第 1 支，共 1 支");
-  assert.equal(cards.buildNewWorkCard({ workId: "w", workTitle: "t", cutCount: 1, publishCount: 1, eventId: "e", groupName: "旅行号" }).header.title.content, "旅行号 · 新作品，等你确认");
+  assert.equal(cards.buildNewWorkCard({ workId: "w", workTitle: "t", cutCount: 1, publishCount: 1, eventId: "e", groupName: "旅行号" }).header.title.content, "旅行号 · 新作品，等待确认");
   assert.equal(cards.buildXhsCard({ publishId: "p", workTitle: "w", cutTitle: "c", title: "t", at: null, groupName: "旅行号" }).header.title.content, "旅行号 · 小红书，要你单独确认");
 });
 
@@ -768,7 +779,7 @@ test("formatWhen：今天 / 明天 / 日期，没定时间明说", () => {
   assert.equal(cards.formatWhen(new Date(2026, 10, 15, 20, 0).getTime(), now), "今天 20:00");
   assert.equal(cards.formatWhen(new Date(2026, 10, 16, 8, 30).getTime(), now), "明天 08:30");
   assert.equal(cards.formatWhen(new Date(2026, 10, 18, 8, 30).getTime(), now), "11-18 08:30");
-  assert.equal(cards.formatWhen(null, now), "还没定时间");
+  assert.equal(cards.formatWhen(null, now), "尚未确认发布时间");
 });
 
 test("通道：表单回传的值兼容对象与 JSON 字符串，其余当作不是表单", () => {
@@ -839,7 +850,7 @@ test("ACC-v3-time-06 飞书改单里有「什么时候发」：选现在发时�
   assert.equal(JSON.parse(store.getPublish(f.pubs["0:douyin"]).overrides_json).title, "现在发的新标题");
   const back = ch.updates().at(-1).card;
   const approve = back.body.elements.find((e) => e.tag === "column_set").columns.map((c) => c.elements[0]);
-  assert.deepEqual(approve.map((b) => [b.text.content, b.type]), [["按时间发", "default"], ["现在发", "primary"]]);
+  assert.deepEqual(approve.map((b) => [b.text.content, b.type]), [["定时发布", "default"], ["现在发布", "primary"]]);
   assert.equal(approve[1].behaviors[0].value.args.when, "now");
   assert.match(text(back), /今天 \d\d:\d\d|明天 \d\d:\d\d/);
 
@@ -848,7 +859,7 @@ test("ACC-v3-time-06 飞书改单里有「什么时候发」：选现在发时�
 });
 
 for (const mode of ["scheduled", "now"]) {
-  test(`ACC-card-04 ${mode === "now" ? "现在发" : "按时间发"}经一次人点确认`, async () => {
+  test(`ACC-card-04 ${mode === "now" ? "现在发布" : "定时发布"}经一次人点确认`, async () => {
     const f = fixture();
     const ch = fakeChannel();
     const confirm = await deliverNewWork(f, ch);
@@ -870,7 +881,7 @@ for (const mode of ["scheduled", "now"]) {
 }
 
 test("ACC-v3-fid-07 没有建议时间：写「还没定时间」", () => {
-  assert.equal(cards.formatWhen(null), "还没定时间");
+  assert.equal(cards.formatWhen(null), "尚未确认发布时间");
 });
 
 async function agedCardFixture(t, { future = true, duplicate = false } = {}) {
@@ -929,7 +940,7 @@ test("ACC-limit-02 / ACC-limit-03 两张确认卡共用操作键，48 小时后�
 
 test("ACC-limit-03 过期的现在发和先不发也按同一版卡片执行", async (t) => {
   for (const cmd of ["publish.approve", "publish.skip"]) {
-    await t.test(cmd === "publish.skip" ? "先不发" : "现在发", async (sub) => {
+    await t.test(cmd === "publish.skip" ? "先不发" : "现在发布", async (sub) => {
       const { f, ch, clickAction } = await agedCardFixture(sub);
       const action = cards.callbackValues(ch.sent()[0].card).find((value) =>
         value.cmd === cmd && (cmd === "publish.skip" || value.args.when === "now"));

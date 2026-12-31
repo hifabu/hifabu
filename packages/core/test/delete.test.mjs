@@ -871,8 +871,8 @@ test("ACC-delete-05 旧飞书卡片对已删除的唯一平台稿说明删除原
 
 test("ACC-delete-05 旧飞书成片卡片成功回执只在有删除稿时加说明", async (t) => {
   for (const [command, expected, state] of [
-    ["publish.approve", "已确认 1 条，现在发：", "queued"],
-    ["publish.skip", "这支先不发。", "skipped"],
+    ["publish.approve", "已确认 1 条，现在发布：", "queued"],
+    ["publish.skip", "这支已挂起。", "skipped"],
   ]) {
     for (const partial of [true, false]) await t.test(`${command} ${partial ? "部分删除" : "没有删除"}`, async () => {
       const f = fixture();
@@ -894,7 +894,7 @@ test("ACC-delete-05 旧飞书成片卡片成功回执只在有删除稿时加说
       assert.equal(result.ok, true);
       assert.equal(updates.length, 1);
       const lines = updates[0].body.elements.filter(({ tag }) => tag === "markdown").map(({ content }) => content).join("\n").split("\n");
-      const original = command === "publish.approve" ? [expected, "小红书　现在发"] : [expected];
+      const original = command === "publish.approve" ? [expected, "小红书　现在发布"] : [expected];
       assert.deepEqual(lines, partial ? [...original, "B站这条已经删除"] : original);
       assert.equal(row(live).state, state);
       if (deleted) assert.equal(row(deleted).state, "canceled");
@@ -938,7 +938,7 @@ test("ACC-delete-05 旧飞书卡片撤销跳过和保存表单说明被删除的
         assert.equal(result.ok, true);
         assert.equal(row(live).state, "pending_confirm");
         if (!undo) assert.equal(store.resolvePublishCopy(live).title, "只改正常稿");
-        assert.match(card, undo ? /已撤销，回到待确认。/ : /已改好 1 处，下面是现在的样子。/);
+        assert.match(card, undo ? /已撤销，回到等待确认。/ : /已改好 1 处，下面是现在的样子。/);
       } else {
         assert.equal(result.ok, false);
         assert.doesNotMatch(card, /已经处理过|没有改动/);
@@ -962,7 +962,7 @@ test("ACC-delete-05 旧飞书卡片撤销跳过和保存表单说明被删除的
         assert.deepEqual(row(deleted), deletedBefore);
       } else {
         assert.doesNotMatch(card, /已经删除/);
-        assert.equal(result.message, undo ? "已撤销，回到待确认。" : "已处理。");
+        assert.equal(result.message, undo ? "已撤销，回到等待确认。" : "已处理。");
       }
     });
   }
@@ -1531,7 +1531,7 @@ test("ACC-delete-05 成片确认和先不发的各出口保留原结果，只附
     { name: "没有删除稿时 TikTok 官方接口稿的拒绝原样返回", action: approveSeen, setup: tiktokDraft,
       args: (f) => ({ seen: tiktokSeen(f) }), error: undefined, include: false, noDeletion: true,
       check: (e) => { assert.equal(e.message, tiktokRefusal); assert.deepEqual(Object.keys(e), []); } },
-    { name: "没可确认的稿", action: approve, error: "publish_deleted", check: (e) => assert.match(e.message, /没有等确认/) },
+    { name: "没可确认的稿", action: approve, error: "publish_deleted", check: (e) => assert.match(e.message, /没有等待确认/) },
     { name: "还没选时间", action: approve, setup: unset, error: "time_not_chosen", check: (e) => assert.ok(e.choice.at > now) },
     { name: "选了过去的时间", action: approve, setup: unset, args: (f) => ({ seen: marks(f), at: now - 1 }),
       error: "E_TIME_PAST", check: (e) => assert.ok(e.choice.seen.length && e.conflicts[0].code === "E_TIME_PAST") },
@@ -1570,7 +1570,7 @@ test("ACC-delete-05 成片确认和先不发的各出口保留原结果，只附
       error: "ERR_SQLITE_ERROR", include: false, check: (e) => assert.match(e.message, /测试写库失败/) },
     { name: "先不发", action: skip, setup: (f) => f.draft("xiaohongshu"), check: (r) => assert.equal(r.skipped.length, 1) },
     { name: "已经先不发", action: skip, setup: (f) => move(f.draft("xiaohongshu"), "skipped"), check: (r) => assert.equal(r.already, true) },
-    { name: "没稿可先不发", action: skip, error: "publish_deleted", check: (e) => assert.match(e.message, /没有等确认.*可以跳过/) },
+    { name: "没稿可先不发", action: skip, error: "publish_deleted", check: (e) => assert.match(e.message, /没有等待确认.*可以挂起/) },
     { name: "先不发参数错误", action: skip, args: (f) => ({ publishId: f.id }), error: "invalid_skip_target", include: false },
     { name: "先不发写库失败", action: skip, setup: (f) => f.draft("xiaohongshu"), sqlFailure: true,
       error: "ERR_SQLITE_ERROR", include: false, check: (e) => assert.match(e.message, /测试写库失败/) },

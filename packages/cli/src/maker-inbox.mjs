@@ -106,7 +106,13 @@ export function createMakerInbox({ dataDir, pointerPath, fallbackPointerPath, of
   const onlinePublishers = (cache) => registeredPublishers(cache?.publishers);
   const matchesGroup = (snapshot, group) => !group || snapshot?.groups?.some((entry) => entry?.name === group);
   const readPointer = (path, cfg) => {
-    const local = privateJson(path);
+    let local;
+    try {
+      local = privateJson(path);
+    } catch (error) {
+      if (error.code === "ENOTDIR") return null;
+      throw error;
+    }
     return validInbox(local) && identifier.test(local.deviceId ?? "") && local.accountId === cfg.accountId &&
       Number.isSafeInteger(local.pid) && local.pid > 0 && pidAlive(local.pid) ? local : null;
   };

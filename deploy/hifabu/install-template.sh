@@ -34,7 +34,6 @@ main() {
   local UPDATING=0; [ "${HIFABU_UPDATE:-}" = 1 ] && UPDATING=1
   if [ "${HIFABU_RELEASE_MANIFEST:0:1}" = @ ]; then
     LEGACY=1
-    INSTALL_PATH_DEFAULTS="${1:-}"
   fi
   STEP="准备"
   TMP="$(mktemp -d "${TMPDIR:-/tmp}/hifabu-install.XXXXXX")"
@@ -195,32 +194,74 @@ main() {
   }
   STEP="解析安装目录"
   local LOGF BUILD LEGACY_BUILD
-  # The module supplies relative paths. Probe for the old program and data before fetching Node.
-  if ! printf '%s' "$INSTALL_PATH_DEFAULTS" | perl -MJSON::PP -MFile::Spec -MErrno=ENOENT -e '
-    my ($home, $data_home, $explicit) = @ARGV;
-    $data_home = "." unless length($data_home);
-    my $paths = decode_json(do { local $/; <STDIN> });
-    sub populated {
-      my ($dir) = @_;
-      if (!opendir(my $entries, $dir)) {
-        return 0 if $! == ENOENT;
-        die "Cannot read $dir: $!\n";
-      } else {
-        return scalar grep { $_ ne "." && $_ ne ".." } readdir($entries);
+  if [ "$LEGACY" = 1 ]; then
+    # A source update already has its private Node. Use the core resolver directly.
+    local path_module="$(dirname "${BASH_SOURCE[0]}")/../../packages/core/src/home-paths.mjs"
+    local bootstrap_prefix="${HIFABU_PREFIX:-}" bootstrap_node
+    if [ -z "$bootstrap_prefix" ]; then
+      local program_home legacy_program current_program
+      program_home="$(CDPATH= cd -P . && CDPATH= cd -L -- "$HOME" && pwd -L)"
+      legacy_program="$(sed -n 's/^const legacyProgram = "\([^"]*\)";$/\1/p' "$path_module")"
+      current_program="$(sed -n 's/^const currentProgram = "\([^"]*\)";$/\1/p' "$path_module")"
+      [ -n "$legacy_program" ] && [ -n "$current_program" ] ||
+        die "旧更新程序的源码包缺少路径定义" "请使用正式版安装命令"
+      bootstrap_prefix="$program_home/$legacy_program"
+      [ -d "$bootstrap_prefix" ] || bootstrap_prefix="$program_home/$current_program"
+    fi
+    if ! bootstrap_node="$(CDPATH= cd -P . && CDPATH= cd -L -- "$bootstrap_prefix" && printf '%s/node/bin/node' "$PWD")" ||
+      [ ! -x "$bootstrap_node" ]; then
+      die "找不到旧安装的私有 Node" "请使用正式版安装命令"
+    fi
+    "$bootstrap_node" --no-warnings --input-type=module -e '
+      import { basename } from "node:path";
+      import { pathToFileURL } from "node:url";
+      const { buildPaths, homePaths, programPaths } = await import(pathToFileURL(process.argv[1]));
+      const { prefix, app } = programPaths(process.env, { runningApp: null });
+      const { serviceMeta, log } = homePaths();
+      for (const path of [prefix, serviceMeta, log, ...buildPaths(app).map((file) => basename(file))]) {
+        process.stdout.write(path + "\0");
       }
-    }
-    sub under { File::Spec->rel2abs(File::Spec->catfile(@_)) }
-    my $legacy = $paths->{legacy};
-    my $data = populated(under($data_home, $legacy->{config})) ||
-      populated(under($data_home, $legacy->{state})) ? $legacy : $paths->{current};
-    my $existing = under($home, $paths->{legacyProgram});
-    my $prefix = length($explicit) ? File::Spec->rel2abs($explicit) :
-      -d $existing ? $existing : under($home, $paths->{program});
-    $prefix =~ s{/$}{} unless $prefix eq "/";
-    print join("\0", $prefix, under($data_home, $data->{serviceMeta}),
-      under($data_home, $data->{log}), $paths->{build}, $paths->{legacyBuild}), "\0";
-  ' "$HOME" "${HIFABU_HOME-$HOME}" "${HIFABU_PREFIX:-}" >"$TMP/home-paths"; then
-    die "无法读取安装目录" "检查目录权限并重新下载安装脚本"
+    ' "$path_module" >"$TMP/home-paths" || die "无法读取安装目录" "检查目录权限和程序包"
+  else
+    # Use the core module's relative paths before the installer has a Node runtime.
+    if ! printf '%s' "$INSTALL_PATH_DEFAULTS" | perl -MJSON::PP -MCwd=getcwd -MErrno=ENOENT -e '
+      my ($home, $data_home, $explicit) = @ARGV;
+      my $paths = decode_json(do { local $/; <STDIN> });
+      sub absolute {
+        my ($path) = @_;
+        # Match node:path.resolve: collapse .. before probing any symlink on disk.
+        if ($path !~ m{^/}) { $path = getcwd() . "/" . $path; }
+        my @resolved;
+        for my $part (split m{/+}, $path) {
+          next if $part eq "" || $part eq ".";
+          if ($part eq "..") { pop @resolved; }
+          else { push @resolved, $part; }
+        }
+        return "/" . join("/", @resolved);
+      }
+      sub populated {
+        my ($dir) = @_;
+        if (!opendir(my $entries, $dir)) {
+          return 0 if $! == ENOENT;
+          die "Cannot read $dir: $!\n";
+        } else {
+          return scalar grep { $_ ne "." && $_ ne ".." } readdir($entries);
+        }
+      }
+      sub under { absolute(join("/", @_)) }
+      $home = absolute($home);
+      $data_home = absolute($data_home);
+      my $legacy = $paths->{legacy};
+      my $data = populated(under($data_home, $legacy->{config})) ||
+        populated(under($data_home, $legacy->{state})) ? $legacy : $paths->{current};
+      my $existing = under($home, $paths->{legacyProgram});
+      my $prefix = length($explicit) ? absolute($explicit) :
+        -d $existing ? $existing : under($home, $paths->{program});
+      print join("\0", $prefix, under($data_home, $data->{serviceMeta}),
+        under($data_home, $data->{log}), $paths->{build}, $paths->{legacyBuild}), "\0";
+    ' "$HOME" "${HIFABU_HOME-$HOME}" "${HIFABU_PREFIX:-}" >"$TMP/home-paths"; then
+      die "无法读取安装目录" "检查目录权限并重新下载安装脚本"
+    fi
   fi
   {
     IFS= read -r -d '' PREFIX

@@ -8,10 +8,12 @@ import assert from "node:assert/strict";
 import { createServer, request } from "node:http";
 import { createServer as netServer } from "node:net";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, chmodSync, readdirSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, chmodSync, readdirSync, symlinkSync } from "node:fs";
 import { tmpdir, platform, arch } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { renderInstallerPaths } from "../../../deploy/hifabu/publish-release.mjs";
+import { homePaths } from "../src/home-paths.mjs";
 import { fakeRelease, installTestScope, NODE_VERSION } from "./install-fixtures.mjs";
 
 const posixOnly = process.platform === "win32" && "requires the POSIX installer and shell-based release fixtures; Windows installer is covered by #1023";
@@ -199,6 +201,33 @@ test("ACC-brand-05 安装器兼容旧环境变量，新变量即使为空也优�
   assert.doesNotMatch(r.stderr, /(?:VERSEKIT_SERVICE_MANAGER|VERSEKIT_APP_SHA256) 已改名/);
 });
 
+test("ACC-brand-12 安装器和内核按相同规则解析带符号链接和 .. 的数据根", { skip: posixOnly, timeout: 120000 }, async (t) => {
+  const template = readFileSync(join(ROOT, "deploy/hifabu/install-template.sh"), "utf8");
+  const script = join(WORK, "paths-only-install.sh");
+  writeFileSync(script, renderInstallerPaths(template).replace("@HIFABU_RELEASE_MANIFEST@", "'{}'"));
+
+  for (const misplacedLegacy of [true, false]) {
+    const h = await newHome(t);
+    const target = join(h.home, "physical", "subdir");
+    mkdirSync(target, { recursive: true });
+    symlinkSync(target, join(h.home, "via"));
+    const suppliedRoot = `${h.home}/via/../data`;
+    const legacyState = join(h.home, misplacedLegacy ? "physical/data" : "data", ".local/state/versekit");
+    mkdirSync(legacyState, { recursive: true });
+    writeFileSync(join(legacyState, "service.json"), "{}");
+
+    const coreMeta = homePaths({ HIFABU_HOME: suppliedRoot }).serviceMeta;
+    assert.equal(coreMeta, join(h.home, "data", ".local/state", misplacedLegacy ? "hifabu" : "versekit", "service.json"));
+
+    const r = await sh(h, "bash", ["-x", script], { env: { HIFABU_HOME: suppliedRoot } });
+    assert.equal(r.code, 1, r.stdout + r.stderr);
+    assert.match(r.stderr, /无法读取内嵌版本清单/);
+    const copied = r.stderr.split("\n").find((line) => line.startsWith("+ cp -p ") && line.includes("service.prev"));
+    if (misplacedLegacy) assert.equal(copied, undefined, r.stderr);
+    else assert.ok(copied?.includes(coreMeta), r.stderr);
+  }
+});
+
 // 这几条按顺序依赖同一个临时 HOME：装 → 升级 → 卸载。
 let main;
 
@@ -377,6 +406,29 @@ test("ACC-install-04：--purge 先列出要删的目录，再删数据", { skip:
   assert.ok(!existsSync(join(h.home, ".local/state/hifabu")));
 });
 
+test("ACC-brand-12 发布机 --purge 保留制作机队列和登录数据", { skip: posixOnly, timeout: 120000 }, async (t) => {
+  const h = await newHome(t);
+  assert.equal((await install(h)).code, 0);
+  const state = join(h.home, ".local/state/hifabu");
+  const maker = join(state, "maker");
+  const queue = join(maker, "queue", "proof.txt");
+  mkdirSync(join(maker, "queue"), { recursive: true });
+  writeFileSync(queue, "queued");
+  writeFileSync(join(maker, "device.json"), "maker login");
+  mkdirSync(join(state, "browser"), { recursive: true });
+  writeFileSync(join(state, "browser", "session"), "publisher login");
+  writeFileSync(join(h.home, ".config/hifabu/credentials/session"), "publisher credential");
+
+  const r = await sh(h, vkOf(h), ["service", "uninstall", "--purge", "--human"]);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.equal(readFileSync(queue, "utf8"), "queued");
+  assert.equal(readFileSync(join(maker, "device.json"), "utf8"), "maker login");
+  assert.deepEqual(readdirSync(state), ["maker"]);
+  assert.ok(!existsSync(join(h.home, ".config/hifabu")));
+  assert.ok(!existsSync(vkOf(h)));
+  assert.equal(await status(h.port), null);
+});
+
 test("ACC-release-02：任一文件 SHA-256 不符就停止，首次失败无残留", { skip: posixOnly, timeout: 60000 }, async (t) => {
   for (const path of ["/deps/node.tar.gz", `/${FIRST}/app.tar.gz`, `/${FIRST}/install.sh`, `/${FIRST}/manifest.json`]) {
     const h = await newHome(t);
@@ -511,26 +563,49 @@ fi
   }
 });
 
-test("ACC-release-02：旧更新器传入本地源码包，保留 app.prev 且不改 PATH", { skip: posixOnly, timeout: 120000 }, async (t) => {
-  const h = await newHome(t);
-  assert.equal((await install(h)).code, 0);
-  const previousPath = readFileSync(join(h.home, ".zshrc"), "utf8");
-  const prefix = join(h.home, ".hifabu");
-  const source = join(WORK, "source.tar.gz");
-  const start = hits.length;
-  const r = await sh(h, "bash", [join(WORK, "source-src/hifabu-main/install.sh")], {
-    env: { VERSEKIT_UPDATE: "1", VERSEKIT_PREFIX: prefix, VERSEKIT_APP_URL: pathToFileURL(source).href, VERSEKIT_APP_COMMIT: B },
+for (const oldDirectory of [false, true]) {
+  test(`ACC-release-02 / ACC-harness-orca-33：旧更新器用私有 Node 升级${oldDirectory ? "旧" : "新"}默认目录，保留 app.prev 且不改 PATH`, { skip: posixOnly, timeout: 120000 }, async (t) => {
+    const h = await newHome(t);
+    const prefix = join(h.home, oldDirectory ? ".versekit" : ".hifabu");
+    if (oldDirectory) {
+      mkdirSync(prefix);
+      const state = join(h.home, ".local/state/versekit");
+      mkdirSync(state, { recursive: true });
+      writeFileSync(join(state, "vk.db"), "");
+    }
+    assert.equal((await install(h)).code, 0);
+    const previousPath = readFileSync(join(h.home, ".zshrc"), "utf8");
+    const source = join(WORK, "source.tar.gz");
+    const shadow = join(h.home, "system-bin");
+    mkdirSync(shadow);
+    // Some CI images ship a system node even in /usr/bin. Treat any attempt to use it as a failure.
+    writeFileSync(join(shadow, "node"), "#!/bin/sh\necho unexpected-system-node >&2\nexit 1\n", { mode: 0o755 });
+    const start = hits.length;
+    const r = await sh(h, "bash", [join(WORK, "source-src/hifabu-main/install.sh")], {
+      env: {
+        PATH: `${shadow}:/usr/bin:/bin:/usr/sbin:/sbin`,
+        VK_HOME: h.home,
+        VERSEKIT_UPDATE: "1",
+        VERSEKIT_APP_URL: pathToFileURL(source).href,
+        VERSEKIT_APP_COMMIT: B,
+      },
+    });
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    assert.doesNotMatch(r.stderr, /unexpected-system-node/);
+    const previous = JSON.parse(readFileSync(join(prefix, "app.prev/package.json"), "utf8")).version;
+    const installed = JSON.parse(readFileSync(join(prefix, "app/package.json"), "utf8")).version;
+    assert.equal(previous, FIRST);
+    assert.equal(installed, "8.8.8");
+    assert.equal(await status(h.port, "/api/now"), 200);
+    assert.equal(readFileSync(join(h.home, ".zshrc"), "utf8"), previousPath);
+    assert.deepEqual(hits.slice(start), []);
+    if (oldDirectory) {
+      assert.ok(existsSync(join(h.home, ".local/state/versekit/vk.db")));
+      assert.ok(!existsSync(join(h.home, ".local/state/hifabu/hifabu.db")));
+    }
+    t.diagnostic(`${r.stdout.trim()}\napp.prev/package.json version=${previous}；app/package.json version=${installed}；/api/now=200；PATH 未改`);
   });
-  assert.equal(r.code, 0, r.stdout + r.stderr);
-  const previous = JSON.parse(readFileSync(join(prefix, "app.prev/package.json"), "utf8")).version;
-  const installed = JSON.parse(readFileSync(join(prefix, "app/package.json"), "utf8")).version;
-  assert.equal(previous, FIRST);
-  assert.equal(installed, "8.8.8");
-  assert.equal(await status(h.port, "/api/now"), 200);
-  assert.equal(readFileSync(join(h.home, ".zshrc"), "utf8"), previousPath);
-  assert.deepEqual(hits.slice(start), []);
-  t.diagnostic(`${r.stdout.trim()}\napp.prev/package.json version=${previous}；app/package.json version=${installed}；/api/now=200；PATH 未改`);
-});
+}
 
 test("ACC-install-03：8787 被别的程序占用时自动换空闲端口，最后一行写明实际地址", { skip: posixOnly, timeout: 120000 }, async (t) => {
   const h = await newHome(t);

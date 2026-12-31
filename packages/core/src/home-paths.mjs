@@ -12,8 +12,9 @@ const legacyStem = "vk";
 const selectedHomes = new Map();
 const selectedPrograms = new Map();
 const makerDirectory = "maker";
-const legacyProgram = "." + legacyName;
-const currentProgram = "." + currentName;
+// The POSIX source updater reads these literals to find the installed Node before it can import this module.
+const legacyProgram = ".versekit";
+const currentProgram = ".hifabu";
 
 function entries(directory) {
   try {

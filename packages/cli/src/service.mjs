@@ -13,7 +13,7 @@ import { homePaths, programPaths } from "../../core/src/home-paths.mjs";
 import { readEnv } from "../../core/src/env.mjs";
 import { spawnSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, openSync, closeSync, readdirSync, rmdirSync, mkdtempSync, renameSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync, rmSync, openSync, closeSync, readdirSync, rmdirSync, mkdtempSync, renameSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { request } from "node:http";
@@ -884,6 +884,41 @@ export function dataDirs() {
   return [p.config, p.state];
 }
 
+function purgePublisherData(log) {
+  const { config, state, makerState } = homePaths();
+  const shared = dirname(makerState) === state;
+  const entry = shared ? lstatSync(state, { throwIfNoEntry: false }) : null;
+  const removeEmptyState = shared && (!entry || entry.isDirectory());
+  const dirs = [config];
+
+  if (removeEmptyState) {
+    // The maker can create files during uninstall. Only remove the state root if it is empty.
+    const names = entry ? readdirSync(state) : [];
+    const maker = basename(makerState).toLowerCase();
+    dirs.push(...names.filter((name) => name.toLowerCase() !== maker).map((name) => join(state, name)));
+  } else if (!shared || !entry.isSymbolicLink() || !existsSync(makerState)) {
+    dirs.push(state);
+  }
+
+  log(`--purge：将删除以下发布机数据（库、配置、凭证、浏览器登录）：\n${dirs.map((dir) => `  ${dir}`).join("\n")}`);
+  const purged = [];
+  for (const dir of dirs) {
+    if (existsSync(dir)) {
+      rmSync(dir, { recursive: !shared || dir !== state, force: true });
+      purged.push(dir);
+    }
+  }
+  if (removeEmptyState) {
+    try {
+      rmdirSync(state);
+      return [...purged.filter((dir) => dirname(dir) !== state), state];
+    } catch (err) {
+      if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(err.code)) throw err;
+    }
+  }
+  return purged;
+}
+
 /**
  * 卸载服务和程序，并注销这台设备。库、配置和平台登录默认保留；`purge` 才删数据。
  * `serviceOnly` 给安装脚本回滚用，保留设备登录。
@@ -958,17 +993,7 @@ export async function uninstall({ purge = false, serviceOnly = false, log = () =
     }
   }
 
-  const purged = [];
-  if (purge && !serviceOnly) {
-    const dirs = dataDirs();
-    log(`--purge：将删除以下数据目录（库、配置、凭证、浏览器登录）：\n${dirs.map((d) => `  ${d}`).join("\n")}`);
-    for (const d of dirs) {
-      if (existsSync(d)) {
-        rmSync(d, { recursive: true, force: true });
-        purged.push(d);
-      }
-    }
-  }
+  const purged = purge && !serviceOnly ? purgePublisherData(log) : [];
   return { ok: true, manager, label, removed, purged, kept_data: !purge && !serviceOnly ? dataDirs() : [], ...(warning && { warning }) };
 }
 

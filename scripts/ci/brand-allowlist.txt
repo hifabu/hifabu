@@ -66,7 +66,7 @@ docs/AGENT-COLLAB.md	改名为 `versekit-app`|新建组织 `versekit-labs`|git �
 docs/PRODUCT-DISCUSSION-2026-11-21.md	Skill `versekit-ingest`	历史文档	保留 2026-11-21 讨论时的技能名。
 docs/design/ACCOUNT-DATA-2026-12-05.md	`aud` 是 `versekit-relay`	协议常量	说明已部署的机器令牌 audience。
 scripts/seed-plan.mjs	收敛 versekit / versekit-app 的组织与品牌（R8）	历史文档	脚本按标题匹配已建的历史 issue。
-packages/core/src/home-paths.mjs	"versekit"|"vk"	迁移代码	仍有旧数据的发布机继续使用原目录和套接字。
+packages/core/src/home-paths.mjs	"versekit"|"\.versekit"|"vk"	迁移代码	仍有旧数据的发布机继续使用原目录和套接字。
 deploy/hifabu/install-template.sh	# >>> versekit >>>|versekit\.fish	迁移代码	安装时识别已有 PATH 配置块和 fish 文件。
 packages/core/test/home-paths.test.mjs	"\.versekit-build\.json"|# (?:>>> versekit >>>|<<< versekit <<<)|"vk\.(db|log|sock)"	迁移代码	验证兼容旧的构建文件、PATH 和发布机路径。
 packages/cli/test/update.test.mjs	"\.versekit"|/state/versekit|"\.versekit-build\.json"	迁移代码	验证 0.4.45 升级失败回滚和成功升级都沿用原目录。

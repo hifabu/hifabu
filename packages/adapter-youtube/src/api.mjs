@@ -23,7 +23,7 @@ const REASON_HUMAN = {
   invalidDescription: "简介不合规（invalidDescription）：简介里不能有尖括号等字符，改后再发",
   invalidTags: "标签不合规（invalidTags）：改标签后再发",
   invalidCategoryId: "类目 id 不合规（invalidCategoryId）：改平台稿里的类目后再发",
-  invalidPublishAt: "预约发布时间不合规（invalidPublishAt）：改时间后再发",
+  invalidPublishAt: "定时发布的时间不合规（invalidPublishAt）：改时间后再发",
 };
 
 const QUOTA_REASONS = new Set(["quotaExceeded", "dailyLimitExceeded"]);

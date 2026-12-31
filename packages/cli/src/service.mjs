@@ -204,7 +204,7 @@ function serviceChildEnv(scope, prefix, meta) {
   const offlineFlag = offline ? "1" : "";
   return {
     ...scope.env,
-    PATH: join(prefix, "bin") + delimiter + (scope.env.PATH ?? ""),
+    PATH: join(prefix, "bin") + delimiter + (scope.env.PATH ?? scope.env.Path ?? ""),
     HIFABU_HOME: home, VK_HOME: home,
     HIFABU_PREFIX: prefix, VERSEKIT_PREFIX: prefix,
     HIFABU_SERVICE_LABEL: label, VERSEKIT_SERVICE_LABEL: label,

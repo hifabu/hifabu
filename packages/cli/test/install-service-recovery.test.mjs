@@ -81,10 +81,7 @@ function prepareNode(dir) {
   const dest = privateNode(dir);
   mkdirSync(dirname(dest), { recursive: true });
   if (!windows) symlinkSync(process.execPath, dest);
-  else {
-    try { linkSync(process.execPath, dest); }
-    catch { copyFileSync(process.execPath, dest); }
-  }
+  else copyFileSync(process.execPath, dest);
 }
 
 async function fixture(t) {
@@ -340,7 +337,8 @@ test("ACC-brand-24 更新器、安装脚本和助手同时强制结束后恢复�
     assert.equal(updater, update.child.pid);
     assert.equal(new Set([helper, shell, updater]).size, 3);
   } finally {
-    for (const pid of new Set([update.child.pid, shell, helper])) signalTestProcess(pid, "SIGKILL");
+    update.child.kill("SIGKILL");
+    for (const pid of new Set([shell, helper])) signalTestProcess(pid, "SIGKILL");
   }
   assert.equal((await update.done).signal, "SIGKILL");
   assert.ok(existsSync(f.recovery));

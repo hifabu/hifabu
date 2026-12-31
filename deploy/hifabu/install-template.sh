@@ -38,7 +38,7 @@ main() {
   fi
   STEP="准备"
   TMP="$(mktemp -d "${TMPDIR:-/tmp}/hifabu-install.XXXXXX")"
-  HAD_APP=0 DONE=0 HELPER_STARTED=0 FAIL_REASON=""
+  HAD_APP=0 DONE=0 HELPER_STARTED=0 HELPER_PID="" FAIL_REASON=""
   META=""
 
   # ------------------------------------------------------------ 输出与失败处理
@@ -71,7 +71,7 @@ main() {
     exit "$code"
   }
   trap cleanup EXIT
-  trap 'exit 130' INT TERM
+  trap 'if [ -n "$HELPER_PID" ]; then kill "$HELPER_PID" 2>/dev/null || true; wait "$HELPER_PID" || true; fi; exit 130' INT TERM
 
   # ------------------------------------------------------------ 平台
   STEP="检查系统"
@@ -352,7 +352,7 @@ EOF
     index=$((index + 1))
   done
   HELPER_STARTED=1
-  if ! "$STAGED_NODE" --no-warnings --input-type=module -e '
+  "$STAGED_NODE" --no-warnings --input-type=module -e '
     import { pathToFileURL } from "node:url";
     const [module, shellPid, app, node, result, ...pairs] = process.argv.slice(1);
     const bin = {};
@@ -364,9 +364,13 @@ EOF
       console.error("原因：" + error.message);
       process.exitCode = 1;
     }
-  ' "$TMP/app-x/packages/cli/src/service.mjs" "$$" "$TMP/app-x" "$NODE_STAGE" "$TMP/install-result" "${BIN_ARGS[@]}"; then
+  ' "$TMP/app-x/packages/cli/src/service.mjs" "$$" "$TMP/app-x" "$NODE_STAGE" "$TMP/install-result" "${BIN_ARGS[@]}" &
+  HELPER_PID=$!
+  if ! wait "$HELPER_PID"; then
+    HELPER_PID=""
     die "安装程序或后台服务失败，见上方原因" "检查安装与服务日志后重新运行"
   fi
+  HELPER_PID=""
   local PORT OLD_VERSION OLD_COMMIT OLD_RELEASE
   perl -MJSON::PP -e '
     my $r = decode_json(do { local $/; <STDIN> });

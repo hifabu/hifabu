@@ -87,7 +87,8 @@ async function withChange(env, operation, options = {}) {
   }
   const log = options.log ?? ((message) => process.stderr.write(message + "\n"));
   const lease = await acquireHomeChange(env, { log, check: options.checkParent });
-  const scope = { ...lease, env: homeChangeEnv(lease.change, env), log, checkParent: options.checkParent, handoff: options.handoff };
+  const scope = { ...lease, env: homeChangeEnv(lease.change, env), log, checkParent: options.checkParent, handoff: options.handoff,
+    logRestored: options.logRestored ?? log };
   try {
     return await changeScope.run(scope, async () => {
       guardChange();
@@ -369,13 +370,13 @@ export async function installPrepared({ shellPid, app, node, bin, result }) {
       const output = await invokeInstallCli(scope, prefix, record.next, "service", "install", "--port", String(port), "--human");
       console.log(output.trimEnd());
       console.log(process.platform === "win32" ? "› 正在等待控制台（最多 30 秒）" : "▸ 等控制台起来……");
-      if (scope.inherited || legacyPrevious) {
+      if (handoff) {
         if (!(await waitUp(port, 30000))) throw installError(`控制台 http://127.0.0.1:${port}/today 没有返回 200`);
-      } else if (!(await waitHealthy(port, healthTimeoutMs(scope.env)))) {
-        throw installError(`后台服务没有通过自检（${HEALTH_PATH} 或 /today）`);
+      } else if (!(await waitHealthy(port, Math.min(30000, healthTimeoutMs(scope.env))))) {
+        throw installError(`后台服务没通过自检（${HEALTH_PATH} 或 /today）`);
       }
       guardChange();
-      if (!scope.inherited) commitInstallation(scope, record);
+      if (!handoff) commitInstallation(scope, record);
       if (old.fromInstall && !oldRelease && node) {
         try { recordReleaseTransition(); } catch (err) { log(`记录正式版本切换失败：${err.message}`); }
       }
@@ -392,7 +393,8 @@ export async function installPrepared({ shellPid, app, node, bin, result }) {
       }
       throw err;
     }
-  }, { checkParent, handoff, reinstall: true, log });
+  }, { checkParent, handoff, reinstall: true, log,
+    logRestored: process.platform === "win32" ? (message) => console.log(`› ${message}`) : log });
 }
 
 function fileDigest(path) {
@@ -411,7 +413,7 @@ function buildRelease(prefix) {
   return null;
 }
 
-export function emitInstallFailure(reason) {
+function emitInstallFailure(reason) {
   guardChange();
   emit({ type: "update.failed", severity: "warn", payload: {
     error_code: "install_update_failed", reason, message: "安装升级失败：" + reason,
@@ -509,8 +511,7 @@ async function recoverInstallation(scope, reinstall = false) {
     if (previous.running && record.previousProgram !== false && !await waitHealthy(previous.port, healthTimeoutMs(scope.env))) {
       throw installError(`旧服务 ${previous.label} 未能恢复，备份保留在 ${record.stage}`);
     }
-    if (process.platform === "win32") console.log("› 已恢复升级前的后台服务");
-    else scope.log("已恢复升级前的后台服务");
+    scope.logRestored("已恢复升级前的后台服务");
   }
   clearRecovery(scope, record);
   return true;
@@ -684,6 +685,7 @@ export function probe(port, path = "/today", timeoutMs = 1500) {
 async function waitUp(port, timeoutMs) {
   const end = Date.now() + timeoutMs;
   while (Date.now() < end) {
+    guardChange();
     if ((await probe(port)) === 200) return true;
     await sleep(300);
   }
@@ -693,6 +695,7 @@ async function waitUp(port, timeoutMs) {
 async function waitDown(port, timeoutMs = 8000) {
   const end = Date.now() + timeoutMs;
   while (Date.now() < end) {
+    guardChange();
     if ((await probe(port, "/today", 500)) === null) return true;
     await sleep(200);
   }
@@ -1691,6 +1694,7 @@ async function finishPreparedUpdate(scope, install, options) {
 async function waitHealthy(port, timeoutMs) {
   const end = Date.now() + timeoutMs;
   while (Date.now() < end) {
+    guardChange();
     if ((await probe(port, HEALTH_PATH)) === 200 && (await probe(port, "/today")) === 200) return true;
     await sleep(500);
   }

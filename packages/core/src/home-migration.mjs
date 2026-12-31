@@ -11,7 +11,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import * as sqlite from "node:sqlite";
 import { relayAccountId } from "../../cloud/src/relay-control.mjs";
 import { retryFileSync } from "./atomic-file.mjs";
-import { homePathLayouts } from "./home-paths.mjs";
+import { homePathLayouts, migrationState, ownsMigrationLock, tryExclusiveHomeUse, tryMigrationLock, waitForExclusiveHomeUse } from "./home-paths.mjs";
 import { migrateDatabasePaths, migrateJsonPaths } from "./path-migration.mjs";
 
 const { backup, DatabaseSync } = sqlite;
@@ -49,10 +49,12 @@ const messages = {
   cleanup: "新服务已开放，旧文件或自动恢复入口还有待清理",
   stopNew: "还不能确认新服务已退出，旧服务暂未恢复",
   restoreFiles: "没能安全恢复文件，现场已保留",
-  restoreSystem: "没能恢复旧服务、命令路径或自动恢复入口",
+  restoreSettings: "没能恢复飞书配置或命令路径",
+  restoreService: "没能恢复旧服务或清理自动恢复入口",
   interrupted: "上次迁移中断",
   busy: "另一项迁移正在运行",
-  journal: "没能读取或保存迁移记录",
+  inUse: "有程序正在使用，稍后再整理",
+  journal: "迁移记录读不出来",
 };
 
 class MigrationProblem extends Error {}
@@ -142,29 +144,26 @@ function makeDirectory(dir, permissions = 0o700) {
   sync(dirname(dir), true);
 }
 
-function writeRecord(file, value, beforeRename) {
+function writeRecord(file, value, beforeRename, afterRename) {
   const staged = file + ".next";
   remove(staged);
   writeFileSync(staged, JSON.stringify(value) + "\n", { flag: "wx", mode: 0o600, flush: true });
   if (!beforeRename) return rename(staged, file);
-  return Promise.resolve(beforeRename()).then(() => rename(staged, file));
+  return Promise.resolve(beforeRename()).then(async () => {
+    retryFileSync(() => renameSync(staged, file));
+    await afterRename?.();
+    sync(dirname(file), true);
+  });
 }
 
-function readRecord(file) {
-  const info = missing(file);
-  if (!info) return null;
-  if (!info.isFile() || info.nlink !== 1n) problem(messages.journal);
-  return JSON.parse(readFileSync(file, "utf8"));
-}
-
-function lockDirectory(dir) {
+function prepareLockDirectory(dir) {
   if (!missing(dir)) {
     mkdirSync(dir, { mode: 0o700, recursive: true });
-    sync(dirname(dir), true);
   }
   const info = missing(dir);
   if (!info?.isDirectory() || (process.getuid && info.uid !== BigInt(process.getuid()))) problem(messages.journal);
   chmodSync(dir, 0o700);
+  sync(dirname(dir), true);
   if (process.platform === "win32") {
     // Node's POSIX mode flags do not set a Windows DACL. Use the same
     // current-user-only ACL as the service's private task directory.
@@ -181,21 +180,6 @@ function lockDirectory(dir) {
     execFileSync(powershell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
       env: { ...process.env, HIFABU_MIGRATION_DIRECTORY: dir }, stdio: "ignore", windowsHide: true,
     });
-  }
-  const filename = join(dir, "migration.lock");
-  const lockInfo = missing(filename);
-  if (lockInfo && (!lockInfo.isFile() || lockInfo.nlink !== 1n)) problem(messages.journal);
-  const fd = openSync(filename, "a", 0o600);
-  closeSync(fd);
-  chmodSync(filename, 0o600);
-  const db = new DatabaseSync(filename);
-  try {
-    db.exec("BEGIN IMMEDIATE");
-    return () => db.close();
-  } catch (error) {
-    db.close();
-    if ((error.errcode & 0xff) === 5) return null;
-    throw error;
   }
 }
 
@@ -571,9 +555,9 @@ function verifyProfile(value) {
   return value;
 }
 
-async function converge(action, desired, step, { recovering = false, always = false, halfway } = {}) {
+async function converge(action, desired, step, { recovering = false, always = false, halfway, context } = {}) {
   let before;
-  try { before = await action.read(); } catch (error) {
+  try { before = await action.read(context); } catch (error) {
     if (!recovering) throw error;
   }
   if (before === desired && !always) {
@@ -581,10 +565,10 @@ async function converge(action, desired, step, { recovering = false, always = fa
     return;
   }
   let failed = false;
-  try { failed = await action.set(desired) === false; } catch { failed = true; }
+  try { failed = await action.set(desired, context) === false; } catch { failed = true; }
   await halfway?.();
   // Even a rejected call can have completed the requested transition.
-  const after = await action.read();
+  const after = await action.read(context);
   if (after !== desired || (failed && !recovering)) problem(messages[step]);
 }
 
@@ -607,27 +591,36 @@ const defaultFilesystem = {
  * Use "installed"/"absent" for recovery, "running"/"stopped" for legacyService,
  * "stopped" for browsers, "closed" for database, "legacy"/"current"/"unchanged"
  * for profile, "legacy"/"current"/"both"/"absent" for path, "passed" for
- * selfCheck, and "stopped"/"self-check"/"business" for currentService.
+ * selfCheck, and "stopped"/"self-check"/"registered"/"business" for currentService.
  * Unknown states must never be reported as a confirmed state. The database
- * probe includes every old connection. Entrypoints must honor this lock while
+ * probe includes every old connection. Entrypoints must honor the use lock while
  * these probes and the migration are running. The self-check service keeps
  * migrated persistent data read-only. Setting "stopped" also removes any
  * registrations and runtime artifacts created by the new service attempt.
+ * "registered" confirms the self-check is gone and the business service is
+ * registered without starting it. "business" confirms the service is ready.
+ * Profile and PATH actions report a restored setting after persisting it.
+ * Actions receive { migrationId }; a recovery caller can supply its change lock.
  *
  * checkpoint({ step, phase }) and filesystem probes are injectable for tests.
  * One invocation either recovers an existing attempt or starts a new one.
  */
 export async function migrateHome({
   legacy: legacyLayout, current: currentLayout, programs, programFiles = [],
-  actions, checkpoint = () => {}, filesystem = defaultFilesystem,
+  actions, checkpoint = () => {}, filesystem = defaultFilesystem, changeLock = null,
 }) {
-  let release;
+  let change, releaseUse;
+  const releaseExclusive = () => {
+    releaseUse?.();
+    releaseUse = null;
+  };
   try {
     return await run();
   } catch (error) {
     return outcome("needs_attention", reasonFor(error, "journal"));
   } finally {
-    release?.();
+    releaseExclusive();
+    if (!changeLock) change?.release();
   }
 
   async function run() {
@@ -652,19 +645,23 @@ export async function migrateHome({
       if (reason) return outcome("not_applicable", reason);
     }
 
-    release = lockDirectory(recoveryDir);
-    if (!release) return outcome("needs_attention", messages.busy);
+    if (changeLock) {
+      if (!ownsMigrationLock(changeLock) || physicalName(changeLock.directory) !== recoveryDir) problem(messages.journal);
+      change = changeLock;
+    } else {
+      prepareLockDirectory(recoveryDir);
+      change = tryMigrationLock(recoveryDir);
+    }
+    if (!change) return outcome("needs_attention", messages.busy);
+    await checkpoint({ step: "migrationLock", phase: "acquired" });
 
-    let journal = readRecord(journalFile);
-    const marker = readRecord(markerFile);
+    let { journal, marker } = migrationState(recoveryDir);
     for (const record of [journal, marker].filter(Boolean)) {
       if (record.version !== 1 || JSON.stringify(record.location) !== JSON.stringify(location)) {
         return outcome("needs_attention", "这次提供的目录与已有迁移记录不一致");
       }
     }
     if (marker && !journal) return outcome("complete", null, marker.result);
-    if (journal && !/^[a-f\d-]{36}$/i.test(journal.id)) problem(messages.journal);
-    if (marker && marker.id !== journal.id) problem(messages.journal);
 
     const existing = !!journal;
     if (!journal) {
@@ -717,7 +714,8 @@ export async function migrateHome({
       rename(staged, dest);
     }
 
-    const system = (key, state, stepName, options) => converge(actions[key], state, stepName, options);
+    const context = { migrationId: journal.id };
+    const system = (key, state, stepName, options) => converge(actions[key], state, stepName, { ...options, context });
     const checkDatabaseClosed = async () => {
       if (await actions.database.read() !== "closed") problem(messages.quiesce);
     };
@@ -732,17 +730,25 @@ export async function migrateHome({
       problem("同一项状态文件在新旧两边都存在、都找不到，或已经被替换，现场已保留");
     }
 
-    async function rollback(errorReason) {
+    async function clearJournal() {
+      remove(journalFile);
+      await point("migrationLock", "journal-removed");
+    }
+
+    async function rollback(errorReason, { deferred = false } = {}) {
       try {
         journal.rollbackReason ??= errorReason;
         save();
-        if (started("selfCheck")) {
+        if (journal.steps.restoreSettings !== "done" && started("copy")) {
+          releaseUse ??= await waitForExclusiveHomeUse(change);
+        }
+        if (journal.steps.restoreSettings !== "done" && started("selfCheck")) {
           await step("stopNew", async (halfway) => {
             await system("currentService", "stopped", "stopNew", { recovering: true, always: true });
             await halfway();
           }, { repeat: true });
         }
-        await step("restoreFiles", async (halfway) => {
+        if (journal.steps.restoreSettings !== "done" && started("copy")) await step("restoreFiles", async (halfway) => {
           // Check the entire move plan before making any restorative changes.
           // A move can have happened without its result reaching the journal.
           const moves = journal.moves.map((move) => moveLocation(move, true));
@@ -797,22 +803,26 @@ export async function migrateHome({
           remove(workspace, true);
           remove(markerFile + ".next");
         });
-        // A reboot can stop a service that a previous rollback restored.
-        await step("restoreSystem", async (halfway) => {
+        await step("restoreSettings", async (halfway) => {
           if (started("profile") && journal.oldProfile === "legacy") {
-            await system("profile", "legacy", "restoreSystem", { recovering: true });
+            await system("profile", "legacy", "restoreSettings", { recovering: true });
           }
           if (started("selfCheck") && journal.oldPath) {
-            await system("path", journal.oldPath, "restoreSystem", { recovering: true });
+            await system("path", journal.oldPath, "restoreSettings", { recovering: true });
           }
           await halfway();
+        });
+        releaseExclusive();
+        // A reboot can stop a service that a previous rollback restored.
+        await step("restoreService", async (halfway) => {
           if (started("quiesce") && journal.oldService) {
-            await system("legacyService", journal.oldService, "restoreSystem", { recovering: true });
+            await system("legacyService", journal.oldService, "restoreService", { recovering: true });
           }
-          if (started("recovery")) await system("recovery", "absent", "restoreSystem", { recovering: true });
+          await halfway();
+          if (started("recovery")) await system("recovery", "absent", "restoreService", { recovering: true });
         }, { repeat: true });
-        remove(journalFile);
-        return outcome("rolled_back", journal.rollbackReason);
+        await clearJournal();
+        return outcome("rolled_back", journal.rollbackReason, deferred ? { deferred: true } : {});
       } catch (error) {
         return outcome("needs_attention", reasonFor(error, active));
       }
@@ -820,6 +830,21 @@ export async function migrateHome({
 
     async function finish(result) {
       try {
+        if (journal.steps.usable !== "done") {
+          releaseUse ??= await waitForExclusiveHomeUse(change);
+          await step("usable", async () => {
+            sync(recoveryDir, true);
+            await point("usable", "marker-synced");
+            const service = await actions.currentService.read(context);
+            if (service !== "registered") {
+              await system("currentService", "stopped", "stopNew", { recovering: true });
+              await point("usable", "self-check-stopped");
+              await system("currentService", "registered", "open", { recovering: true });
+            }
+            await point("usable", "registered");
+          });
+        }
+        releaseExclusive();
         await step("open", async (halfway) => {
           if (await actions.legacyService.read() !== "stopped") problem("旧服务还在运行，新服务暂未开放");
           // After a reboot even a previously opened service may be down.
@@ -842,7 +867,7 @@ export async function migrateHome({
           remove(workspace, true);
           await system("recovery", "absent", "cleanup", { recovering: true });
         });
-        remove(journalFile);
+        await clearJournal();
         return outcome("complete", null, result);
       } catch {
         return outcome("complete", messages.cleanup, { ...result, cleanupPending: true });
@@ -860,7 +885,7 @@ export async function migrateHome({
         inapplicable ??= checkSpace(legacy, current, recoveryDir, filesystem);
       });
       if (inapplicable) {
-        remove(journalFile);
+        await clearJournal();
         return outcome("not_applicable", inapplicable);
       }
 
@@ -877,10 +902,17 @@ export async function migrateHome({
         await system("legacyService", "stopped", "quiesce");
         await halfway();
         await system("browsers", "stopped", "quiesce");
-        await checkDatabaseClosed();
-        Object.assign(journal, statePlan(legacy, current));
-        save();
       });
+
+      releaseUse = tryExclusiveHomeUse(change);
+      if (!releaseUse) return rollback(messages.inUse, { deferred: true });
+      active = "quiesce";
+      if (await actions.legacyService.read() !== "stopped" || await actions.browsers.read() !== "stopped") {
+        problem(messages.quiesce);
+      }
+      await checkDatabaseClosed();
+      Object.assign(journal, statePlan(legacy, current));
+      save();
 
       const { mappings, translateLink } = mappedPaths(legacy, current,
         { legacy: old.absolute, current: next.absolute }, journal.moves);
@@ -1039,17 +1071,15 @@ export async function migrateHome({
         profile: journal.profile,
       };
       await step("commit", async (halfway) => {
-        await writeRecord(markerFile, { version: 1, id: journal.id, location, result }, halfway);
+        await writeRecord(markerFile, { version: 1, id: journal.id, location, result }, halfway,
+          () => point("commit", "visible"));
       });
       return finish(result);
     } catch (error) {
       // This is also the recovery decision after interruption. A visible
       // marker may have been renamed even if syncing its directory failed.
-      const committed = readRecord(markerFile);
-      if (committed) {
-        sync(recoveryDir, true);
-        return finish(committed.result);
-      }
+      const { marker: committed } = migrationState(recoveryDir);
+      if (committed) return finish(committed.result);
       return rollback(reasonFor(error, active));
     }
   }

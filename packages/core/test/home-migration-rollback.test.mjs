@@ -10,7 +10,7 @@ import {
 
 test("回退的三个步骤在四个边界断电后都能从重启恢复", { concurrency: 2 }, async (t) => {
   const cases = [];
-  for (const step of ["stopNew", "restoreFiles", "restoreSystem"]) {
+  for (const step of ["stopNew", "restoreFiles", "restoreSettings"]) {
     for (const phase of phases) {
       cases.push(t.test(`${step} ${phase}`, async (t) => {
         const f = fixture(t);
@@ -40,7 +40,7 @@ test("迁移前已经停止的旧服务在回退后保持停止", async (t) => {
 });
 
 test("退回还原文件或系统动作期间也能再次断电", async (t) => {
-  for (const step of ["restoreFiles", "restoreSystem"]) {
+  for (const step of ["restoreFiles", "restoreSettings", "restoreService"]) {
     await t.test(step, async (t) => {
       const f = fixture(t);
       const before = f.snapshots();
@@ -55,7 +55,7 @@ test("系统退回已记为完成后再次断电，重跑会恢复旧服务", as
   const f = fixture(t);
   const before = f.snapshots();
   await crash(t, f.root, "selfCheck", "recorded");
-  await crash(t, f.root, "restoreSystem", "recorded");
+  await crash(t, f.root, "restoreService", "recorded");
 
   const stateFile = systemFile(f.root);
   const state = json(stateFile);

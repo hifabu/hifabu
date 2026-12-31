@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { homePathLayouts } from "../../src/home-paths.mjs";
+import { acquireHomeUseSync, homePathLayouts, homePaths, homeUseIsExclusive } from "../../src/home-paths.mjs";
 import { migrateHome } from "../../src/home-migration.mjs";
 
 const put = (file, data, mode = 0o600) => {
@@ -36,11 +36,36 @@ function dbQuery(file, sql) {
 }
 
 function actionsFor(root, flags = {}) {
+  function assertServiceCanUse(layout) {
+    const env = { HIFABU_HOME: root };
+    const { release } = acquireHomeUseSync(env);
+    try {
+      assert.equal(homePaths(env).db, homePathLayouts(root)[layout].db);
+    } finally {
+      release();
+    }
+  }
+
   function set(name, state) {
     const system = json(systemFile(root));
-    if (name === "legacyService" && state === "running") assert.equal(system.currentService, "stopped");
+    if (name === "legacyService" && state === "running") {
+      assert.equal(system.currentService, "stopped");
+      assert.equal(homeUseIsExclusive(recoveryDir(root)), false, "旧服务启动前须先释放使用锁");
+      assertServiceCanUse("legacy");
+    }
     if (name === "currentService" && state !== "stopped") assert.equal(system.legacyService, "stopped");
-    if (name === "currentService" && state === "business") assert.ok(existsSync(marker(root)));
+    if (name === "currentService" && ["self-check", "registered"].includes(state)) {
+      assert.equal(homeUseIsExclusive(recoveryDir(root)), true);
+    }
+    if (name === "currentService" && state === "registered") {
+      assert.equal(system.currentService, "stopped");
+      assert.ok(existsSync(marker(root)));
+    }
+    if (name === "currentService" && state === "business") {
+      assert.ok(existsSync(marker(root)));
+      assert.equal(homeUseIsExclusive(recoveryDir(root)), false, "正式服务启动前须先释放使用锁");
+      assertServiceCanUse("current");
+    }
     if (name === "profile" && state === "current" && flags.profileUnavailable) throw new Error("name is occupied");
     if (name === "currentService" && state === "stopped" && flags.unknownStop) return false;
     if (name === "selfCheck" && flags.selfCheckFailure) return false;

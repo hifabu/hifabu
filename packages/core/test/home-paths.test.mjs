@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, wri
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { buildPaths, homePaths, programPaths } from "../src/home-paths.mjs";
+import { acquireHomeUseSync, buildPaths, homePaths, programPaths } from "../src/home-paths.mjs";
 import { stripRcBlock } from "../../cli/src/service.mjs";
 
 function home(t) {
@@ -102,13 +102,24 @@ test("ACC-brand-12 maker 目录不算发布机数据，有实际冲突时继续�
   }
 });
 
-test("ACC-brand-12 同一进程使用同一套路径，其他 HIFABU_HOME 独立选择", (t) => {
+test("ACC-brand-23 路径只在持锁期间缓存，其他 HIFABU_HOME 独立选择", (t) => {
   const original = home(t);
   const alternate = home(t);
   const first = homePaths({ HIFABU_HOME: original });
-  touch(join(original, ".local", "state", "versekit", "vk.db"));
+  const legacy = join(original, ".local", "state", "versekit", "vk.db");
+  touch(legacy);
   touch(join(alternate, ".local", "state", "versekit", "vk.db"));
-  assert.equal(homePaths({ HIFABU_HOME: original }), first);
+  const env = { HIFABU_HOME: original };
+  assert.equal(homePaths(env).db, legacy);
+  const { release } = acquireHomeUseSync(env);
+  try {
+    const cached = homePaths(env);
+    rmSync(legacy);
+    assert.equal(homePaths(env), cached);
+  } finally {
+    release();
+  }
+  assert.deepEqual(homePaths(env), first);
   assert.equal(homePaths({ HIFABU_HOME: alternate, VK_HOME: original }).db,
     join(alternate, ".local", "state", "versekit", "vk.db"));
 });

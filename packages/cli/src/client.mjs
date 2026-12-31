@@ -7,7 +7,9 @@
 import { request } from "node:http";
 import { spawn } from "node:child_process";
 import { openSync, closeSync } from "node:fs";
+import { join } from "node:path";
 import { paths, isInitialised } from "../../core/src/index.mjs";
+import { acquireHomeUse } from "../../core/src/home-paths.mjs";
 import { findCommand } from "../../core/src/commands.mjs";
 import { DOCTOR_ADDRESSES_IPC, DOCTOR_NETWORK_IPC, DAEMON_START_TIMEOUT_MS, daemonSocketAddress, daemonStartingPid, probeDaemonSocket, readDaemonReady, reserveDaemonStart, tryDaemonLock } from "../../core/src/daemon.mjs";
 import { SYSTEM_READ_TIMEOUT_MS } from "../../core/src/system-proxy.mjs";
@@ -15,6 +17,14 @@ import { ROUTES } from "../../core/src/routes.mjs";
 import { cliEntry } from "./entry.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export function migratedCli(marker) {
+  const prefix = marker.location[5];
+  return {
+    entry: cliEntry(join(prefix, "app")),
+    node: process.platform === "win32" ? join(prefix, "node", "node.exe") : join(prefix, "node", "bin", "node"),
+  };
+}
 
 /** Fills `/api/publishes/:publishId/retry` from the args, and returns what is left for body/query. */
 function buildPath(command, args) {
@@ -90,20 +100,30 @@ export async function call(commandName, args = {}, { timeout } = {}) {
     body = rest;
   }
   const timeoutMessage = commandName === "account.login.status" ? "登录状态还没查完，稍后再查一次" : undefined;
-  return rawCall({ path: target, method: route.method, body, socketPath: daemonSocketAddress(), timeout, timeoutMessage });
+  const { release } = await acquireHomeUse();
+  try {
+    return await rawCall({ path: target, method: route.method, body, socketPath: daemonSocketAddress(), timeout, timeoutMessage });
+  } finally {
+    release();
+  }
 }
 
 /** Doctor works with the daemon down and must never start it as a side effect. */
 export async function callNetworkDoctor({ human = false } = {}) {
-  const socketPath = daemonSocketAddress();
-  const signal = AbortSignal.timeout(SYSTEM_READ_TIMEOUT_MS + 2500);
-  const read = (path) => rawCall({ path, method: "GET", socketPath, signal }).catch(() => null);
-  if (human) {
-    const details = await read(DOCTOR_ADDRESSES_IPC);
-    if (details?.network) return details;
+  const { release } = await acquireHomeUse();
+  try {
+    const socketPath = daemonSocketAddress();
+    const signal = AbortSignal.timeout(SYSTEM_READ_TIMEOUT_MS + 2500);
+    const read = (path) => rawCall({ path, method: "GET", socketPath, signal }).catch(() => null);
+    if (human) {
+      const details = await read(DOCTOR_ADDRESSES_IPC);
+      if (details?.network) return details;
+    }
+    const publicReport = await read(DOCTOR_NETWORK_IPC);
+    return { network: publicReport?.network ?? null };
+  } finally {
+    release();
   }
-  const publicReport = await read(DOCTOR_NETWORK_IPC);
-  return { network: publicReport?.network ?? null };
 }
 
 /**
@@ -111,6 +131,15 @@ export async function callNetworkDoctor({ human = false } = {}) {
  * instead of hanging; throws only when the daemon genuinely could not come up.
  */
 export async function ensureDaemon({ timeoutMs = DAEMON_START_TIMEOUT_MS, port = null, lan = false, log = () => {} } = {}) {
+  const { release, marker } = await acquireHomeUse(process.env, { program: true });
+  try {
+    return await ensureDaemonLocked({ timeoutMs, port, lan, log, marker });
+  } finally {
+    release();
+  }
+}
+
+async function ensureDaemonLocked({ timeoutMs, port, lan, log, marker }) {
   if (!isInitialised()) throw new Error("还没有初始化：先运行 hifabu init");
   const socketPath = paths().socket;
   const end = Date.now() + timeoutMs;
@@ -128,10 +157,11 @@ export async function ensureDaemon({ timeoutMs = DAEMON_START_TIMEOUT_MS, port =
           // already have reserved this home without a listening socket.
           if (!daemonStartingPid(socketPath) && await probeDaemonSocket(socketPath) === "absent") {
             log("守护进程没在跑，正在拉起…");
-            const args = [cliEntry(), "serve", ...(port != null ? ["--port", String(port)] : []), ...(lan ? ["--lan"] : [])];
+            const { entry, node } = marker ? migratedCli(marker) : { entry: cliEntry(), node: process.execPath };
+            const args = [entry, "serve", ...(port != null ? ["--port", String(port)] : []), ...(lan ? ["--lan"] : [])];
             const fd = openSync(paths().log, "a", 0o600);
             try {
-              const child = spawn(process.execPath, args, { detached: true, windowsHide: true, stdio: ["ignore", fd, fd], env: process.env });
+              const child = spawn(node, args, { detached: true, windowsHide: true, stdio: ["ignore", fd, fd], env: process.env });
               child.once("error", (err) => { spawnError = err; });
               if (child.pid) reserveDaemonStart(socketPath, child.pid);
               child.unref();

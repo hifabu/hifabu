@@ -9,7 +9,7 @@ import { atomicWrite, atomicWriteSync, readStateFileSync } from "./atomic-file.m
 // The HTTP layer is deliberately thin: route → validate args → call a handler → audit. Anything
 // that looks like business logic belongs in handlers.mjs, not here.
 
-import { daemonReadyPath, programPaths } from "./home-paths.mjs";
+import { acquireHomeUse, daemonReadyPath, homePathLayouts, homeUseIsExclusive, migrationState, programPaths } from "./home-paths.mjs";
 import { readEnv } from "./env.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
@@ -17,8 +17,9 @@ import { promisify } from "node:util";
 import { createServer } from "node:http";
 import { createConnection } from "node:net";
 import { DatabaseSync } from "node:sqlite";
-import { closeSync, createReadStream, createWriteStream, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import { closeSync, constants, createReadStream, createWriteStream, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
+import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { paths, newId, open } from "./index.mjs";
 import { matchRoute, ROUTES } from "./routes.mjs";
@@ -43,6 +44,7 @@ const MAX_ASSET = 4 * 1024 * 1024 * 1024; // 4GB：单条视频的上限，超�
 export const DAEMON_START_TIMEOUT_MS = 6000;
 export const DOCTOR_NETWORK_IPC = "/internal/doctor/network";
 export const DOCTOR_ADDRESSES_IPC = "/internal/doctor/addresses";
+export const SELF_CHECK_IPC = "/internal/migration/self-check";
 
 const WEB_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "web", "public");
 const MIME = {
@@ -821,7 +823,7 @@ function hasPid(pid) {
 
 export function readDaemonReady(socketPath = paths().socket) {
   const info = readDaemonFile(daemonReadyPath(socketPath));
-  return info?.socket === socketPath && hasPid(info.pid) ? info : null;
+  return info?.socket === socketPath && info.mode !== "self-check" && hasPid(info.pid) ? info : null;
 }
 
 export function daemonStartingPid(socketPath) {
@@ -862,30 +864,39 @@ export function probeDaemonSocket(socketPath, timeout = 400) {
   });
 }
 
-async function claimDaemon(socketPath) {
+async function claimDaemon(socketPath, reuseRunning) {
   // A CLI may still be writing the reservation for the child it just spawned.
   const deadline = Date.now() + DAEMON_START_TIMEOUT_MS;
-  let unlock;
-  while (!(unlock = tryDaemonLock(socketPath))) {
-    if (readDaemonReady(socketPath) || Date.now() >= deadline) throw new Error("守护进程已经在启动或运行");
+  const busy = () => new Error("守护进程已经在启动或运行");
+  do {
+    const ready = readDaemonReady(socketPath);
+    if (ready && await probeDaemonSocket(socketPath) === "listening") {
+      if (reuseRunning) return { ready };
+      throw busy();
+    }
+    const unlock = tryDaemonLock(socketPath);
+    if (unlock) {
+      let claimed = false;
+      try {
+        const starter = daemonStartingPid(socketPath);
+        if (!(starter && starter !== process.pid) && await probeDaemonSocket(socketPath) === "absent") {
+          removeDaemonFile(daemonReadyPath(socketPath));
+          if (existsSync(socketPath)) {
+            if (!lstatSync(socketPath).isSocket()) throw new Error(`守护进程的 socket 路径被其他文件占用：${socketPath}`);
+            removeDaemonFile(socketPath);
+          }
+          removeDaemonFile(`${socketPath}.pid`);
+          claimed = true;
+          return { unlock };
+        }
+        if (!reuseRunning || !starter) throw busy();
+      } finally {
+        if (!claimed) unlock();
+      }
+    }
     await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-  try {
-    const starter = daemonStartingPid(socketPath);
-    if ((starter && starter !== process.pid) || await probeDaemonSocket(socketPath) !== "absent") {
-      throw new Error("守护进程已经在启动或运行");
-    }
-    removeDaemonFile(daemonReadyPath(socketPath));
-    if (existsSync(socketPath)) {
-      if (!lstatSync(socketPath).isSocket()) throw new Error(`守护进程的 socket 路径被其他文件占用：${socketPath}`);
-      removeDaemonFile(socketPath);
-    }
-    removeDaemonFile(`${socketPath}.pid`);
-    return unlock;
-  } catch (err) {
-    unlock();
-    throw err;
-  }
+  } while (reuseRunning || Date.now() < deadline);
+  throw busy();
 }
 
 /**
@@ -964,16 +975,136 @@ export function startRelayPuller({ pull, configured = (r) => r.url && r.pull_tok
  * Starts the daemon. Both listeners share one dispatcher, so the unix socket and 127.0.0.1 cannot
  * drift apart. `port: 0` is for tests; the real port comes from config.
  */
-export async function startDaemon({ socketPath = paths().socket, ...options } = {}) {
-  const release = await claimDaemon(socketPath);
+export async function startDaemon({ socketPath, reuseRunning = false, prepare, ...options } = {}) {
+  const { release } = await acquireHomeUse(process.env, { program: true });
+  let unlock;
   try {
-    const daemon = await runDaemon({ ...options, socketPath });
+    socketPath ??= paths().socket;
+    const claim = await claimDaemon(socketPath, reuseRunning);
+    if (claim.ready) {
+      release();
+      return { reused: true, port: claim.ready.port, socketPath: daemonSocketAddress(socketPath) };
+    }
+    unlock = claim.unlock;
+    const daemon = await runDaemon({ ...options, ...await prepare?.(), socketPath });
     const close = daemon.close;
     let closing;
-    daemon.close = () => closing ??= close().finally(release);
+    daemon.close = () => closing ??= close().finally(() => {
+      unlock();
+      release();
+    });
     return daemon;
   } catch (err) {
+    unlock?.();
     release();
+    throw err;
+  }
+}
+
+const browserPlatforms = new Set(["douyin", "shipinhao", "tiktok", "xiaohongshu"]);
+const loginStates = ["ok", "expiring", "expired", "banned", "manual", "unknown"];
+
+function selfCheckSummary(db, layout) {
+  // Previous databases can be inspected without running a schema migration.
+  const columns = new Set(db.prepare("PRAGMA table_info(account)").all().map(({ name }) => name));
+  const optional = (column, fallback) => columns.has(column) ? column : `${fallback} AS ${column}`;
+  const accounts = db.prepare(`SELECT id, platform, state, credential_ref,
+    ${optional("last_ok_at", "NULL")}, ${optional("is_manual", "0")}, ${optional("removed_at", "NULL")} FROM account`).all();
+  const probe = Buffer.alloc(1);
+  const readable = (ref) => {
+    let fd;
+    try {
+      if (!statSync(ref).isFile()) return false;
+      fd = openSync(ref, constants.O_RDONLY | constants.O_NONBLOCK);
+      if (!fstatSync(fd).isFile()) return false;
+      readSync(fd, probe, 0, probe.length, 0);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  };
+  const present = (id) => {
+    if (typeof id !== "string" || id === "." || id === ".." || /[/\\\0]/.test(id)) return false;
+    try {
+      return statSync(join(layout.browserProfile, id)).isDirectory();
+    } catch {
+      return false;
+    }
+  };
+  const login = Object.fromEntries(loginStates.map((state) => [state, 0]));
+  for (const { state } of accounts) login[loginStates.includes(state) ? state : "unknown"]++;
+  return {
+    accounts: accounts.length,
+    works: db.prepare("SELECT count(*) AS n FROM work").get().n,
+    pending: db.prepare(`SELECT count(*) AS n FROM publish
+      WHERE state IN ('pending_confirm', 'notify_pending', 'draft_pending', 'queued', 'auto_running', 'draft_running')`).get().n,
+    credentialsReadable: accounts.every(({ credential_ref }) => !credential_ref || readable(credential_ref)),
+    browserProfilesPresent: accounts.every((account) => account.removed_at != null || account.is_manual ||
+      !browserPlatforms.has(account.platform) || account.last_ok_at == null || present(account.id)),
+    login,
+  };
+}
+
+export const selfCheckSocket = (root) => join(homePathLayouts(root).current.state, "check.sock");
+
+/** Separate read-only service. It has no business dispatcher or daemon readiness file. */
+export async function startSelfCheck({ id, port = 8787 } = {}) {
+  const invalid = () => Object.assign(new Error("没有正在整理的迁移可以自检"), { code: "migration_self_check_invalid" });
+  const root = readEnv("HIFABU_HOME") ?? homedir();
+  const { directory, journal, marker } = migrationState();
+  if (!id || journal?.id !== id || !journal.steps.selfCheck || marker || !homeUseIsExclusive(directory)) throw invalid();
+  const layout = homePathLayouts(root).current;
+  const socketPath = selfCheckSocket(root);
+  let summary;
+  try {
+    const db = new DatabaseSync(layout.db, { readOnly: true });
+    try {
+      db.exec("BEGIN");
+      summary = selfCheckSummary(db, layout);
+    } finally {
+      db.close();
+    }
+  } catch {
+    throw Object.assign(new Error("新服务无法只读检查数据库"), { code: "migration_self_check_database" });
+  }
+
+  const dispatch = (ipc) => (req, res) => {
+    if (req.method === "GET" && req.url === "/api/now") return send(res, 200, { ok: true, mode: "self-check" });
+    if (ipc && req.method === "GET" && req.url === SELF_CHECK_IPC) return send(res, 200, { ok: true, ...summary });
+    return send(res, 503, { ok: false, error: { code: "restarting", message: "正在重启" } });
+  };
+  const http = createServer(dispatch(false));
+  const ipc = createServer(dispatch(true));
+  const address = daemonSocketAddress(socketPath);
+  let timer, closing;
+  let resolveExit;
+  const exited = new Promise((resolve) => { resolveExit = resolve; });
+  function close() {
+    clearInterval(timer);
+    return closing ??= Promise.all([http, ipc].map((server) => new Promise((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    }))).then(resolveExit);
+  }
+  try {
+    if (!homeUseIsExclusive(directory)) throw invalid();
+    if (existsSync(socketPath) && lstatSync(socketPath).isSocket() &&
+        await probeDaemonSocket(socketPath) === "absent") removeDaemonFile(socketPath);
+    await listenLocal(ipc, address);
+    await listen(http, { host: "127.0.0.1", port });
+    timer = setInterval(() => {
+      try {
+        if (homeUseIsExclusive(directory)) return;
+      } catch {
+        // If we cannot verify the migration still owns the lock, close the self-check listener.
+      }
+      void close();
+    }, 100);
+    return { port: http.address().port, socketPath: address, exited, close };
+  } catch (err) {
+    await close();
     throw err;
   }
 }

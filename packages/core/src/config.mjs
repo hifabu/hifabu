@@ -5,22 +5,31 @@
 
 import { readEnv } from "./env.mjs";
 import { atomicWriteSync, isWindowsFileBusy, readStateFileSync } from "./atomic-file.mjs";
-import { homePaths } from "./home-paths.mjs";
+import { acquireHomeUseSync, homePaths } from "./home-paths.mjs";
 
 export function readConfig() {
-  const p = homePaths();
+  const { release } = acquireHomeUseSync();
   try {
-    return JSON.parse(readStateFileSync(p.configFile));
-  } catch (err) {
-    if (isWindowsFileBusy(err)) throw err;
-    return {};
+    const { configFile } = homePaths();
+    try {
+      return JSON.parse(readStateFileSync(configFile));
+    } catch (err) {
+      if (isWindowsFileBusy(err)) throw err;
+      return {};
+    }
+  } finally {
+    release();
   }
 }
 
 export function writeConfig(config) {
-  const p = homePaths();
-  atomicWriteSync(p.configFile, JSON.stringify(config, null, 2) + "\n");
-  return config;
+  const { release } = acquireHomeUseSync();
+  try {
+    atomicWriteSync(homePaths().configFile, JSON.stringify(config, null, 2) + "\n");
+    return config;
+  } finally {
+    release();
+  }
 }
 
 const isPlain = (v) => v && typeof v === "object" && !Array.isArray(v);
@@ -35,7 +44,12 @@ function merge(target, patch) {
 }
 
 export function updateConfig(patch) {
-  return writeConfig(merge(readConfig(), patch));
+  const { release } = acquireHomeUseSync();
+  try {
+    return writeConfig(merge(readConfig(), patch));
+  } finally {
+    release();
+  }
 }
 
 export const feishuProfileName = () => readConfig().channel?.feishu?.profile ?? "versekit";

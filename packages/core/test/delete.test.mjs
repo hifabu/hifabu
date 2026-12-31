@@ -1807,7 +1807,7 @@ test("ACC-delete-18 列表按账号和编号拦截删除记录，异账号和同
   const externalId = "BV0123456789";
   publishFixture(deleted, at, externalId);
   publishFixture(other, at, externalId);
-  publishFixture(noId, at, "同名");
+  publishFixture(noId, at - 7 * 86400e3, "同名");
   markPublishedDeleted(deleted);
   markPublishedDeleted(noId);
   // 模拟早期列表留过一条尚未关联任何发布稿的同编号作品。
@@ -1861,6 +1861,94 @@ test("ACC-delete-18 只有标题的删除记录不隐藏历史误关联的同名
   assert.equal(after.publishId, null);
   assert.equal(db().prepare("SELECT publish_id FROM post WHERE id=?").get(post.id).publish_id, null);
   assert.deepEqual(store.statsPushDeletions(cloudAccount), []);
+});
+
+function titleDeletionFixture(cuts = ["短标题"]) {
+  const f = fixture(cuts);
+  const now = Date.now();
+  const publishedAt = now - 3600e3;
+  const id = f.draft("shipinhao", { at: publishedAt });
+  const accountId = f.accounts.shipinhao;
+  const cloudAccount = f.workId;
+  publishFixture(id, publishedAt, "短标题");
+  const removeTitlePublish = (publishId = id) => store.inTransaction(() =>
+    store.recordPublishDeletion(db(), { publishId, workId: f.workId, version: "title-fixture", now, cloudAccount }));
+  const post = (externalId, at = publishedAt) => ({
+    externalId, title: "平台显示的正文", shortTitle: "短标题", publishedAt: at, source: "api", metrics: { play: 42 },
+  });
+  const read = () => handlers["stats.posts"]({ group: f.groupId }).rows;
+  const deletions = () => store.statsPushDeletions(cloudAccount);
+  return { ...f, now, id, publishedAt, accountId, removeTitlePublish, post, read, deletions };
+}
+
+test("ACC-delete-18 时间窗内互相唯一的旧视频号作品在登记删除时隐藏并补报", () => {
+  const f = titleDeletionFixture();
+  const minute = 60e3;
+  const submittedAt = f.publishedAt - 25 * minute;
+  publishClickLedger("shipinhao").recordPublishClick(f.id, submittedAt);
+  const { shortTitle, ...legacyPost } = f.post("already-collected", submittedAt - 10 * minute);
+  const item = { ...legacyPost, title: shortTitle };
+  store.recordListPage(f.accountId, [item], { capturedAt: f.now - 1 });
+  assert.deepEqual(f.read().map(({ externalId }) => externalId), [item.externalId]);
+  assert.equal(f.read()[0].publishId, null, "认定不依赖已有的标题关联");
+  const state = row(f.id);
+
+  f.removeTitlePublish();
+
+  assert.deepEqual(row(f.id), state);
+  assert.deepEqual(f.read(), []);
+  assert.equal(db().prepare("SELECT external_id FROM publish_deletion_push WHERE publish_id=?").get(f.id).external_id, item.externalId);
+  assert.deepEqual(f.deletions().map(({ externalId }) => externalId), [item.externalId]);
+  assert.deepEqual(store.statsPushPosts([f.accountId], f.now), []);
+});
+
+test("ACC-delete-18 删除后才采集到的视频号作品在发布时刻前后十分钟内隐藏并补报", () => {
+  const f = titleDeletionFixture();
+  f.removeTitlePublish();
+  assert.deepEqual(f.deletions(), []);
+  const item = f.post("collected-after-delete", f.publishedAt + 10 * 60e3);
+
+  store.recordListPage(f.accountId, [{ ...item, publishedAt: null }], { capturedAt: f.now - 1 });
+  assert.deepEqual(f.deletions(), []);
+  store.recordListPage(f.accountId, [item], { capturedAt: f.now });
+
+  assert.deepEqual(f.read(), []);
+  assert.deepEqual(f.deletions().map(({ externalId }) => externalId), [item.externalId]);
+  assert.equal(db().prepare("SELECT external_id FROM publish_deletion_push WHERE publish_id=?").get(f.id).external_id, item.externalId);
+  assert.equal(store.recordListPage(f.accountId, [item], { capturedAt: f.now + 1 }).snapshots, 0);
+});
+
+test("ACC-delete-18 同一时间窗的两条同名作品分两页采集时都保留且不补报", () => {
+  const f = titleDeletionFixture();
+  f.removeTitlePublish();
+  const first = f.post("first-page");
+  const second = f.post("second-page", f.publishedAt + 60e3);
+  for (const item of [first, second]) {
+    store.recordListPage(f.accountId, [item], { capturedAt: f.now, markCollected: false });
+    assert.deepEqual(f.deletions(), []);
+  }
+  store.recordListPage(f.accountId, [], { capturedAt: f.now, complete: true, oldestSeenAt: first.publishedAt });
+
+  assert.deepEqual(f.read().map(({ externalId, publishId }) => [externalId, publishId]), [
+    [second.externalId, null], [first.externalId, null],
+  ]);
+  assert.deepEqual(f.deletions(), []);
+});
+
+test("ACC-delete-18 同一作品能对上两个时间窗时，已删除和未删除的稿都计入", () => {
+  const f = titleDeletionFixture(["短标题", "另一个成片"]);
+  const other = f.draft("shipinhao", { cut: 1, at: f.publishedAt });
+  publishFixture(other, f.publishedAt, "短标题");
+  f.removeTitlePublish();
+  const item = f.post("matches-two-publishes");
+  store.recordListPage(f.accountId, [item], { capturedAt: f.now - 1 });
+  assert.deepEqual(f.read().map(({ externalId }) => externalId), [item.externalId]);
+  assert.deepEqual(f.deletions(), []);
+
+  f.removeTitlePublish(other);
+  store.recordListPage(f.accountId, [item], { capturedAt: f.now });
+  assert.deepEqual(f.read().map(({ externalId, publishId }) => [externalId, publishId]), [[item.externalId, null]]);
+  assert.deepEqual(f.deletions(), []);
 });
 
 test("ACC-delete-18 已发布稿拒绝重试、恢复、核实、审批和旧卡，迟到的成功或失败都不改稿", async (t) => {

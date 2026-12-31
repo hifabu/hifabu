@@ -2492,6 +2492,107 @@ function titleMatchKey(platform, item, copy = null) {
   }
 }
 
+const TITLE_MATCH_PLATFORMS = ["bilibili", "douyin", "shipinhao"];
+const DELETION_TITLE_GRACE_MS = 10 * 60e3;
+const LIST_TITLE_KEY = "collect.post_title_key:";
+
+function rememberListTitleKey(conn, platform, item, post) {
+  // Some adapters give a short title or description separately from the display title.
+  const key = titleMatchKey(platform, { shortTitle: item.shortTitle, description: item.description });
+  if (!key) return;
+  const metaKey = LIST_TITLE_KEY + post.id;
+  if (key === titleMatchKey(platform, { title: post.title })) {
+    conn.prepare("DELETE FROM meta WHERE key = ?").run(metaKey);
+  } else {
+    putMeta(metaKey, key);
+  }
+}
+
+function deletionTitleWindow(platform, row) {
+  if (!Number.isSafeInteger(row.published_at)) return null;
+  let submittedAt;
+  try {
+    submittedAt = Object.hasOwn(CLICK_LEDGERS, platform)
+      ? JSON.parse(publishClickLedger(platform).readPublishClick(row.id))
+      : publishSubmissionLedger(platform).read(row.id)?.at;
+  } catch {
+    // Skip matching when the submission ledger cannot be read.
+    return null;
+  }
+  if (submittedAt != null && (!Number.isSafeInteger(submittedAt) || submittedAt > row.published_at)) return null;
+  return { from: (submittedAt ?? row.published_at) - DELETION_TITLE_GRACE_MS, to: row.published_at + DELETION_TITLE_GRACE_MS };
+}
+
+/** Title links use a wider rule. For a deletion, both directions must be unique in the submission window. */
+function resolveDeletionTitles(conn, accountId, platform) {
+  if (!TITLE_MATCH_PLATFORMS.includes(copyPlatformOf(platform)) || !postStorageReady(conn)) return false;
+  const hasPending = conn.prepare(
+    `SELECT 1 FROM publish_deletion_push d JOIN publish p ON p.id = d.publish_id
+      WHERE p.account_id = :account AND p.state IN ('published','published_limited')
+        AND d.accepted_at IS NULL AND d.external_id IS NULL
+        AND ${verifiedDeletionReceipt(":platform", "p.external_id", "p.external_url")} IS NULL LIMIT 1`,
+  ).get({ account: accountId, platform });
+  if (!hasPending) return false;
+
+  const rows = conn.prepare(
+    `SELECT p.id, p.external_id, p.published_at,
+            ${verifiedDeletionReceipt(":platform", "p.external_id", "p.external_url")} AS receipt_id,
+            outbox.external_id AS resolved_id, outbox.publish_id IS NOT NULL AS deleted
+       FROM publish p LEFT JOIN publish_deletion_push outbox ON outbox.publish_id = p.id
+      WHERE p.account_id = :account AND p.state IN ('published','published_limited')`,
+  ).all({ account: accountId, platform });
+  const draftsByTitle = new Map();
+  const known = new Set();
+  let from = Infinity;
+  let to = -Infinity;
+  for (const row of rows) {
+    const knownId = row.resolved_id ?? row.receipt_id;
+    if (knownId) known.add(knownId);
+    if (row.receipt_id) continue;
+    const window = deletionTitleWindow(platform, row);
+    if (!window) continue;
+    const title = titleMatchKey(platform, row, resolvePublishCopy(row.id));
+    if (!title) continue;
+    const pending = row.deleted && row.resolved_id == null;
+    if (pending) {
+      from = Math.min(from, window.from);
+      to = Math.max(to, window.to);
+    }
+    if (!draftsByTitle.has(title)) draftsByTitle.set(title, []);
+    draftsByTitle.get(title).push({ id: row.id, ...window, pending, candidates: [] });
+  }
+  if (from > to) return false;
+
+  const posts = conn.prepare(
+    `SELECT post.external_id AS externalId, post.title, post.published_at AS publishedAt,
+            CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$') END AS matchKey
+       FROM post LEFT JOIN meta m ON m.key = ? || post.id
+      WHERE post.account_id = ? AND post.published_at BETWEEN ? AND ?`,
+  ).all(LIST_TITLE_KEY, accountId, from, to);
+  const owners = new Map();
+  for (const post of posts) {
+    const title = post.matchKey ?? titleMatchKey(platform, post);
+    for (const draft of draftsByTitle.get(title) ?? []) {
+      if (post.publishedAt < draft.from || post.publishedAt > draft.to) continue;
+      draft.candidates.push(post.externalId);
+      owners.set(post.externalId, (owners.get(post.externalId) ?? 0) + 1);
+    }
+  }
+
+  const save = conn.prepare("UPDATE publish_deletion_push SET external_id = ? WHERE publish_id = ? AND external_id IS NULL");
+  let saved = false;
+  for (const drafts of draftsByTitle.values()) {
+    for (const { id, pending, candidates } of drafts) {
+      const [externalId] = candidates;
+      if (pending && candidates.length === 1 && owners.get(externalId) === 1 && !known.has(externalId)) {
+        save.run(externalId, id);
+        saved = true;
+      }
+    }
+  }
+  return saved;
+}
+
 function listPublishMatches(conn, accountId, platform) {
   const exact = new Map();
   const byTitle = new Map();
@@ -2510,7 +2611,7 @@ function listPublishMatches(conn, accountId, platform) {
       exact.get(row.external_id).push(row.id);
       continue;
     }
-    if (!["bilibili", "douyin", "shipinhao"].includes(copyPlatformOf(platform))) continue;
+    if (!TITLE_MATCH_PLATFORMS.includes(copyPlatformOf(platform))) continue;
     const key = titleMatchKey(platform, row, resolvePublishCopy(row.id));
     if (!key) continue;
     if (!byTitle.has(key)) byTitle.set(key, []);
@@ -2553,19 +2654,25 @@ export function recordListPage(accountId, posts, { capturedAt = Date.now(), comp
         throw coded("invalid_list_post", "作品列表缺少平台作品 ID 或有效的采集来源");
       }
       if (deleted.get({ account: accountId, external: item.externalId }).deleted) return [];
-      return [{ item, publishIds: matches(item) }];
+      const { externalId, url = null, title = null, publishedAt = null, durationS = null, coverUrl = null } = item;
+      upsert.run(newId("post"), accountId, externalId, url, title, publishedAt, durationS, coverUrl, capturedAt, capturedAt, capturedAt);
+      const post = get.get(accountId, externalId);
+      if (post.last_seen_at === capturedAt) rememberListTitleKey(conn, account.platform, item, post);
+      return [item];
     });
+    // Intermediate pages are saved promptly. Decide uniqueness with all observed pages at the end of the round.
+    const resolved = markCollected && resolveDeletionTitles(conn, accountId, account.platform);
+    const visible = candidates.flatMap((item) =>
+      resolved && deleted.get({ account: accountId, external: item.externalId }).deleted ? [] : [{ item, publishIds: matches(item) }]);
     const postsByPublish = new Map();
-    for (const { item, publishIds } of candidates) {
+    for (const { item, publishIds } of visible) {
       for (const id of publishIds) {
         if (!postsByPublish.has(id)) postsByPublish.set(id, new Set());
         postsByPublish.get(id).add(item.externalId);
       }
     }
     let snapshots = 0;
-    for (const { item, publishIds } of candidates) {
-      const { externalId, url = null, title = null, publishedAt = null, durationS = null, coverUrl = null, source, metrics, status } = item;
-      upsert.run(newId("post"), accountId, externalId, url, title, publishedAt, durationS, coverUrl, capturedAt, capturedAt, capturedAt);
+    for (const { item: { externalId, source, metrics, status }, publishIds } of visible) {
       const post = get.get(accountId, externalId);
       const ambiguous = publishIds.some((id) => postsByPublish.get(id).size > 1);
       if (ambiguous) postLinkConflict(accountId, externalId, publishIds);
@@ -4283,7 +4390,7 @@ export function restorePublish({ publishId }, preflightDraft) {
 export const publishNotDeleted = (publishId) => `NOT EXISTS (SELECT 1 FROM publish_deletion pd WHERE pd.publish_id = ${publishId})`;
 export const NOT_DELETED = publishNotDeleted("p.id");
 
-// post.publish_id can come from title matching. Only a verified receipt can identify a deleted platform post.
+// post.publish_id can come from title matching. Use the confirmed platform ID from the deletion or the original receipt.
 const deletedPostIdentity = (accountId, externalId) => `EXISTS (
   SELECT 1 FROM publish_deletion pd JOIN publish deleted_publish ON deleted_publish.id = pd.publish_id
   JOIN account deleted_account ON deleted_account.id = deleted_publish.account_id
@@ -4602,6 +4709,8 @@ export function recordPublishDeletion(conn, { publishId, workId, version, now, c
   if (cloudAccount !== null) {
     conn.prepare("UPDATE publish_deletion_push SET cloud_account = ? WHERE publish_id = ?").run(cloudAccount, publishId);
   }
+  const row = getPublish(publishId);
+  if (PUBLISHED_STATES.has(row.state)) resolveDeletionTitles(conn, row.account_id, row.platform);
 }
 
 export function rememberDeletedPublishReceipt(row, { id, url, state }) {

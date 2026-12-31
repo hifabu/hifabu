@@ -87,6 +87,7 @@ function prepareNode(dir) {
 
 async function fixture(t, trace) {
   const root = mkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "hfr-"));
+  trace?.setRoot(root);
   t.after(async () => {
     try {
       await stopTestServices([root]);
@@ -110,8 +111,32 @@ async function fixture(t, trace) {
   put(hook, `
     import fs from "node:fs";
     import cp from "node:child_process";
+    import { basename } from "node:path";
     import { syncBuiltinESMExports } from "node:module";
-    const { HFR_POINT: point, HFR_CHECKPOINT: file, HFR_PREFIX: prefix } = process.env;
+    const { HFR_POINT: point, HFR_CHECKPOINT: file, HFR_PREFIX: prefix, HFR_TRACE: trace } = process.env;
+    const role = process.argv.includes("update") ? "updater" : "helper";
+    const mark = trace && ((step) => {
+      fs.appendFileSync(trace + "." + role + "." + process.pid, Date.now() + " " + role + " " + step + "\\n");
+    });
+    let syncCalls = 0, syncMs = 0;
+    if (mark) {
+      mark("start");
+      process.on("exit", (code) => mark("exit " + code));
+      const sync = fs.fsyncSync;
+      fs.fsyncSync = (fd) => {
+        const start = performance.now();
+        try { return sync(fd); }
+        finally { syncCalls++; syncMs += performance.now() - start; }
+      };
+      const write = fs.writeFileSync;
+      fs.writeFileSync = (path, ...args) => {
+        const value = write(path, ...args);
+        if (typeof path === "string" && /^(ready|use-(requested|granted|finished)|result\\.json)$/.test(basename(path))) {
+          mark("write " + basename(path));
+        }
+        return value;
+      };
+    }
     function pause() {
       fs.writeFileSync(file, JSON.stringify({
         helper: process.pid, shell: Number(process.argv[2]), updater: Number(process.env.HIFABU_INSTALL_UPDATE_PID),
@@ -124,6 +149,15 @@ async function fixture(t, trace) {
       const action = args.includes("service") && args[args.indexOf("service") + 1];
       if (point === "before-" + action) pause();
       const child = spawn(cmd, args, opts);
+      if (mark) {
+        const step = action ? "service " + action : args.includes("init") ? "init" : basename(cmd);
+        mark("spawn " + step + " pid=" + child.pid);
+        child.once("exit", (code, signal) => mark(step + " exit " + code + "/" + signal));
+        child.once("close", (code, signal) => mark(step + " close " + code + "/" + signal));
+        for (const stream of ["stdout", "stderr"]) {
+          child[stream]?.on("data", (chunk) => mark(step + " " + stream + " " + JSON.stringify(String(chunk).trim().slice(0, 300))));
+        }
+      }
       if (point === "after-" + action) child.prependOnceListener("close", pause);
       if (point === "signal-during-restore" && action === "start") {
         child.prependOnceListener("close", () => {
@@ -139,11 +173,17 @@ async function fixture(t, trace) {
         throw Object.assign(new Error("模拟安装日志磁盘写满"), { code: "ENOSPC" });
       }
       rename(from, to);
+      if (mark && to.endsWith("granted.json")) mark("grant installer");
+      if (mark && to.endsWith("install.recovery.json")) {
+        const { phase, servicePhase } = JSON.parse(fs.readFileSync(to, "utf8"));
+        mark("journal " + phase + "/" + servicePhase + " fsync=" + syncCalls + " calls/" + Math.round(syncMs) + "ms");
+      }
       if (to === prefix && (point === "after-publish" || (point === "after-restore" && from.includes("backup")))) pause();
     };
     const remove = fs.rmSync;
     fs.rmSync = (file, options) => {
       if (point === "busy-cleanup" && /[\\\\/]\\.install-[a-f\\d-]+$/i.test(file)) {
+        mark?.("remove stage EBUSY");
         throw Object.assign(new Error("模拟备份中的 Node 正在运行"), { code: "EBUSY" });
       }
       return remove(file, options);
@@ -318,8 +358,17 @@ async function localRelease(t) {
 function updatesScript() {
   if (windows) return [
     "# HIFABU_INSTALL_HANDOFF",
+    "function Trace-Step($step) {",
+    "  if ($env:HFR_TRACE) {",
+    "    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()",
+    '    [IO.File]::AppendAllText("$env:HFR_TRACE.installer.$PID", "$now installer $step`n")',
+    "  }",
+    "}",
+    'Trace-Step "calling helper"',
     "& $env:HFR_NODE $env:HFR_HELPER $PID $env:HFR_INPUT",
-    "exit $LASTEXITCODE",
+    "$code = $LASTEXITCODE",
+    'Trace-Step "helper returned $code"',
+    "exit $code",
   ].join("\r\n");
   return [
     "#!/bin/bash", "# HIFABU_INSTALL_HANDOFF",
@@ -328,15 +377,30 @@ function updatesScript() {
 }
 
 async function updateScenario(t, point, run) {
+  const wallStart = Date.now();
   const began = performance.now();
   const steps = [];
   const children = [];
   let reported = false;
+  let traceRoot;
+  const prefix = "update-trace";
   const trace = {
+    setRoot(root) { traceRoot = root; },
     step(name) { steps.push({ name, ms: Math.round(performance.now() - began) }); },
     watch(args, child, output) { children.push({ args, child, output }); },
     report,
   };
+  function reportTimeline() {
+    if (!traceRoot || !existsSync(traceRoot)) return;
+    const timeline = readdirSync(traceRoot)
+      .filter((name) => name.startsWith(prefix + "."))
+      .flatMap((name) => readFileSync(join(traceRoot, name), "utf8").trimEnd().split("\n"))
+      .sort();
+    if (timeline.length) {
+      t.diagnostic("更新进程时间线：\n" + timeline.map((line) =>
+        line.replace(/^\d+/, (epoch) => String(Number(epoch) - wallStart) + " ms")).join("\n"));
+    }
+  }
   function report() {
     if (reported) return;
     reported = true;
@@ -346,6 +410,7 @@ async function updateScenario(t, point, run) {
       const { stdout, stderr } = output();
       t.diagnostic(`子进程 ${child.pid} ${args.join(" ")}（退出码 ${child.exitCode}，信号 ${child.signalCode}）\nstdout:\n${stdout}\nstderr:\n${stderr}`);
     }
+    reportTimeline();
   }
 
   trace.step("准备独立安装目录");
@@ -360,8 +425,10 @@ async function updateScenario(t, point, run) {
       HIFABU_UPDATE_API: await localRelease(t), HFR_NODE: process.execPath, HFR_HELPER: f.helper,
       HFR_INPUT: inputs(f, "update-app", "2.0.0"),
     };
+    if (point === "busy-cleanup") env.HFR_TRACE = join(f.root, prefix);
     const updateArgs = [appEntry(join(f.current.program, "app")), "update", "--now"];
     await run(f, env, updateArgs, trace);
+    reportTimeline();
     trace.step("清理测试进程和目录");
   } catch (err) {
     report();

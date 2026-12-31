@@ -112,8 +112,8 @@ async function openPage(page, routes, hash = "", {
       listen({ target: { closest: (selector) => selector === "[data-slot-publish]" ? { dataset: { slotPublish: id } } : null } });
     }
   };
-  const input = (dataset, value, id) => {
-    const event = { target: { dataset, value, id } };
+  const input = (dataset, value, id, checked) => {
+    const event = { target: { dataset, value, id, checked } };
     pageEvents.input?.(event);
     for (const listen of documentEvents.input ?? []) listen(event);
   };
@@ -162,7 +162,46 @@ test("ACC-flowfix-02：改已确认稿的时间才在底栏写新时间", async 
   assert.doesNotMatch(ui.element("[data-efoot]").innerHTML, /原来的时间/);
 
   ui.input({ edf: "at", id: draft.id }, `${date}T19:30`);
-  assert.match(ui.element("[data-efoot]").innerHTML, /还没有改动/);
+  const foot = ui.element("[data-efoot]").innerHTML;
+  assert.doesNotMatch(foot, /还没有改动|改了 \d+ 处/);
+  assert.match(foot, /data-ed="save" disabled/);
+});
+
+test("ACC-v3-edit-09：按字段跟随通用文案，保存只送有改动的字段", async () => {
+  const { cut, routes } = workFixture();
+  const [draft] = cut.publishes;
+  Object.assign(draft, { title: cut.versions[0].generic.title, ownFields: ["title"] });
+  routes["/api/cuts/c1/edit"] = () => ({ rev: 2, publishes: [] });
+  const ui = await openPage("work", routes);
+  ui.edit({ ed: "start", arg: draft.id });
+  await settle();
+
+  const control = (kind, f) => ui.element(`[data-edf="${kind}"][data-id="p1"][data-f="${f}"]`);
+  const saves = () => ui.requests.filter(({ path }) => path === "/api/cuts/c1/edit").map(({ args }) => args);
+  assert.match(ui.main.innerHTML, /通用文案.*各平台文案设置.*定时发布时间/);
+  assert.doesNotMatch(ui.main.innerHTML, /单独写的|跟通用|和通用一样|这里只改时间/);
+  assert.equal(ui.element('[data-tsum="p1"]').textContent, "尚未确认发布时间");
+  assert.equal(control("follow", "title").checked, false);
+  assert.equal(control("follow", "body").checked, true);
+  assert.equal(control("follow", "tags").checked, true);
+  ui.edit({ ed: "save" });
+  assert.deepEqual(saves(), []);
+
+  ui.input({ edf: "c", f: "body" }, "新通用正文");
+  assert.equal(control("p", "body").value, "新通用正文");
+  ui.input({ edf: "p", id: "p1", f: "body" }, "平台正文");
+  assert.equal(control("follow", "body").checked, false);
+  ui.input({ edf: "follow", id: "p1", f: "body" }, "on", undefined, true);
+  assert.equal(control("follow", "body").checked, true);
+  assert.equal(control("p", "body").value, "新通用正文");
+  ui.input({ edf: "follow", id: "p1", f: "title" }, "on", undefined, true);
+  assert.equal(control("follow", "title").checked, true);
+  assert.equal(control("p", "title").value, "原标题");
+  ui.edit({ ed: "save" });
+  await settle();
+  assert.deepEqual(saves(), [{
+    cutId: "c1", rev: 1, language: "中文", generic: { body: "新通用正文" }, platforms: { p1: { title: null } },
+  }]);
 });
 
 test("ACC-flowfix-03：按这个时间发只送单条确认请求，并展示实际排上的时间", async () => {

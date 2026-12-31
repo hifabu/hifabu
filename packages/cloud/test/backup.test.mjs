@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -11,80 +10,12 @@ import { openAccountDeletions } from "../src/account-deletions.mjs";
 import { adminPage } from "../src/account-page.mjs";
 import { backupWarningMs, createBackup, lastBackupAt, restoreBackup } from "../src/backup.mjs";
 import { lockCloudData } from "../src/backup-lock.mjs";
-import { openControlStore } from "../src/control-store.mjs";
 import { openFeedbackStore } from "../src/feedback-store.mjs";
 import { openSamplesStore } from "../src/samples-store.mjs";
-import { openStatsStore } from "../src/stats-store.mjs";
+import { day, deleted, dropAccount, insertAccount, keep, minute, rows, sample, setup, start, testRetention, withDb } from "./helpers/backup-fixture.mjs";
 
 const cli = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
 const require = createRequire(import.meta.url);
-const start = Date.UTC(2026, 0, 1);
-const day = 86_400_000;
-const minute = 60_000;
-const scheduled = (3 * 60 + 15) * minute;
-const deleted = "01HF7YAT00A000000000000001";
-const keep = "01HF7YAT00A000000000000002";
-const sample = "private sample value";
-
-function withDb(filename, run) {
-  const db = new DatabaseSync(filename);
-  try {
-    return run(db);
-  } finally {
-    db.close();
-  }
-}
-
-function insertAccount(control, stats, id) {
-  control.prepare("INSERT INTO user VALUES (?, ?, ?)").run(id, id + "@test.invalid", start);
-  stats.prepare(`INSERT INTO stat_post (user_id, platform, external_id, account_key, gone, at, device_id)
-    VALUES (?, 'test', 'post', 'account', 0, ?, 'device')`).run(id, start);
-}
-
-function seed(dataDir) {
-  const control = join(dataDir, "control.db");
-  const stats = join(dataDir, "stats.db");
-  openControlStore(control).close();
-  openStatsStore(stats, { maintenance: true }).close();
-  withDb(control, (controlDb) => withDb(stats, (statsDb) => {
-    insertAccount(controlDb, statsDb, deleted);
-    insertAccount(controlDb, statsDb, keep);
-    controlDb.exec("CREATE TABLE sample (user_id TEXT REFERENCES user(id) ON DELETE CASCADE, responses_json TEXT);");
-    controlDb.prepare("INSERT INTO sample VALUES (?, ?)").run(deleted, JSON.stringify([{ sample }]));
-  }));
-}
-
-function setup(t) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "hifabu-backup-test-")));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const dataDir = join(root, "data");
-  const backupDir = join(root, "backup");
-  mkdirSync(dataDir);
-  seed(dataDir);
-  let now = start;
-  return {
-    dataDir, backupDir, clock: () => now, at: (days, offsetMs = 0) => { now = start + days * day + offsetMs; },
-  };
-}
-
-function rows(directory, dbName, table, column) {
-  return withDb(join(directory, dbName), (db) =>
-    db.prepare(`SELECT ${column} AS id FROM ${table} ORDER BY ${column}`).all().map(({ id }) => id));
-}
-
-function dropAccount(dataDir, deletedAt = start + day) {
-  openAccountDeletions(dataDir).record(deleted, deletedAt, true);
-  const stats = openStatsStore(join(dataDir, "stats.db"), { maintenance: true });
-  const control = openControlStore(join(dataDir, "control.db"));
-  try {
-    stats.deleteUser(deleted);
-    control.deleteUser(deleted, []);
-  } finally {
-    stats.close();
-    control.close();
-  }
-}
-
 test("ACC-cloud-12 在线备份读取提交到 WAL 的数据，隔离未提交写入、样本和其他文件", (t) => {
   const options = setup(t);
   const { dataDir, backupDir } = options;
@@ -131,85 +62,9 @@ test("ACC-cloud-12 在线备份读取提交到 WAL 的数据，隔离未提交�
   }
 });
 
-function assertDeletedDataWithinDeadline(backupDir, time, deletedAt) {
-  if (time <= deletedAt + 14 * day + 5 * minute) return;
-  for (const id of readdirSync(backupDir).filter((id) => /^(daily|before-restore)-/.test(id))) {
-    const backup = join(backupDir, id);
-    assert.ok(!rows(backup, "control.db", "user", "id").includes(deleted), `${id} 仍含账号`);
-    assert.ok(!rows(backup, "stats.db", "stat_post", "user_id").includes(deleted), `${id} 仍含作品`);
-  }
-}
-
-test("ACC-cloud-12 逐日检查备份中的已删除账号不会超过保留上限", async (t) => {
-  const cases = [
-    { label: "首日准点", times: [scheduled], keepOnDay14: true },
-    { label: "首日提前 35 秒", times: [scheduled - 35_000], keepOnDay14: true },
-    { label: "首日延后 35 秒", times: [scheduled + 35_000], keepOnDay14: true },
-    { label: "首日 05:00 补跑", times: [300 * minute] },
-    { label: "首日 01:00 手动", times: [60 * minute], expireOnDay14: true },
-    { label: "中途第 6 天补跑", times: [300 * minute], captureDay: 5 },
-    { label: "同日准点和手动备份", times: [scheduled, 14 * 60 * minute] },
-    { label: "替换前另存的库", times: [scheduled, 300 * minute], saveBeforeRestore: true },
-    { label: "连续备份失败", times: [300 * minute], failRuns: true },
-  ];
-  for (const scenario of cases) {
-    await t.test(scenario.label, (t) => {
-      const options = setup(t);
-      const { dataDir, backupDir, at, clock } = options;
-      const captureDay = scenario.captureDay ?? 0;
-      for (let days = 0; days < captureDay; days++) {
-        at(days, scheduled);
-        createBackup(options);
-      }
-      const captured = [];
-      for (const time of scenario.times) {
-        at(captureDay, time);
-        if (scenario.saveBeforeRestore && captured.length) {
-          const restored = restoreBackup({ ...options, backupId: captured[0], confirm: true });
-          assert.match(restored.previousId, /^before-restore-/);
-          captured.push(restored.previousId);
-        } else {
-          captured.push(createBackup(options).id);
-        }
-      }
-      const deletedAt = clock() + 5_000;
-      dropAccount(dataDir, deletedAt);
-      for (const id of captured) {
-        const backup = join(backupDir, id);
-        assert.deepEqual(rows(backup, "control.db", "user", "id"), [deleted, keep]);
-        assert.deepEqual(rows(backup, "stats.db", "stat_post", "user_id"), [deleted, keep]);
-      }
-      if (scenario.failRuns) writeFileSync(join(dataDir, "stats.db"), "bad SQLite file");
-
-      for (let elapsed = 1; elapsed <= 15; elapsed++) {
-        at(captureDay + elapsed, scheduled + 10_000);
-        // Contents are unchanged between jobs. Check the end of that interval
-        // before the next job gets a chance to remove any overdue data.
-        assertDeletedDataWithinDeadline(backupDir, clock() - 1, deletedAt);
-        if (scenario.failRuns) {
-          assert.throws(() => createBackup(options), /database|SQLite/i);
-        } else {
-          const newest = createBackup(options);
-          assert.deepEqual([newest.accounts, newest.posts], [1, 1]);
-        }
-        assertDeletedDataWithinDeadline(backupDir, clock(), deletedAt);
-        if (elapsed === 13 && scenario.keepOnDay14) assert.ok(existsSync(join(backupDir, captured[0])));
-        if (elapsed === 13 && scenario.expireOnDay14) assert.ok(!existsSync(join(backupDir, captured[0])));
-        if (elapsed === 14) {
-          for (const id of captured) {
-            const backup = join(backupDir, id);
-            if (scenario.failRuns) {
-              assert.deepEqual(rows(backup, "control.db", "user", "id"), [keep]);
-              assert.deepEqual(rows(backup, "stats.db", "stat_post", "user_id"), [keep]);
-            } else {
-              assert.ok(!existsSync(backup), id);
-            }
-          }
-        }
-      }
-    });
-  }
-});
+testRetention("连续备份失败", [
+  { label: "连续备份失败", times: [300 * minute], failRuns: true },
+]);
 
 test("ACC-cloud-12 两个库都通过检查才发布，删除旧快照并在连续失败期间每日清理超期的最后一份", (t) => {
   const options = setup(t);

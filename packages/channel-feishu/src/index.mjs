@@ -7,7 +7,7 @@
 // 通道只做三件事：发一条卡片消息、更新一张卡片、把点按钮事件交回去。
 // 它不读数据库、不认识事件类型、不拼业务文案——那些在 core 里。
 
-import { programPaths } from "../../core/src/home-paths.mjs";
+import { acquireHomeUse, acquireHomeUseSync, programPaths } from "../../core/src/home-paths.mjs";
 import { readEnv } from "../../core/src/env.mjs";
 import { componentBinary, componentUnavailable } from "../../core/src/components.mjs";
 import { spawn, spawnSync, execFile } from "node:child_process";
@@ -30,6 +30,28 @@ const LARK_TIMEOUT = 25e3;
 // 只用 Hifabu 自己的 profile：用户在自己的应用上配的，不碰机器上别的应用。
 const profile = () => readEnv("HIFABU_FEISHU_PROFILE") ?? "versekit";
 const unavailable = () => componentUnavailable("lark-cli");
+const programUse = { program: true };
+
+function launchLark(args) {
+  const { release } = acquireHomeUseSync(process.env, programUse);
+  try {
+    const child = spawn(bin(), args, { stdio: ["pipe", "pipe", "pipe"] });
+    child.once("close", release);
+    return child;
+  } catch (err) {
+    release();
+    throw err;
+  }
+}
+
+async function execLark(args, options) {
+  const { release } = await acquireHomeUse(process.env, programUse);
+  try {
+    return await exec(bin(), args, options);
+  } finally {
+    release();
+  }
+}
 
 function requireLark() {
   const message = unavailable();
@@ -39,7 +61,7 @@ function requireLark() {
 /** 需要喂 stdin 的命令（app secret 只能走 stdin，不能进 argv）。 */
 function runWithInput(args, input, what = "profile add") {
   return new Promise((resolve, reject) => {
-    const child = spawn(bin(), args, { stdio: ["pipe", "pipe", "pipe"] });
+    const child = launchLark(args);
     let out = "";
     let err = "";
     child.stdout.on("data", (c) => (out += c));
@@ -124,9 +146,14 @@ function logRaw(what, raw) {
 }
 
 function probeLark(args) {
-  const message = unavailable();
-  if (message) return { error: Object.assign(new Error(message), { code: "component_unsupported" }) };
-  return spawnSync(bin(), args, { encoding: "utf8", timeout: LARK_TIMEOUT });
+  const { release } = acquireHomeUseSync(process.env, programUse);
+  try {
+    const message = unavailable();
+    if (message) return { error: Object.assign(new Error(message), { code: "component_unsupported" }) };
+    return spawnSync(bin(), args, { encoding: "utf8", timeout: LARK_TIMEOUT });
+  } finally {
+    release();
+  }
 }
 
 function probeFailure(result, what) {
@@ -189,7 +216,7 @@ async function lark(args, { timeout = LARK_TIMEOUT, sending = false } = {}) {
   args = [...args, "--profile", profile()];
   let stdout;
   try {
-    ({ stdout } = await exec(bin(), args, { timeout, maxBuffer: 16 << 20, encoding: "utf8" }));
+    ({ stdout } = await execLark(args, { timeout, maxBuffer: 16 << 20, encoding: "utf8" }));
   } catch (err) {
     // execFile 的 rejection 只有一句 "Command failed"；真正的原因在 stderr（有时在 stdout）里。
     const raw = `${err.stderr ?? ""}\n${err.stdout ?? ""}`.trim() || String(err.message ?? "");
@@ -263,7 +290,7 @@ export default {
     const dir = process.platform === "darwin" ? "/tmp" : tmpdir();
     const file = join(dir, `vk-qr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`);
     try {
-      await exec(bin(), ["auth", "qrcode", url, "-o", file], { timeout: 15e3, encoding: "utf8" });
+      await execLark(["auth", "qrcode", url, "-o", file], { timeout: 15e3, encoding: "utf8" });
       const data = readFileSync(file).toString("base64");
       return `data:image/png;base64,${data}`;
     } finally {
@@ -462,7 +489,7 @@ export default {
       let child;
       try {
         requireLark();
-        child = spawn(bin(), ["event", "consume", "card.action.trigger", "--as", "bot", "--timeout", "4s", "--profile", profile()], { stdio: ["pipe", "pipe", "pipe"] });
+        child = launchLark(["event", "consume", "card.action.trigger", "--as", "bot", "--timeout", "4s", "--profile", profile()]);
       } catch (err) {
         return resolve({ ok: false, detail: err.message, url: null });
       }
@@ -519,7 +546,7 @@ export default {
       if (stopped) return;
       // stdin 必须保持打开：lark-cli 把 stdin EOF 当作退出信号（为 AI 子进程设计），
       // 用 ignore 会让它刚连上就退出。
-      child = spawn(bin(), ["event", "consume", "card.action.trigger", "--as", "bot", "--profile", profile()], { stdio: ["pipe", "pipe", "pipe"] });
+      child = launchLark(["event", "consume", "card.action.trigger", "--as", "bot", "--profile", profile()]);
       buffer = "";
 
       child.stdout.setEncoding("utf8");

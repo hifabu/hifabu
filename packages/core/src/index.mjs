@@ -1,7 +1,7 @@
 // Core: paths, database, and the two things every other package needs — a handle and an id.
 // Everything that writes goes through here; adapters and channels never touch the file directly.
 
-import { homePaths } from "./home-paths.mjs";
+import { acquireHomeUseSync, homePaths } from "./home-paths.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { existsSync, mkdirSync, readFileSync, chmodSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -28,22 +28,26 @@ export function paths() {
 }
 
 export function ensureDirs() {
-  const p = paths();
-  for (const dir of [p.config, p.state, p.credentials]) {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-  }
+  const { release } = acquireHomeUseSync();
   try {
-    chmodSync(p.config, 0o700);
-    chmodSync(p.credentials, 0o700);
-  } catch {
-    /* best effort on non-POSIX filesystems */
+    const p = paths();
+    for (const dir of [p.config, p.state, p.credentials]) {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+    }
+    try {
+      chmodSync(p.config, 0o700);
+      chmodSync(p.credentials, 0o700);
+    } catch {
+      /* best effort on non-POSIX filesystems */
+    }
+    return p;
+  } finally {
+    release();
   }
-  return p;
 }
 
-// One process, one home. Connections are cached per database path so a test (or a daemon test
-// file) can point HIFABU_HOME at a fresh directory without sharing state between cases.
-let cache = { path: null, write: null, read: null };
+// A cached SQLite connection keeps its lease even when no query is running.
+const cache = new Map();
 
 /**
  * Open the database.
@@ -53,35 +57,56 @@ let cache = { path: null, write: null, read: null };
  * read-only open checks the file first and otherwise refuses with the sentence the person needs.
  */
 export function open({ readonly = false } = {}) {
-  const p = paths();
-  if (cache.path !== p.db) cache = { path: p.db, write: null, read: null };
-  if (!readonly) {
-    if (!cache.write) {
+  const { release } = acquireHomeUseSync();
+  let retained = false;
+  try {
+    const p = paths();
+    const entry = cache.get(p.db);
+    if (entry?.write) return entry.write;
+    if (readonly && entry?.read) return entry.read;
+    if (readonly) {
+      if (!existsSync(p.db)) throw new Error("还没有初始化：先运行 hifabu init");
+    } else {
       mkdirSync(dirname(p.db), { recursive: true, mode: 0o700 });
-      cache.write = new DatabaseSync(p.db);
     }
-    return cache.write;
+    const conn = new DatabaseSync(p.db, { readOnly: readonly });
+    const next = entry ?? { release };
+    next[readonly ? "read" : "write"] = conn;
+    if (!entry) {
+      cache.set(p.db, next);
+      retained = true;
+    }
+    return conn;
+  } finally {
+    if (!retained) release();
   }
-  if (cache.write) return cache.write;
-  if (!existsSync(p.db)) throw new Error("还没有初始化：先运行 hifabu init");
-  if (!cache.read) cache.read = new DatabaseSync(p.db, { readOnly: true });
-  return cache.read;
 }
 
 /** Close cached connections (used by tests and by a clean daemon shutdown). */
 export function close() {
-  for (const key of ["write", "read"]) {
-    try {
-      cache[key]?.close();
-    } catch {
-      /* already closed */
+  for (const entry of cache.values()) {
+    for (const key of ["write", "read"]) {
+      try {
+        entry[key]?.close();
+      } catch {
+        /* already closed */
+      }
     }
-    cache[key] = null;
+    entry.release();
   }
-  cache.path = null;
+  cache.clear();
 }
 
 export function migrate() {
+  const { release } = acquireHomeUseSync();
+  try {
+    return migrateSchema();
+  } finally {
+    release();
+  }
+}
+
+function migrateSchema() {
   const p = ensureDirs();
   const conn = open();
   const [schema, accountPostsSchema] = readFileSync(SCHEMA, "utf8").split("-- account posts migration v1");
@@ -364,13 +389,28 @@ export function getMeta(key) {
  * `hifabu doctor` (which used to open a writable connection) flip this to true on an empty database.
  */
 export function isInitialised() {
-  const p = paths();
-  if (!existsSync(p.db)) return false;
+  const { release } = acquireHomeUseSync();
   try {
-    const conn = open({ readonly: true });
-    return Boolean(conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get());
-  } catch {
-    return false;
+    if (!existsSync(paths().db)) return false;
+    try {
+      const conn = open({ readonly: true });
+      // Two service starters can open a WAL database while SQLite is recovering it.
+      // Wait for that lock only during this probe, leaving the cached connection's timeout alone.
+      const { timeout } = conn.prepare("PRAGMA busy_timeout").get();
+      conn.exec(`PRAGMA busy_timeout = ${Math.max(timeout, 5000)}`);
+      try {
+        return Boolean(conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get());
+      } finally {
+        conn.exec(`PRAGMA busy_timeout = ${timeout}`);
+      }
+    } catch (err) {
+      if (err.code === "ERR_SQLITE_ERROR" && (err.errcode & 0xff) === 5) { // SQLITE_BUSY, including recovery
+        throw Object.assign(new Error("数据库正忙，请再试一次", { cause: err }), { code: err.code });
+      }
+      return false;
+    }
+  } finally {
+    release();
   }
 }
 

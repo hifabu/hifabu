@@ -12,7 +12,7 @@
 // 驱动只保证「绝不为同一账号开第二个实例」，不做业务加锁。
 // 兼容壳 PROFILE / PORT / openTab() 固定走 default 账号，旧调用方一行都不用改。
 
-import { homePaths } from "../../core/src/home-paths.mjs";
+import { acquireHomeUse, acquireHomeUseSync, homePaths } from "../../core/src/home-paths.mjs";
 import { readEnv } from "../../core/src/env.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { spawn, execFile, execFileSync } from "node:child_process";
@@ -113,7 +113,13 @@ export function accountPort(accountId) {
 }
 
 /** 兼容单例时代的导出：现在指向 default 账号。 */
-export const PROFILE = accountProfile(DEFAULT_ACCOUNT);
+export let PROFILE;
+try {
+  PROFILE = accountProfile(DEFAULT_ACCOUNT);
+} catch (err) {
+  // Keep import side-effect free when the CLI must report an unreadable record.
+  if (err.code !== "migration_record_unreadable") throw err;
+}
 export const PORT = accountPort(DEFAULT_ACCOUNT);
 
 // ------------------------------------------------------------------ Chrome 进程
@@ -2178,6 +2184,15 @@ export function closeExclusiveTab(tab) {
  * 导航记录保存在 tab.notes，打开时可传 onNote 接收新记录。
  */
 export async function openAccount(options = {}) {
+  const { release } = await acquireHomeUse();
+  try {
+    return await openAccountLocked(options);
+  } finally {
+    release();
+  }
+}
+
+async function openAccountLocked(options) {
   if (!options || typeof options !== "object") throw new TypeError("openAccount 需要 { accountId, url?, headless? }");
   const { accountId, url, background = false, headless = background, reuse = false, loginWindow = false, gotoTimeout, clearCookiesFor, network, platformLabel, onNote, qrLogin = false, preserveWindow = false, signal, onOpenStage } = options;
   // 登录窗口给人用：只等 DOM 就绪，重页面一直不 load 也不算失败（#375）。其余场景仍等 load。
@@ -2282,7 +2297,14 @@ export async function closeAccount(accountId) {
   const id = requireAccountId(accountId);
   const pending = closing.get(id);
   if (pending) return pending;
-  const task = finishCloseAccount(id).finally(() => closing.delete(id));
+  const task = (async () => {
+    const { release } = await acquireHomeUse();
+    try {
+      return await finishCloseAccount(id);
+    } finally {
+      release();
+    }
+  })().finally(() => closing.delete(id));
   closing.set(id, task);
   return task;
 }
@@ -2318,6 +2340,15 @@ async function finishCloseAccount(id) {
  * （那是用户自己指定的目录，不是我们建的）。返回 { closed, removed }。
  */
 export async function logoutAccount(accountId) {
+  const { release } = await acquireHomeUse();
+  try {
+    return await logoutAccountLocked(accountId);
+  } finally {
+    release();
+  }
+}
+
+async function logoutAccountLocked(accountId) {
   const id = requireAccountId(accountId);
   const profile = accountProfile(id);
   const closed = await closeAccount(id);
@@ -2355,6 +2386,15 @@ export async function closeAllAccounts({ shutdown = false } = {}) {
  * 标记存在但进程已死的只清掉过期的锁与标记。返回接管的账号 id。
  */
 export async function adoptOrphanAccounts() {
+  const { release } = await acquireHomeUse();
+  try {
+    return await adoptOrphanAccountsLocked();
+  } finally {
+    release();
+  }
+}
+
+async function adoptOrphanAccountsLocked() {
   const root = browserRoot();
   let names = [];
   try {
@@ -2525,6 +2565,15 @@ export function hasLiveBrowser(accountId) {
 }
 
 export function evidencePath(accountId, tag = "evidence") {
+  const { release } = acquireHomeUseSync();
+  try {
+    return createEvidencePath(accountId, tag);
+  } finally {
+    release();
+  }
+}
+
+function createEvidencePath(accountId, tag) {
   const id = requireAccountId(accountId);
   const dir = join(evidenceRoot(), id);
   mkdirSync(dir, { recursive: true, mode: 0o700 });

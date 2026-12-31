@@ -3,7 +3,7 @@ import { constants, accessSync, readFileSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { basename, delimiter, extname, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { APP_ROOT, programPaths } from "./home-paths.mjs";
+import { acquireHomeUse, APP_ROOT, programPaths } from "./home-paths.mjs";
 import { readEnv } from "./env.mjs";
 import { downloadReleaseFile, ReleaseIntegrityError } from "./update.mjs";
 
@@ -191,6 +191,15 @@ async function binaryFromArchive(path, name) {
 const installing = new Map();
 
 export async function installComponent(name, { offline = false } = {}) {
+  const { release } = await acquireHomeUse(process.env, { program: true });
+  try {
+    return await installComponentLocked(name, offline);
+  } finally {
+    release();
+  }
+}
+
+async function installComponentLocked(name, offline) {
   componentOf(name);
   const dir = binDir();
   const target = join(dir, name);

@@ -9,6 +9,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { createPublisherInbox } from "../../core/src/publisher-inbox.mjs";
+import { homePathLayouts } from "../../core/src/home-paths.mjs";
 import { createRelayServer } from "../../relay/src/server.mjs";
 import { createMakerInbox, directRetryDelay } from "../src/maker-inbox.mjs";
 import { localFixture } from "../../../test/plugin/transport-fixture.mjs";
@@ -25,6 +26,15 @@ const secret = () => randomBytes(32).toString("base64url");
 const humanDiagnostics = /Tailscale|地址|端口|HTTP|钥匙|Hifabu-Inbox/i;
 const read = (path) => JSON.parse(readFileSync(path, "utf8"));
 const save = (path, value) => writeFileSync(path, JSON.stringify(value), { mode: 0o600 });
+
+function legacyPublisherState(directory) {
+  const { legacy } = homePathLayouts(directory);
+  // Keep the publisher DB and the legacy discovery pointer in the same
+  // installation even before the inbox writes its first runtime file.
+  mkdirSync(legacy.config, { recursive: true, mode: 0o700 });
+  save(legacy.configFile, {});
+  return legacy.state;
+}
 
 const directories = [];
 after(() => {
@@ -222,7 +232,7 @@ test("ACC-brand-13: new local publisher pointer takes priority only when valid",
 test("ACC-direct-04: same computer, disconnected account service, five minute clock skew and cached receipt", async (t) => {
   const directory = temp();
   const dataDir = join(directory, "maker");
-  const stateDir = join(directory, ".local", "state", "versekit");
+  const stateDir = legacyPublisherState(directory);
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const { preload, record } = observeWorker(dataDir, t);
@@ -1182,7 +1192,7 @@ test("ACC-win-10 ⑤: Windows directory replacement errors mean an existing reap
 test("ACC-publish-at-17/18: a direct save with a lost receipt retries the same intent, and only once confirmed is it cleared", async (t) => {
   const directory = temp();
   const dataDir = join(directory, "maker");
-  const stateDir = join(directory, ".local", "state", "versekit");
+  const stateDir = legacyPublisherState(directory);
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   save(join(dataDir, "device.json"), { origin: "http://127.0.0.1:1", refreshToken: secret(), email: "maker@example.test",

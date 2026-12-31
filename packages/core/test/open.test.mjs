@@ -2,7 +2,9 @@
 // just by asking "am I initialised?" — which then made the answer permanently yes.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -13,6 +15,52 @@ const freshHome = () => {
   process.env.HIFABU_HOME = home;
   return home;
 };
+
+async function holdDatabase(t) {
+  const home = freshHome();
+  let child, exited;
+  t.after(async () => {
+    try {
+      if (child?.connected) child.disconnect();
+      if (exited) assert.deepEqual(await exited, [0, null]);
+    } finally {
+      core.close();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  core.migrate();
+  // Rollback journal mode lets BEGIN EXCLUSIVE reliably block the schema read.
+  assert.equal(core.open().prepare("PRAGMA journal_mode = DELETE").get().journal_mode, "delete");
+  core.close();
+  const conn = core.open({ readonly: true });
+  const originalTimeout = 25;
+  conn.exec(`PRAGMA busy_timeout = ${originalTimeout}`);
+
+  child = spawn(process.execPath, ["--input-type=module", "--eval", `
+    import { DatabaseSync } from "node:sqlite";
+    import { setTimeout } from "node:timers/promises";
+    const db = new DatabaseSync(process.argv[1]);
+    process.once("disconnect", () => {
+      db.close();
+      process.exit(0);
+    });
+    db.exec("BEGIN EXCLUSIVE");
+    process.once("message", async () => {
+      await setTimeout(500);
+      db.exec("ROLLBACK");
+    });
+    process.send("locked");
+  `, core.paths().db], { stdio: ["ignore", "ignore", "inherit", "ipc"] });
+  exited = once(child, "exit");
+  const [ready] = await Promise.race([
+    once(child, "message"),
+    exited.then(([code, signal]) => assert.fail(`lock holder exited early: ${code ?? signal}`)),
+  ]);
+  assert.equal(ready, "locked");
+  assert.throws(() => conn.prepare("SELECT 1 FROM sqlite_master").get(), { code: "ERR_SQLITE_ERROR", errcode: 5 });
+  return { child, conn, originalTimeout };
+}
 
 test("只读打开绝不创建数据库文件", () => {
   freshHome();
@@ -69,4 +117,17 @@ test("重复 open() 返回同一个写连接（单进程单写入口）", () => 
   freshHome();
   core.migrate();
   assert.equal(core.open(), core.open());
+});
+
+test("初始化探测等待另一个进程释放数据库，并还原连接的 busy_timeout", async (t) => {
+  const { child, conn, originalTimeout } = await holdDatabase(t);
+  child.send("release");
+  assert.equal(core.isInitialised(), true);
+  assert.equal(conn.prepare("PRAGMA busy_timeout").get().timeout, originalTimeout);
+});
+
+test("另一个进程持续占用数据库时，初始化探测抛出重试提示", async (t) => {
+  const { conn, originalTimeout } = await holdDatabase(t);
+  assert.throws(() => core.isInitialised(), { code: "ERR_SQLITE_ERROR", message: "数据库正忙，请再试一次" });
+  assert.equal(conn.prepare("PRAGMA busy_timeout").get().timeout, originalTimeout);
 });

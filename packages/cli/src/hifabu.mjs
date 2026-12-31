@@ -7,23 +7,24 @@
 // one writer, many faces.
 
 import { readEnv } from "../../core/src/env.mjs";
-import { writeFileSync, readFileSync, existsSync } from "node:fs";
+import { writeFileSync, readFileSync, existsSync, realpathSync } from "node:fs";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, extname, join, resolve } from "node:path";
+import { constants as osConstants } from "node:os";
 import { setTimeout as wait } from "node:timers/promises";
 import { paths, migrate, getMeta, isInitialised, emit, retireBilibiliCaptionFollowups, cancelQueuedXiaohongshuCollections } from "../../core/src/index.mjs";
 import { COMMANDS, findCommand, parseArgs } from "../../core/src/commands.mjs";
-import { homePaths } from "../../core/src/home-paths.mjs";
+import { acquireHomeUse, APP_ROOT, homePaths } from "../../core/src/home-paths.mjs";
 import { loadAdapters, buildHandlers, checkAccount, notifyLogin } from "../../core/src/adapters.mjs";
 import { createCoreHandlers, isLocalRelay, qrLoginCapability } from "../../core/src/handlers.mjs";
 import { createPublisherInbox } from "../../core/src/publisher-inbox.mjs";
 import { acquireLock, pidAlive, DIRECT_TRANSFER_SETUP, formatDelivery, formatDeliveryReschedule, formatWorkPush } from "../../core/src/maker-handlers.mjs";
 import { createMakerInbox, createMakerReschedule } from "./maker-inbox.mjs";
 import { formatFeedback } from "../../core/src/stats-feedback.mjs";
-import { daemonSocketAddress, offlineError, probeDaemonSocket, readDaemonReady, startDaemon } from "../../core/src/daemon.mjs";
+import { daemonSocketAddress, offlineError, probeDaemonSocket, readDaemonReady, startDaemon, startSelfCheck } from "../../core/src/daemon.mjs";
 import { platformLabel as rescheduleLabel } from "../../core/src/reschedule.mjs";
 import { statusSnapshot, getAccount, getPublish, getBinding, bindChannel, getFeishuSettings, patchFeishuSettings, getFeishuDelivery, patchFeishuDelivery, setAccountState, platformLabelOf, recordAccountHealth, recordAccountCredentialRef, recordPlatformUid, markAccountLoggedOut, resetStatsPush, uploadState, internationalPublishReviewMessage } from "../../core/src/store.mjs";
 import { feishuState, reportCardFailed, reportCardSent } from "../../core/src/notify.mjs";
@@ -31,8 +32,8 @@ import { readConfig, updateConfig, feishuProfileName, feishuAppId } from "../../
 import { fillAndSendCode, clickLoginButton, setInputValue, pageLoggedIn, readCreatorId } from "./login-xhs.mjs";
 import { NETWORK_LABELS, readNetworkDoctor, doctorReport as buildDoctorReport } from "../../core/src/doctor.mjs";
 import channelFeishu from "../../channel-feishu/src/index.mjs";
-import { browserReady, openAccount, closeAccount, logoutAccount, closeAllAccounts, closeLoginWindow, cookiePersistenceCheck, PROFILE, PORT } from "../../driver-browser/src/index.mjs";
-import { call, callNetworkDoctor, send, ensureDaemon } from "./client.mjs";
+import { accountProfile, DEFAULT_ACCOUNT, browserReady, openAccount, closeAccount, logoutAccount, closeAllAccounts, closeLoginWindow, cookiePersistenceCheck, PORT } from "../../driver-browser/src/index.mjs";
+import { call, callNetworkDoctor, send, ensureDaemon, migratedCli } from "./client.mjs";
 import { createCloudHandlers } from "./cloud.mjs";
 import { createRelayServer } from "../../relay/src/index.mjs";
 import { formatBytes } from "../../relay/src/status.mjs";
@@ -68,6 +69,7 @@ VALUE_FLAGS.add("--time-zone");
 VALUE_FLAGS.add("--seen"); // 确认发布的核对标记，只有完整版用，不进制作机插件
 VALUE_FLAGS.add("--confirm"); // publish delete / work delete 的清单版本
 VALUE_FLAGS.add("--ms"); // TikTok 封面时间
+VALUE_FLAGS.add("--self-check"); // 只由迁移引擎调用
 const { flags, pos } = parseArgv(process.argv.slice(2));
 const has = (flag) => Boolean(flags[flag]);
 const val = (flag) => (typeof flags[flag] === "string" ? flags[flag] : undefined);
@@ -183,7 +185,7 @@ async function doctorReport(network, daemonAddress) {
   }
   const report = buildDoctorReport({
     browserReady,
-    browser: { profile: PROFILE, port: PORT },
+    browser: { profile: accountProfile(DEFAULT_ACCOUNT), port: PORT },
     daemonAddress,
     network,
     adapters: loaded.adapters,
@@ -1187,10 +1189,38 @@ function openBrowser(url) {
   }
 }
 
-// 通道只认 Hifabu 自己的 profile（用户在接入页配置的应用），不碰机器上的其他应用。
-process.env.HIFABU_FEISHU_PROFILE = readEnv("HIFABU_FEISHU_PROFILE") ?? feishuProfileName();
+async function cmdSelfCheck() {
+  const daemon = await startSelfCheck({ id: val("--self-check"), port: Number(val("--port") ?? 8787) });
+  const stop = () => { void daemon.close(); };
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+  try {
+    await daemon.exited;
+  } finally {
+    process.off("SIGINT", stop);
+    process.off("SIGTERM", stop);
+  }
+}
 
-async function cmdServe() {
+async function runMigratedCli(marker) {
+  const { entry, node } = migratedCli(marker);
+  const app = join(marker.location[5], "app");
+  if (existsSync(app) && realpathSync(app) === realpathSync(APP_ROOT)) return false;
+  const child = spawn(node, [entry, ...process.argv.slice(2)], { stdio: "inherit", windowsHide: true });
+  const forward = (signal) => { child.kill(signal); };
+  process.on("SIGINT", forward);
+  process.on("SIGTERM", forward);
+  try {
+    const [code, signal] = await once(child, "exit");
+    process.exitCode = code ?? 128 + (osConstants.signals[signal] ?? 0);
+  } finally {
+    process.off("SIGINT", forward);
+    process.off("SIGTERM", forward);
+  }
+  return true;
+}
+
+async function cmdServe({ marker }) {
   if (!guard()) return;
   if (has("--offline") && has("--detach")) throw new Error("--offline 不支持 --detach：离线服务只在前台跑，用完直接 Ctrl-C");
 
@@ -1212,76 +1242,84 @@ async function cmdServe() {
     return data;
   }
 
-  retireBilibiliCaptionFollowups();
-  cancelQueuedXiaohongshuCollections();
-  const offline = has("--offline");
-  if (offline) {
-    // 环回测试服务也不能把请求重定向到外网。
-    const fetch = globalThis.fetch;
-    globalThis.fetch = async (input, options) => {
-      if (!isLocalRelay(input instanceof Request ? input.url : input)) throw offlineError("fetch");
-      return fetch(input, { ...options, redirect: "error" });
-    };
-  }
-  // 离线模式连适配器都不加载：不会有任何东西能走到真实平台。
-  const { adapters, errors } = offline ? { adapters: [], errors: [] } : await loadAdapters();
-  const log = (m) => (human ? console.log(m) : console.error(m));
-  let inbox;
-  const { relayConnection: machineRelay, publisherIdentity, refreshPublisherInbox, publisherStatsAccess, preparePublisherCredential, ...cloud } = createCloudHandlers({
-    offline, openBrowser, log, credentialsDir: paths().credentials,
-    onPublisherLinked: () => handlers.reportPublisherGroups(),
-    publisherInbox: !offline,
-    onPublisherIdentityChange: () => { void inbox?.identityChanged(); },
-    onSignOut: () => resetStatsPush(null),
-  });
-  await preparePublisherCredential?.().catch((err) => log(`[cloud] ${err.code} ${err.message}`));
-  const uploadQueue = createRelayUploadQueue({
-    log,
-    state: uploadState,
-    connection() {
-      const machine = machineRelay();
-      if (machine) return machine.role === "maker" && machine.url && (!offline || isLocalRelay(machine.url)) ? machine : null;
-      const relay = readConfig().relay;
-      if (typeof relay?.url === "string" && relay.url && typeof relay.push_token === "string" && relay.push_token) {
-        if (offline && !isLocalRelay(relay.url)) return null;
-        return { url: relay.url.replace(/\/+$/, ""), token: relay.push_token };
-      }
-      return null;
-    },
-    onFailure({ id, errorCode, reason, nextStep }) {
-      emit({ type: "delivery.failed", severity: "warn", payload: { id, errorCode, message: reason, nextStep }, dedupeKey: `delivery:${id}:failed` });
-    },
-  });
-  const makerData = homePaths().makerState;
-  const makerInbox = createMakerInbox({
-    dataDir: makerData, pointerPath: join(paths().state, "inbox.json"), offline, remember: false, pidAlive,
-  });
-  const rescheduleDelivery = createMakerReschedule({ inbox: makerInbox, dataDir: makerData, connection: machineRelay, acquireLock, log });
-  const handlers = daemonHandlers(adapters, log, {
-    cloud, machineRelay, uploadQueue, inbox: () => inbox, rescheduleDelivery, offline, publisherStatsAccess,
-  });
-  if (!offline) {
-    inbox = createPublisherInbox({
-      stateDir: paths().state, identity: publisherIdentity, refresh: refreshPublisherInbox,
-      snapshot: handlers.inboxGroupSnapshot, pull: handlers.pullInbox, log,
-      onFailure(payload) {
-        try {
-          emit({ type: "inbox.failed", severity: "warn", payload });
-        } catch {
-          log("[inbox] inbox_event_failed 无法保存收件故障事件");
-        }
-      },
-    });
-  }
   const port = Number(val("--port") ?? 8787);
   const host = has("--lan") ? "0.0.0.0" : "127.0.0.1";
-  updateConfig({ server: { port, host } });
-  // 后台自动更新只在「用安装命令装出来的」程序上有意义；源码目录里（开发）不启动。
-  const autoUpdate = service.installLayout().installed ? {
-    apply: async () => { if (handlers.canClaimPublish()) service.startDetachedUpdate({ onFailure: (error) => log(`[update] 没能开始更新：${error.message}`) }); },
-    busy: activeLogins,
-  } : null;
-  const daemon = await startDaemon({ handlers, log, port, host, channels: offline ? [] : [channelFeishu], doctor: daemonDoctorReport, networkDoctor, offline, autoUpdate, inbox, statsAccess: publisherStatsAccess });
+  const offline = has("--offline");
+  const log = (m) => (human ? console.log(m) : console.error(m));
+  let inbox, handlers, uploadQueue, adapters, errors;
+  const daemon = await startDaemon({ log, port, host, offline, reuseRunning: Boolean(marker), prepare: async () => {
+    retireBilibiliCaptionFollowups();
+    cancelQueuedXiaohongshuCollections();
+    if (offline) {
+      // 环回测试服务也不能把请求重定向到外网。
+      const fetch = globalThis.fetch;
+      globalThis.fetch = async (input, options) => {
+        if (!isLocalRelay(input instanceof Request ? input.url : input)) throw offlineError("fetch");
+        return fetch(input, { ...options, redirect: "error" });
+      };
+    }
+    // 离线模式连适配器都不加载：不会有任何东西能走到真实平台。
+    ({ adapters, errors } = offline ? { adapters: [], errors: [] } : await loadAdapters());
+    const { relayConnection: machineRelay, publisherIdentity, refreshPublisherInbox, publisherStatsAccess, preparePublisherCredential, ...cloud } = createCloudHandlers({
+      offline, openBrowser, log, credentialsDir: paths().credentials,
+      onPublisherLinked: () => handlers.reportPublisherGroups(),
+      publisherInbox: !offline,
+      onPublisherIdentityChange: () => { void inbox?.identityChanged(); },
+      onSignOut: () => resetStatsPush(null),
+    });
+    await preparePublisherCredential?.().catch((err) => log(`[cloud] ${err.code} ${err.message}`));
+    uploadQueue = createRelayUploadQueue({
+      log,
+      state: uploadState,
+      connection() {
+        const machine = machineRelay();
+        if (machine) return machine.role === "maker" && machine.url && (!offline || isLocalRelay(machine.url)) ? machine : null;
+        const relay = readConfig().relay;
+        if (typeof relay?.url === "string" && relay.url && typeof relay.push_token === "string" && relay.push_token) {
+          if (offline && !isLocalRelay(relay.url)) return null;
+          return { url: relay.url.replace(/\/+$/, ""), token: relay.push_token };
+        }
+        return null;
+      },
+      onFailure({ id, errorCode, reason, nextStep }) {
+        emit({ type: "delivery.failed", severity: "warn", payload: { id, errorCode, message: reason, nextStep }, dedupeKey: `delivery:${id}:failed` });
+      },
+    });
+    const makerData = homePaths().makerState;
+    const makerInbox = createMakerInbox({
+      dataDir: makerData, pointerPath: join(paths().state, "inbox.json"), offline, remember: false, pidAlive,
+    });
+    const rescheduleDelivery = createMakerReschedule({ inbox: makerInbox, dataDir: makerData, connection: machineRelay, acquireLock, log });
+    handlers = daemonHandlers(adapters, log, {
+      cloud, machineRelay, uploadQueue, inbox: () => inbox, rescheduleDelivery, offline, publisherStatsAccess,
+    });
+    if (!offline) {
+      inbox = createPublisherInbox({
+        stateDir: paths().state, identity: publisherIdentity, refresh: refreshPublisherInbox,
+        snapshot: handlers.inboxGroupSnapshot, pull: handlers.pullInbox, log,
+        onFailure(payload) {
+          try {
+            emit({ type: "inbox.failed", severity: "warn", payload });
+          } catch {
+            log("[inbox] inbox_event_failed 无法保存收件故障事件");
+          }
+        },
+      });
+    }
+    updateConfig({ server: { port, host } });
+    // 后台自动更新只在「用安装命令装出来的」程序上有意义；源码目录里（开发）不启动。
+    const autoUpdate = service.installLayout().installed ? {
+      apply: async () => { if (handlers.canClaimPublish()) service.startDetachedUpdate({ onFailure: (error) => log(`[update] 没能开始更新：${error.message}`) }); },
+      busy: activeLogins,
+    } : null;
+    return { handlers, channels: offline ? [] : [channelFeishu], doctor: daemonDoctorReport, networkDoctor, autoUpdate, inbox, statsAccess: publisherStatsAccess };
+  } });
+  if (daemon.reused) {
+    const web = `http://127.0.0.1:${daemon.port}`;
+    if (has("--open")) openBrowser(web);
+    log(`Hifabu 守护进程已经在跑：${web}`);
+    return;
+  }
   void handlers.reportPublisherGroups();
   uploadQueue.start();
   if (offline) log("离线模式：不会访问任何平台");
@@ -3099,8 +3137,26 @@ function usage() {
 // ---------------------------------------------------------------- dispatch
 
 const cmd = pos[0];
+let use;
 
 try {
+  if (cmd === "serve" && Object.hasOwn(flags, "--self-check")) {
+    await cmdSelfCheck();
+  } else {
+    use = await acquireHomeUse(process.env, { program: true });
+    if (!(use.waited && use.marker && await runMigratedCli(use.marker))) await dispatch();
+  }
+} catch (err) {
+  reportFailure(err);
+  use?.release();
+  process.exit(1);
+} finally {
+  use?.release();
+}
+
+async function dispatch() {
+  // Read this before starting any channel, from the same layout as the command.
+  process.env.HIFABU_FEISHU_PROFILE = readEnv("HIFABU_FEISHU_PROFILE") ?? feishuProfileName();
   if (!cmd || has("--help") || has("-h")) usage();
   else if (has("--version") || has("-v")) console.log(updates.displayVersion(updates.buildInfo()));
   else if (cmd === "init") cmdInit();
@@ -3108,7 +3164,7 @@ try {
   else if (cmd === "doctor") await cmdDoctor();
   else if (cmd === "commands") cmdCommands();
   else if (cmd === "bootstrap") await cmdBootstrap();
-  else if (cmd === "serve") await cmdServe();
+  else if (cmd === "serve") await cmdServe(use);
   else if (cmd === "demo") await cmdDemo();
   else if (cmd === "service") await cmdService();
   else if (cmd === "version") await cmdVersion();
@@ -3142,7 +3198,9 @@ try {
     usage();
     process.exit(2);
   }
-} catch (err) {
+}
+
+function reportFailure(err) {
   const message = err instanceof Error ? err.message : String(err);
   const details = {};
   for (const key of ["hint", "conflicts", "suggestion", "suggestedAt", "choice", "current", "blocked", "deleted", "requestId"]) if (err[key] != null) details[key] = err[key];
@@ -3152,5 +3210,4 @@ try {
     for (const s of err.suggestion ?? []) console.error(`  建议 ${s.publishId} → ${fmtTime(s.to)}（${s.to}）`);
     if (err.requestId) console.error(`请求编号：${err.requestId}`);
   } else out({ ok: false, error: { code: err.code ?? "error", message, ...details } });
-  process.exit(1);
 }

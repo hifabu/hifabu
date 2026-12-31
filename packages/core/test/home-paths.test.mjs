@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { buildPaths, homePaths, programPaths } from "../src/home-paths.mjs";
+import { acquireHomeUseSync, buildPaths, homePathLayouts, homePaths, migrationDirectory, programPaths } from "../src/home-paths.mjs";
 import { stripRcBlock } from "../../cli/src/service.mjs";
 
 function home(t) {
@@ -102,13 +102,24 @@ test("ACC-brand-12 maker 目录不算发布机数据，有实际冲突时继续�
   }
 });
 
-test("ACC-brand-12 同一进程使用同一套路径，其他 HIFABU_HOME 独立选择", (t) => {
+test("ACC-brand-23 路径只在持锁期间缓存，其他 HIFABU_HOME 独立选择", (t) => {
   const original = home(t);
   const alternate = home(t);
   const first = homePaths({ HIFABU_HOME: original });
-  touch(join(original, ".local", "state", "versekit", "vk.db"));
+  const legacy = join(original, ".local", "state", "versekit", "vk.db");
+  touch(legacy);
   touch(join(alternate, ".local", "state", "versekit", "vk.db"));
-  assert.equal(homePaths({ HIFABU_HOME: original }), first);
+  const env = { HIFABU_HOME: original };
+  assert.equal(homePaths(env).db, legacy);
+  const { release } = acquireHomeUseSync(env);
+  try {
+    const cached = homePaths(env);
+    rmSync(legacy);
+    assert.equal(homePaths(env), cached);
+  } finally {
+    release();
+  }
+  assert.deepEqual(homePaths(env), first);
   assert.equal(homePaths({ HIFABU_HOME: alternate, VK_HOME: original }).db,
     join(alternate, ".local", "state", "versekit", "vk.db"));
 });
@@ -125,6 +136,34 @@ test("ACC-brand-12 从自定义程序目录运行时保留该目录，显式覆�
   assert.deepEqual(buildPaths(runningApp), [
     join(runningApp, ".hifabu-build.json"), join(runningApp, ".versekit-build.json"),
   ]);
+});
+
+test("ACC-brand-23 迁移标记经过主目录链接时，真实路径仍识别为当前已安装程序", (t) => {
+  const root = home(t);
+  const target = join(root, "physical");
+  const linked = join(root, "linked");
+  mkdirSync(target);
+  symlinkSync(target, linked, process.platform === "win32" ? "junction" : "dir");
+  const { legacy, current } = homePathLayouts(linked);
+  const directory = migrationDirectory(linked);
+  const currentApp = join(current.program, "app");
+  const legacyApp = join(legacy.program, "app");
+  for (const dir of [currentApp, legacyApp, directory]) mkdirSync(dir, { recursive: true });
+  writeFileSync(join(directory, "complete.json"), JSON.stringify({
+    version: 1,
+    id: "00000000-0000-4000-a000-000000000001",
+    location: [legacy.config, legacy.state, legacy.program, current.config, current.state, current.program,
+      directory, legacy.db, current.db, legacy.build, current.build],
+    result: {},
+  }));
+
+  const env = { HIFABU_HOME: linked };
+  const currentPaths = programPaths(env, { runningApp: realpathSync(currentApp) });
+  assert.equal(currentPaths.prefix, current.program);
+  assert.equal(currentPaths.installed, true);
+  const legacyPaths = programPaths(env, { runningApp: realpathSync(legacyApp) });
+  assert.equal(legacyPaths.prefix, current.program);
+  assert.equal(legacyPaths.installed, false);
 });
 
 test("ACC-brand-12 卸载可以清理新旧 PATH 标记并保留用户内容", () => {

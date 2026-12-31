@@ -354,7 +354,10 @@ export async function installPrepared({ shellPid, app, node, bin, result }) {
       console.log(process.platform === "win32" ? "› 正在初始化数据库（hifabu init）" : "▸ 初始化数据库（hifabu init）……");
       await invokeInstallCli(scope, prefix, settings, "init", "--human");
       const port = await selectInstallPort(want);
-      if (port !== want) console.log(`▸ 端口 ${want} 被别的程序占用，改用 ${port}`);
+      if (port !== want) {
+        console.log(process.platform === "win32" ? `› 端口 ${want} 被占用，改用 ${port}`
+          : `▸ 端口 ${want} 被别的程序占用，改用 ${port}`);
+      }
       guardChange();
       record.next = { ...settings, port };
       record.servicePhase = "registering";

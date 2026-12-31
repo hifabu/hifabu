@@ -173,13 +173,18 @@ const interruptInstaller = `
   import { join } from "node:path";
   const [phase, entry, parent, stage, prefix] = process.argv.slice(1);
   const rename = fs.renameSync;
+  function checkpoint() {
+    fs.writeFileSync(join(stage, "checkpoint"), phase);
+    const sleeper = new Int32Array(new SharedArrayBuffer(4));
+    while (!fs.existsSync(join(stage, "resume"))) Atomics.wait(sleeper, 0, 0, 20);
+  }
   fs.renameSync = (from, to) => {
     const original = join(prefix, entry);
     const selected = (phase.includes("backup") && from === original) ||
       (phase.includes("publish") && to === original);
-    if (selected && phase.startsWith("before")) process.kill(process.pid, "SIGKILL");
+    if (selected && phase.startsWith("before")) checkpoint();
     rename(from, to);
-    if (selected && phase.startsWith("after")) process.kill(process.pid, "SIGKILL");
+    if (selected && phase.startsWith("after")) checkpoint();
   };
   syncBuiltinESMExports();
   const { installPrepared } = await import(${JSON.stringify(serviceModule)});
@@ -188,6 +193,11 @@ const interruptInstaller = `
     bin: { "bin/biliup.exe": join(stage, "biliup.exe") }, result: join(stage, "result"),
   });
 `;
+
+async function waitCheckpoint(helper, path) {
+  for (let attempt = 0; attempt < 120 && helper.child.exitCode === null && !existsSync(path); attempt++) await sleep(25);
+  assert.ok(existsSync(path), helper.output());
+}
 
 test("ACC-brand-24 真实安装助手在每次备份及发布边界被强制结束后恢复", { timeout: 15000 }, async (t) => {
   const entries = ["node", join("bin", "biliup.exe"), "app"];
@@ -206,6 +216,8 @@ test("ACC-brand-24 真实安装助手在每次备份及发布边界被强制结�
         put(join(download, "biliup.exe"), "new component");
         const helper = start(t, f.env,
           ["--input-type=module", "-e", interruptInstaller, phase, entry, String(process.pid), download, prefix]);
+        await waitCheckpoint(helper, join(download, "checkpoint"));
+        helper.child.kill("SIGKILL");
         const interrupted = await helper.finished;
         assert.equal(interrupted.code, null, interrupted.stderr + interrupted.stdout);
         assert.equal(helper.child.signalCode, "SIGKILL");
@@ -216,6 +228,46 @@ test("ACC-brand-24 真实安装助手在每次备份及发布边界被强制结�
         assert.ok(!existsSync(f.recovery));
       });
     }
+  }
+});
+
+test("ACC-brand-24 更新持锁者或安装脚本中断后，仍在运行的助手停止改动并保留恢复记录", { timeout: 12000 }, async (t) => {
+  for (const role of ["updater", "installer"]) {
+    await t.test(role, async (t) => {
+      const f = tempHome(t);
+      const prefix = f.current.program;
+      const download = join(f.current.root, "download");
+      put(join(prefix, "app", "old"), "old app");
+      put(join(prefix, "bin", "biliup.exe"), "old component");
+      put(join(download, "app", "new"), "new app");
+      put(join(download, "node", "new"), "new node");
+      put(join(download, "biliup.exe"), "new component");
+      const ownsLock = role === "updater";
+      const interrupted = start(t, f.env, ["--input-type=module", "-e", `
+        import { tryMigrationLock } from ${JSON.stringify(pathsModule)};
+        if (process.argv[2] === "updater") console.log(tryMigrationLock(process.argv[1]).id);
+        else console.log("installer");
+        setInterval(() => {}, 1000);
+      `, f.directory, role]);
+      await waitFor(interrupted, ownsLock ? /[a-f\d-]{36}/ : /installer/);
+      const env = ownsLock ? homeChangeEnv({ id: interrupted.output().trim() }, f.env) : f.env;
+      const helper = start(t, env, ["--input-type=module", "-e", interruptInstaller, "after-backup", "app",
+        String(ownsLock ? process.pid : interrupted.child.pid), download, prefix]);
+      await waitCheckpoint(helper, join(download, "checkpoint"));
+      interrupted.child.kill("SIGKILL");
+      await interrupted.finished;
+      put(join(download, "resume"), "");
+      const stopped = await helper.finished;
+      assert.equal(stopped.code, 1);
+      assert.match(stopped.stderr, /已退出/);
+      assert.ok(!existsSync(join(prefix, "app")), "子进程没有在失去上游后发布或还原应用");
+      assert.ok(existsSync(f.recovery));
+      assert.equal(readFileSync(join(prefix, "bin", "biliup.exe"), "utf8"), "old component");
+      const recovered = await start(t, f.env).finished;
+      assert.equal(recovered.code, 0, recovered.stdout + recovered.stderr);
+      assert.equal(readFileSync(join(prefix, "app", "old"), "utf8"), "old app");
+      assert.ok(!existsSync(f.recovery));
+    });
   }
 });
 

@@ -1825,6 +1825,44 @@ test("ACC-delete-18 列表按账号和编号拦截删除记录，异账号和同
   assert.equal(db().prepare("SELECT id FROM post WHERE account_id=? AND external_id=?").get(f.accounts.bilibili, externalId), undefined);
 });
 
+test("ACC-delete-18 只有标题的删除记录不隐藏历史误关联的同名作品，也不补报它的编号", () => {
+  const f = fixture(["同名"]);
+  const now = Date.now();
+  const day = 86400e3;
+  const at = now - 9 * day;
+  const publishId = f.draft("shipinhao", { at });
+  const accountId = f.accounts.shipinhao;
+  const cloudAccount = "fixture-account";
+  publishFixture(publishId, at, "同名");
+  const item = {
+    externalId: "different-post-id", title: "同名", publishedAt: at + 7 * day,
+    source: "api", metrics: { play: 42 },
+  };
+  store.recordListPage(accountId, [item], { capturedAt: now - 2000 });
+  const post = db().prepare("SELECT id, publish_id FROM post WHERE account_id=? AND external_id=?").get(accountId, item.externalId);
+  assert.equal(post.publish_id, publishId, "旧版列表的标题匹配确实建立了关联");
+
+  store.inTransaction(() => store.recordPublishDeletion(db(), { publishId, workId: f.workId, version: "fixture", now, cloudAccount }));
+  const read = () => handlers["stats.posts"]({ group: f.groupId }).rows;
+  assert.deepEqual(read().map(({ externalId, publishId }) => [externalId, publishId]), [[item.externalId, null]]);
+  assert.equal(handlers["stats.post"]({ id: post.id }).fromHifabu, false);
+  assert.ok(store.collectDetailCandidates(accountId, now).includes(item.externalId));
+  assert.deepEqual(store.statsPushDeletions(cloudAccount), []);
+  assert.deepEqual(store.feedbackRecords({ groupId: f.groupId, publishedOnly: true }).posts, []);
+  const [ordinaryPost] = store.statsPushPosts([accountId], now);
+  assert.equal(ordinaryPost.external_id, item.externalId);
+  assert.equal(ordinaryPost.publish_id, null);
+  assert.equal(ordinaryPost.work_id, null);
+
+  store.recordListPage(accountId, [{ ...item, metrics: { play: 84 } }], { capturedAt: now - 1000 });
+  const [after] = read();
+  assert.equal(after.id, post.id);
+  assert.equal(after.latest.metrics.play, 84);
+  assert.equal(after.publishId, null);
+  assert.equal(db().prepare("SELECT publish_id FROM post WHERE id=?").get(post.id).publish_id, null);
+  assert.deepEqual(store.statsPushDeletions(cloudAccount), []);
+});
+
 test("ACC-delete-18 已发布稿拒绝重试、恢复、核实、审批和旧卡，迟到的成功或失败都不改稿", async (t) => {
   const f = fixture();
   const publishId = f.draft("bilibili");

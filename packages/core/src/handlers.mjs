@@ -2663,7 +2663,8 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       if (!store.postStorageReady(conn)) return { group: scope, rows: [], migrationWarning: store.postMigrationWarning(conn) };
       const rows = conn.prepare(
         `SELECT p.id, p.account_id AS accountId, a.platform, p.external_id AS externalId, p.url, p.title,
-                p.published_at AS publishedAt, p.duration_s AS durationS, p.cover_url AS coverUrl, p.publish_id AS publishId,
+                p.published_at AS publishedAt, p.duration_s AS durationS, p.cover_url AS coverUrl,
+                CASE WHEN ${store.publishNotDeleted("p.publish_id")} THEN p.publish_id END AS publishId,
                 p.last_checked_at AS lastCheckedAt, p.gone_at AS goneAt, a.state AS accountState, a.last_collected_at AS lastCollectedAt,
                 s.captured_at AS capturedAt, s.source, s.status, s.metrics_json
            FROM post p JOIN account a ON a.id=p.account_id

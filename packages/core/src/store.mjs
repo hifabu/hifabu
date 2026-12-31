@@ -2277,13 +2277,19 @@ function hasPlatformReceipt({ platform, external_id }) {
     && platform !== "tiktok-api";
 }
 
-function verifiedDeletionExternalId(row) {
-  if (hasPlatformReceipt(row)) return row.external_id;
-  // The official adapter only puts a video URL on a public post ID, never an upload ticket.
-  if (row.platform === "tiktok-api" && RECEIPT_IDS.tiktok.test(row.external_id ?? "") &&
-      row.external_url === `https://www.tiktok.com/@/video/${row.external_id}`) return row.external_id;
-  return null;
-}
+// Use the same receipt rules for local filtering and cloud synchronization.
+// Video Channels used titles as receipts. TikTok API only gives a video URL for a real post ID.
+const verifiedDeletionReceipt = (platform, id, url) => {
+  const digits = `length(${id}) >= 15 AND ${id} NOT GLOB '*[^0-9]*'`;
+  return `CASE
+    WHEN ${platform} IN ('bilibili','bili') AND length(${id}) = 12
+      AND substr(${id}, 1, 2) = 'BV' AND substr(${id}, 3) NOT GLOB '*[^0-9A-Za-z]*' THEN ${id}
+    WHEN ${platform} IN ('douyin','tiktok') AND ${digits} THEN ${id}
+    WHEN ${platform} = 'tiktok-api' AND ${digits} AND ${url} = 'https://www.tiktok.com/@/video/' || ${id} THEN ${id}
+    WHEN ${platform} IN ('xiaohongshu','xhs') AND length(${id}) = 24 AND ${id} NOT GLOB '*[^0-9A-Fa-f]*' THEN ${id}
+    WHEN ${platform} = 'youtube' AND length(${id}) = 11 AND ${id} NOT GLOB '*[^0-9A-Za-z_-]*' THEN ${id}
+  END`;
+};
 
 export function postStorageReady(conn = open()) {
   return conn.prepare("SELECT value FROM meta WHERE key = ?").get(POST_MIGRATION_KEY)?.value === "1";
@@ -2302,6 +2308,12 @@ function postLinkConflict(accountId, externalId, publishIds) {
 }
 
 function linkPost(conn, post, publishIds) {
+  // Callers have already ruled out a deletion of this exact platform post.
+  if (post.publish_id && isPublishDeleted(post.publish_id)) {
+    conn.prepare("UPDATE post SET publish_id = NULL, checkpoint_24h_at = NULL, checkpoint_24h_play = NULL WHERE id = ?")
+      .run(post.id);
+    post.publish_id = null;
+  }
   if (!publishIds.length) return false;
   if (publishIds.length === 1 && post.publish_id === publishIds[0]) return true;
   if (publishIds.length === 1 && !post.publish_id) {
@@ -2555,8 +2567,9 @@ export function recordListPage(accountId, posts, { capturedAt = Date.now(), comp
       const { externalId, url = null, title = null, publishedAt = null, durationS = null, coverUrl = null, source, metrics, status } = item;
       upsert.run(newId("post"), accountId, externalId, url, title, publishedAt, durationS, coverUrl, capturedAt, capturedAt, capturedAt);
       const post = get.get(accountId, externalId);
-      if (publishIds.some((id) => postsByPublish.get(id).size > 1)) postLinkConflict(accountId, externalId, publishIds);
-      else if (linkPost(conn, post, publishIds)) post.publish_id = publishIds[0];
+      const ambiguous = publishIds.some((id) => postsByPublish.get(id).size > 1);
+      if (ambiguous) postLinkConflict(accountId, externalId, publishIds);
+      if (linkPost(conn, post, ambiguous ? [] : publishIds)) post.publish_id = publishIds[0];
       if (capturePost(conn, post, { capturedAt, source, metrics, status }, { carryDetailRates: account.platform === "xiaohongshu" }).id) {
         snapshots += 1;
       }
@@ -2594,10 +2607,10 @@ export function collectDetailCandidates(accountId, at) {
   conn.prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING").run(key, String(at));
   const rows = conn.prepare(
     `SELECT p.external_id AS externalId, COALESCE(pub.published_at, p.published_at) AS publishedAt,
-            p.publish_id IS NOT NULL AS linked, CAST(d.value AS INTEGER) AS detailAt,
+            pub.id IS NOT NULL AS linked, CAST(d.value AS INTEGER) AS detailAt,
             (SELECT json_extract(s.metrics_json, '$.play') FROM post_snapshot s
               WHERE s.post_id = p.id ORDER BY s.captured_at DESC LIMIT 1) AS play
-       FROM post p LEFT JOIN publish pub ON pub.id = p.publish_id
+       FROM post p LEFT JOIN publish pub ON pub.id = p.publish_id AND ${publishNotDeleted("pub.id")}
        LEFT JOIN meta d ON d.key = 'collect.detail_seen:' || p.id
       WHERE p.account_id = ? AND p.gone_at IS NULL AND ${postNotDeleted()}`,
   ).all(accountId);
@@ -2863,13 +2876,13 @@ export function feedbackRecords({ groupId = null, publishedOnly = false, days = 
             w.id AS workId, w.title AS workTitle, c.title AS cutTitle, v.language
        FROM post
        JOIN account a ON a.id = post.account_id AND a.removed_at IS NULL
-       LEFT JOIN publish p ON p.id = post.publish_id
+       LEFT JOIN publish p ON p.id = post.publish_id AND ${NOT_DELETED}
        LEFT JOIN work w ON w.id = p.work_id
        LEFT JOIN cut c ON c.id = p.cut_id
        LEFT JOIN cut_version v ON v.id = p.version_id
        LEFT JOIN post_snapshot s ON s.post_id = post.id
         AND s.captured_at = (SELECT MAX(captured_at) FROM post_snapshot WHERE post_id = post.id)
-      WHERE (? IS NULL OR a.group_id = ?) AND (? = 0 OR post.publish_id IS NOT NULL)
+      WHERE (? IS NULL OR a.group_id = ?) AND (? = 0 OR p.id IS NOT NULL)
         AND COALESCE(post.published_at, p.published_at, post.first_seen_at) >= ? AND ${postNotDeleted("post")}
       ORDER BY a.platform, post.external_id`,
   ).all(groupId, groupId, Number(publishedOnly), now - days * 24 * 3600e3);
@@ -2926,19 +2939,20 @@ export function statsPushPosts(accountIds, now) {
   const conn = open();
   if (!postStorageReady(conn)) throw coded("post_storage_unavailable", postMigrationWarning(conn) ?? "账号作品表还没有初始化");
   const rows = conn.prepare(
-    `SELECT post.*, s.metrics_json, p.published_at AS sent_at, p.work_id, c.title AS cut_title, v.language,
+    `SELECT post.*, s.metrics_json, p.id AS live_publish_id, p.published_at AS sent_at, p.work_id, c.title AS cut_title, v.language,
             delivery.scope, delivery.work_key
        FROM post
        LEFT JOIN post_snapshot s ON s.post_id = post.id AND s.captured_at =
          (SELECT MAX(captured_at) FROM post_snapshot WHERE post_id = post.id)
-       LEFT JOIN publish p ON p.id = post.publish_id
+       LEFT JOIN publish p ON p.id = post.publish_id AND ${NOT_DELETED}
        LEFT JOIN cut c ON c.id = p.cut_id
        LEFT JOIN cut_version v ON v.id = p.version_id
        LEFT JOIN relay_work_key delivery ON delivery.work_id = p.work_id
       WHERE post.account_id IN (SELECT value FROM json_each(?))
         AND COALESCE(post.published_at, p.published_at, post.first_seen_at) >= ? AND ${postNotDeleted("post")}
       ORDER BY post.account_id, post.external_id`,
-  ).all(JSON.stringify(accountIds), now - 400 * DAILY_MS);
+  ).all(JSON.stringify(accountIds), now - 400 * DAILY_MS)
+    .map(({ live_publish_id, ...post }) => ({ ...post, publish_id: live_publish_id }));
   const firstSnapshot = conn.prepare(
     `SELECT captured_at, metrics_json FROM post_snapshot WHERE post_id = ? AND captured_at BETWEEN ? AND ?
        ORDER BY captured_at LIMIT 1`,
@@ -2979,19 +2993,15 @@ export function statsPushDeletions(cloudAccount) {
   if (!cloudAccount) return [];
   const conn = open();
   const rows = conn.prepare(
-    `SELECT p.id, p.external_id, p.external_url, a.platform, d.deleted_at AS deletedAt,
-            outbox.external_id AS receiptId
+    `SELECT p.id, a.platform, d.deleted_at AS deletedAt,
+            COALESCE(outbox.external_id, ${verifiedDeletionReceipt("a.platform", "p.external_id", "p.external_url")}) AS externalId
        FROM publish_deletion_push outbox JOIN publish_deletion d ON d.publish_id = outbox.publish_id
        JOIN publish p ON p.id = d.publish_id JOIN account a ON a.id = p.account_id
       WHERE outbox.cloud_account = ? AND outbox.accepted_at IS NULL
         AND p.state IN ('published','published_limited')
       ORDER BY d.deleted_at, p.id`,
   ).all(cloudAccount);
-  return rows.flatMap((row) => {
-    // A pre-existing list association may have been made by title and time.
-    const externalId = row.receiptId || verifiedDeletionExternalId(row);
-    return externalId ? [{ id: row.id, platform: row.platform, externalId, deletedAt: row.deletedAt }] : [];
-  });
+  return rows.filter(({ externalId }) => externalId != null);
 }
 
 export function acceptStatsPushDeletions(cloudAccount, entries, at) {
@@ -3019,9 +3029,10 @@ export function postDetailView(id, now) {
   const conn = open();
   const row = conn.prepare(
     `SELECT p.id, p.account_id AS accountId, a.platform, p.external_id AS externalId, p.url, p.title,
-            p.published_at AS publishedAt, p.duration_s AS durationS, p.cover_url AS coverUrl, p.publish_id AS publishId,
+            p.published_at AS publishedAt, p.duration_s AS durationS, p.cover_url AS coverUrl, pub.id AS publishId,
             pub.work_id AS workId, pub.cut_id AS cutId, pub.published_at AS sentAt
-       FROM post p JOIN account a ON a.id = p.account_id LEFT JOIN publish pub ON pub.id = p.publish_id
+       FROM post p JOIN account a ON a.id = p.account_id
+       LEFT JOIN publish pub ON pub.id = p.publish_id AND ${publishNotDeleted("pub.id")}
       WHERE p.id = ? AND ${postNotDeleted()}`,
   ).get(id);
   if (!row) return null;
@@ -3085,7 +3096,8 @@ export function postDetailView(id, now) {
       `SELECT p.id, a.platform, p.title, p.url, p.publish_id AS publishId, pub.published_at AS sentAt, a.id AS accountId,
               (SELECT metrics_json FROM post_snapshot s WHERE s.post_id = p.id ORDER BY s.captured_at DESC LIMIT 1) AS metrics_json
          FROM post p JOIN publish pub ON pub.id = p.publish_id JOIN account a ON a.id = p.account_id
-        WHERE pub.work_id = ? AND COALESCE(pub.cut_id, '') = COALESCE(?, '') AND p.id != ? AND a.id != ? AND ${postNotDeleted()}`,
+        WHERE pub.work_id = ? AND COALESCE(pub.cut_id, '') = COALESCE(?, '') AND p.id != ? AND a.id != ?
+          AND ${publishNotDeleted("pub.id")} AND ${postNotDeleted()}`,
     ).all(row.workId, row.cutId, id, row.accountId);
     if (siblings.length) {
       const baselines = new Map(withBaselines(siblings.map((r) => ({ publishId: r.publishId, accountId: r.accountId, publishedAt: r.sentAt })))
@@ -4271,22 +4283,18 @@ export function restorePublish({ publishId }, preflightDraft) {
 export const publishNotDeleted = (publishId) => `NOT EXISTS (SELECT 1 FROM publish_deletion pd WHERE pd.publish_id = ${publishId})`;
 export const NOT_DELETED = publishNotDeleted("p.id");
 
-// 已关联的 post 本身是编号证据。旧视频号回执是同名匹配用的标题，TikTok API 的回执可能是上传号。
+// post.publish_id can come from title matching. Only a verified receipt can identify a deleted platform post.
 const deletedPostIdentity = (accountId, externalId) => `EXISTS (
   SELECT 1 FROM publish_deletion pd JOIN publish deleted_publish ON deleted_publish.id = pd.publish_id
   JOIN account deleted_account ON deleted_account.id = deleted_publish.account_id
   LEFT JOIN publish_deletion_push outbox ON outbox.publish_id = pd.publish_id
-  LEFT JOIN post linked ON linked.publish_id = pd.publish_id AND linked.account_id = deleted_publish.account_id
   WHERE deleted_publish.account_id = ${accountId}
-    AND (linked.external_id = ${externalId} OR outbox.external_id = ${externalId}
-      OR (deleted_publish.external_id = ${externalId} AND (
-        deleted_account.platform NOT IN ('shipinhao', 'tiktok-api')
-        OR (deleted_account.platform = 'tiktok-api' AND deleted_publish.external_url =
-          'https://www.tiktok.com/@/video/' || deleted_publish.external_id))))
+    AND deleted_publish.state IN ('published','published_limited')
+    AND COALESCE(outbox.external_id,
+      ${verifiedDeletionReceipt("deleted_account.platform", "deleted_publish.external_id", "deleted_publish.external_url")}) = ${externalId}
 )`;
 
-export const postNotDeleted = (alias = "p") => `${publishNotDeleted(`${alias}.publish_id`)}
-  AND NOT ${deletedPostIdentity(`${alias}.account_id`, `${alias}.external_id`)}`;
+export const postNotDeleted = (alias = "p") => `NOT ${deletedPostIdentity(`${alias}.account_id`, `${alias}.external_id`)}`;
 
 function isDeletedPlatformPost(conn, accountId, externalId) {
   return Boolean(conn.prepare(`SELECT ${deletedPostIdentity(":account", ":external")} AS deleted`)
@@ -4597,10 +4605,14 @@ export function recordPublishDeletion(conn, { publishId, workId, version, now, c
 }
 
 export function rememberDeletedPublishReceipt(row, { id, url, state }) {
-  if (!PUBLISHED_STATES.has(row.state) || !PUBLISHED_STATES.has(state) || verifiedDeletionExternalId(row)) return;
-  const externalId = verifiedDeletionExternalId({ platform: row.platform, external_id: id, external_url: url });
+  if (!PUBLISHED_STATES.has(row.state) || !PUBLISHED_STATES.has(state)) return;
+  const conn = open();
+  const verify = conn.prepare(`SELECT ${verifiedDeletionReceipt(":platform", ":id", ":url")} AS externalId`);
+  const platform = row.platform;
+  if (verify.get({ platform, id: row.external_id, url: row.external_url }).externalId != null) return;
+  const { externalId } = verify.get({ platform, id, url });
   if (externalId) {
-    open().prepare("UPDATE publish_deletion_push SET external_id = ? WHERE publish_id = ? AND external_id IS NULL")
+    conn.prepare("UPDATE publish_deletion_push SET external_id = ? WHERE publish_id = ? AND external_id IS NULL")
       .run(externalId, row.id);
   }
 }

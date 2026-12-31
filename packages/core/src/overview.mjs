@@ -466,12 +466,18 @@ export function listWorksInScope(works, groupId) {
     .map((w) => {
       if (!mine.has(w.id)) return w;
       // 平台列表和有倍数的平台稿都只留这个组的（别的组账号的倍数不该出现在这里）。
-      const keep = new Set(mineRows.get(w.id).map((r) => r.publishId));
+      const times = new Map(w.platformList.map((p) => [p.publishId, p]));
+      const platformList = mineRows.get(w.id).map((p) => {
+        // 沿用 workView 已算好的建议、顺延和实际时间，按稿编号取本组读数。
+        const { scheduledAt = null, originalAt = null, publishedAt = null, timeSource = null } = times.get(p.publishId) ?? {};
+        return { ...p, scheduledAt, originalAt, publishedAt, timeSource };
+      });
+      const keep = new Set(platformList.map((r) => r.publishId));
       return {
         ...w,
         publishes: mine.get(w.id).length,
         status: deriveStatus(mine.get(w.id)),
-        platformList: mineRows.get(w.id),
+        platformList,
         compared: (w.compared ?? []).filter((c) => keep.has(c.publishId)),
       };
     });

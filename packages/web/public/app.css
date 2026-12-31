@@ -15,6 +15,9 @@
 *{box-sizing:border-box;margin:0;padding:0}
 /* display:flex/grid 会盖掉 hidden，这里强制生效 */
 [hidden]{display:none!important}
+.delete-menu{width:max-content;min-width:min(160px,calc(100vw - 16px));max-width:min(260px,calc(100vw - 16px));max-height:calc(100dvh - 16px);overflow:auto}
+.delete-menu .delete-menu-note{display:block;padding:6px 8px;white-space:normal;overflow-wrap:anywhere;font-size:13px;color:var(--ink2)}
+[data-delete-slot]:empty{display:none}
 .publish-selection,.publish-batch-actions{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px}
 .publish-selection{margin-bottom:8px}
 .publish-check{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-width:44px;min-height:44px;flex:none;cursor:pointer;font-size:13px}

@@ -7,6 +7,7 @@
 // - work.list（有组与无组）向后兼容返回 error / coveredBy / ackedAt
 import test from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -322,6 +323,113 @@ test("ACC-works-date-01 每行写「上传于 <日期> <时间>」，用 created
   assert.deepEqual(ids(), ["w_none", "w_old"], "筛选只看状态");
 });
 
+test("ACC-works-date-02 列表发布摘要区分计划、原定、建议和实际发布时间", async () => {
+  const early = new Date(2040, 0, 2, 9, 5).getTime();
+  const late = early + 2 * 60e3;
+  const past = new Date(2020, 2, 4, 9, 5).getTime();
+  const planned = { platform: "bilibili", state: "pending_confirm", scheduledAt: early, timeSource: "delivery" };
+  const other = { ...planned, platform: "youtube", timeSource: "user" };
+  const suggested = { ...other, timeSource: "system" };
+  const overdue = { ...planned, originalAt: past };
+  const sent = { ...planned, state: "published", publishedAt: past };
+  const secondSent = { ...other, state: "published_limited", publishedAt: past + 60e3 };
+  const skipped = { ...planned, state: "skipped", scheduledAt: past };
+  const canceled = { ...planned, state: "canceled", scheduledAt: past };
+  const covered = { ...planned, state: "failed", scheduledAt: past, coveredBy: { publishId: "sent" } };
+  const cases = [
+    ["同一时间", [planned, other], "计划 01-02 周一 09:05 发布"],
+    ["不同时间", [{ ...other, scheduledAt: late }, planned, skipped, canceled], "计划 01-02 周一 09:05 起发布"],
+    ["建议时间最早", [suggested, { ...planned, scheduledAt: late }], "建议 01-02 周一 09:05 发布"],
+    ["原定时间已过并顺延", [overdue, other], "原定 03-04 周三 09:05"],
+    ["已确认过点", [{ ...planned, state: "queued", scheduledAt: past }], "原定 03-04 周三 09:05"],
+    ["全部发完", [secondSent, sent, skipped, canceled, covered], "发布于 03-04 周三 09:05", "B站 03-04 周三 09:05、YouTube 03-04 周三 09:06"],
+    ["同一分钟发完", [{ ...secondSent, publishedAt: past + 20e3 }, sent], "发布于 03-04 周三 09:05"],
+    ["部分已发，其余计划", [sent, other], "已发 1 个 · 其余计划 01-02 周一 09:05 发布"],
+    ["部分已发，其余建议", [sent, suggested], "已发 1 个 · 其余建议 01-02 周一 09:05 发布"],
+    ["部分已发，其余已过点", [secondSent, overdue], "已发 1 个 · 其余原定 03-04 周三 09:05"],
+    ["发过但缺实际时间", [{ ...sent, publishedAt: null }], null],
+    ["有实际记录时只展示有时间的", [{ ...sent, publishedAt: null }, secondSent], "发布于 03-04 周三 09:06"],
+    ["全部挂起或不发", [skipped, canceled], null],
+  ];
+  const page = await renderWorksList(cases.map(([title, platformList], i) => ({ id: `w${i}`, title, createdAt: past, platformList })));
+  const rows = [...page.listHtml().matchAll(/<a class="wrow"[\s\S]*?<\/a>/g)].map((m) => m[0]);
+  assert.equal(rows.length, cases.length);
+  for (const [i, [label, , summary, detail]] of cases.entries()) {
+    const row = rows[i];
+    assert.equal(row.match(/class="publish-date"[^>]*>([^<]*)<\/span>/)?.[1] ?? null, summary, label);
+    assert.match(row, /class="faint">上传于 03-04 周三 09:05<\/div>/, label);
+    if (summary) assert.ok(row.indexOf(summary) < row.indexOf("上传于"), label);
+    if (detail) {
+      assert.ok(row.includes(`title="${detail}" aria-hidden="true"`), label);
+      assert.ok(row.includes(`class="sr">${summary}，${detail}</span>`), label);
+    } else {
+      assert.doesNotMatch(row, /class="publish-date" title=|class="sr"/, label);
+    }
+  }
+});
+
+test("ACC-works-date-02 两条 work.list 路径共用顺延和系统建议读数，保留缺失的实际时间", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "vk-works-times-"));
+  const prevHome = process.env.HIFABU_HOME;
+  process.env.HIFABU_HOME = home;
+  const core = await import("../src/index.mjs");
+  t.after(() => {
+    core.close();
+    if (prevHome === undefined) delete process.env.HIFABU_HOME;
+    else process.env.HIFABU_HOME = prevHome;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const store = await import("../src/store.mjs");
+  const { createCoreHandlers } = await import("../src/handlers.mjs");
+  core.migrate();
+  const handlers = createCoreHandlers({ adapters: [], log: () => {} });
+  const group = handlers["group.add"]({ name: "本组" });
+  const foreign = handlers["group.add"]({ name: "另一组" });
+  const asset = join(home, "clip.mp4");
+  writeFileSync(asset, "demo");
+  const work = handlers["work.add"]({
+    title: "列表时间",
+    cuts: [{ title: "成片", versions: [{ language: "zh", asset }] }],
+  });
+  const publish = (platform, name, opts, groupName = group.name) => {
+    const account = handlers["account.add"]({ platform, name, group: groupName });
+    return store.createPublish({ workId: work.id, cutId: work.work.cuts[0].id, accountId: account.id, ...opts });
+  };
+  const originalAt = now - 3600e3;
+  const delivery = publish("bilibili", "B站号", { scheduledAt: originalAt, requestedAt: originalAt });
+  const system = publish("douyin", "抖音号", { scheduledAt: null });
+  const legacy = publish("youtube", "YouTube 号", { scheduledAt: originalAt, timeSource: "user" });
+  const sent = publish("xiaohongshu", "小红书号", { scheduledAt: originalAt, timeSource: "user" });
+  const outOfGroup = publish("bilibili", "另一组的 B站号", { scheduledAt: originalAt }, foreign.name);
+  const db = core.open();
+  db.prepare("UPDATE publish SET state = 'published', published_at = ? WHERE id = ?").run(null, legacy.id);
+  db.prepare("UPDATE publish SET state = 'published', published_at = ? WHERE id = ?").run(originalAt + 60e3, sent.id);
+
+  const raw = store.listWorks().find((w) => w.id === work.id).platformList;
+  const scoped = handlers["work.list"]({ group: group.name }).works.find((w) => w.id === work.id).platformList;
+  assert.ok(raw.some((p) => p.publishId === outOfGroup.id));
+  assert.ok(!scoped.some((p) => p.publishId === outOfGroup.id));
+  const detail = store.showWork(work.id).cuts[0].publishes;
+  for (const list of [raw, scoped]) {
+    const times = (id) => {
+      const { scheduledAt, originalAt, publishedAt, timeSource } = list.find((p) => p.publishId === id);
+      return { scheduledAt, originalAt, publishedAt, timeSource };
+    };
+    const shifted = detail.find((p) => p.id === delivery.id);
+    assert.ok(shifted.scheduledAt > now);
+    assert.deepEqual(times(delivery.id), { scheduledAt: shifted.scheduledAt, originalAt, publishedAt: null, timeSource: "delivery" });
+    const suggestion = detail.find((p) => p.id === system.id).suggestedAt;
+    assert.ok(suggestion > now);
+    assert.deepEqual(times(system.id), { scheduledAt: suggestion, originalAt: null, publishedAt: null, timeSource: "system" });
+    assert.deepEqual(times(legacy.id), { scheduledAt: originalAt, originalAt: null, publishedAt: null, timeSource: "user" });
+    assert.equal(times(sent.id).publishedAt, originalAt + 60e3);
+  }
+  assert.equal(store.getPublish(delivery.id).scheduled_at, originalAt, "读数顺延不写库");
+  assert.equal(store.getPublish(system.id).scheduled_at, null, "系统建议不写库");
+});
+
 test("ACC-delete-14 全选覆盖全部搜索结果，搜索或筛选更新时移除不可见选择", async () => {
   const works = Array.from({ length: 50 }, (_, i) => ({
     id: `work-${i}`, title: i < 48 ? `同一系列 ${i}` : `另一系列 ${i}`,
@@ -348,22 +456,33 @@ test("ACC-delete-14 全选覆盖全部搜索结果，搜索或筛选更新时移
 
 const skipBrowser = browserReady() ?? (process.env.CI === "true" ? "CI 不跑真浏览器用例（实例竞态）" : false);
 
-test("ACC-works-date-01 1360 和 390 两种宽度不溢出，上传时间完整可见（真浏览器）", { skip: skipBrowser, timeout: 90e3 }, async () => {
+test("ACC-works-date-01/02、ACC-works-menu-01 1360 和 390 两种宽度的日期和菜单（真浏览器）", { skip: skipBrowser, timeout: 90e3 }, async (t) => {
   const home = mkdtempSync(join(tmpdir(), "vk-works-date-"));
   const prevHome = process.env.HIFABU_HOME;
   process.env.HIFABU_HOME = home;
   const group = { id: "g1", name: "测试组" };
+  const createdAt = new Date(2020, 11, 28, 23, 59).getTime();
   const platformList = ["xiaohongshu", "bilibili", "douyin", "shipinhao", "tiktok", "youtube"]
-    .map((platform, i) => ({ publishId: `p${i}`, platform, state: "pending_confirm", cutId: "c1" }));
-  const works = [{ id: "w1", title: "很长的作品标题".repeat(12), createdAt: new Date(2020, 11, 28, 23, 59).getTime(), status: { key: "awaiting_confirm" }, platformList }];
+    .map((platform, i) => i === 0
+      ? { publishId: "p0", platform, state: "published", publishedAt: createdAt, cutId: "c1" }
+      : { publishId: `p${i}`, platform, state: "pending_confirm", scheduledAt: createdAt, timeSource: "user", cutId: "c1" });
+  const works = [{ id: "w1", title: "很长的作品标题".repeat(12), createdAt, status: { key: "awaiting_confirm" }, platformList }];
+  const work = { id: "w1", title: "作品", createdAt, cuts: [{ id: "c1", publishes: platformList.map((p) => ({ ...p, id: p.publishId })) }] };
+  const longError = "发布机暂时读不到删除清单，请检查发布机是否在线，恢复连接后再试一次。".repeat(3);
   const server = createServer((req, res) => {
     const path = req.url.split("?")[0];
     if (path.startsWith("/api/")) {
-      const body = path === "/api/bootstrap" ? { current: group, groups: [group], accounts: [] } : path === "/api/works" ? { group, works } : {};
+      if (path === "/api/works/w1/delete" && req.method === "POST") {
+        server.emit("delete-preview", (status, body) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body)));
+        return;
+      }
+      const body = path === "/api/bootstrap" ? { current: group, groups: [group], accounts: [] }
+        : path === "/api/works" ? { group, works }
+        : path === "/api/works/w1" ? { group, work } : {};
       res.writeHead(200, { "content-type": "application/json" });
       return res.end(JSON.stringify(body));
     }
-    const file = path === "/works" ? "works.html" : path.slice(1);
+    const file = path === "/works" ? "works.html" : path === "/work" ? "work.html" : path.slice(1);
     try {
       const data = readFileSync(new URL(file, WEB));
       const type = { html: "text/html; charset=utf-8", js: "text/javascript", css: "text/css" }[file.split(".").pop()];
@@ -376,26 +495,35 @@ test("ACC-works-date-01 1360 和 390 两种宽度不溢出，上传时间完整�
   let tab = null;
   try {
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    tab = await openAccount({ accountId: `works-date-${process.pid}`, url: `http://127.0.0.1:${server.address().port}/works`, headless: true });
+    const base = `http://127.0.0.1:${server.address().port}`;
+    tab = await openAccount({ accountId: `works-date-${process.pid}`, url: `${base}/works`, headless: true });
     for (const width of [1360, 390]) {
       await tab.send("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
       await tab.waitFor(`innerWidth === ${width} && document.querySelector(".wrow .faint")`, [], { timeout: 25e3, what: "列表行" });
       const m = await tab.eval(`(() => {
-        const row = document.querySelector(".wrow"), date = row.querySelector(".faint");
-        const box = date.getBoundingClientRect(), outer = row.getBoundingClientRect();
+        const row = document.querySelector(".wrow"), date = row.querySelector(".faint"), publish = row.querySelector(".publish-date");
+        const outer = row.getBoundingClientRect();
         return {
           text: date.textContent,
+          published: publish.textContent,
           page: document.documentElement.scrollWidth - innerWidth,
           row: row.scrollWidth - row.clientWidth,
           cut: date.scrollWidth - date.clientWidth,
-          inside: box.left >= outer.left && box.right <= outer.right && outer.right <= innerWidth,
+          publishCut: publish.scrollWidth - publish.clientWidth,
+          inside: [date, publish].every((item) => {
+            const box = item.getBoundingClientRect();
+            return box.left >= outer.left && box.right <= outer.right && outer.right <= innerWidth;
+          }),
+          muted: getComputedStyle(date).color !== getComputedStyle(publish).color,
         };
       })()`);
       assert.match(m.text, /^上传于 12-28 周一 23:59$/);
+      assert.equal(m.published, "已发 1 个 · 其余原定 12-28 周一 23:59");
       assert.ok(m.page <= 0, `${width}: 页面横向溢出 ${m.page}px`);
       assert.ok(m.row <= 0, `${width}: 列表行溢出 ${m.row}px`);
       assert.ok(m.cut <= 0, `${width}: 上传时间被截掉 ${m.cut}px`);
-      assert.ok(m.inside, `${width}: 上传时间超出列表行`);
+      assert.ok(m.publishCut <= 0, `${width}: 发布时间被截掉 ${m.publishCut}px`);
+      assert.ok(m.inside && m.muted, `${width}: 日期在列表行里，上传时间颜色较淡`);
     }
     const selection = await tab.eval(`(() => {
       const checkbox = document.querySelector("[data-select-work]");
@@ -417,6 +545,51 @@ test("ACC-works-date-01 1360 和 390 两种宽度不溢出，上传时间完整�
     assert.equal(selection.path, "/works");
     await tab.eval(`document.querySelector('[data-view="month"]').click()`);
     await tab.waitFor(`document.querySelector("#work-selection").hidden && !document.querySelector("[data-select-work]")`, [], { timeout: 25e3, what: "日历不显示选择控件" });
+
+    for (const path of ["/works", "/work?id=w1"]) {
+      await tab.goto(base + path);
+      await tab.waitFor(`document.querySelector('summary[data-delete-menu="/api/works/w1/delete"]')`, [], { what: "作品更多操作" });
+      const anchor = `document.querySelector('summary[data-delete-menu="/api/works/w1/delete"]')`;
+      const popup = `${anchor}.nextElementSibling`;
+      const measure = async (width, content) => {
+        await tab.waitFor(`${popup}.textContent.includes(${JSON.stringify(content)})`, [], { what: content });
+        const metrics = await tab.eval(`(() => {
+          const menu = ${popup}, note = menu.querySelector(".delete-menu-note");
+          const box = menu.getBoundingClientRect();
+          const range = document.createRange();
+          if (note) range.selectNodeContents(note);
+          return {
+            width: box.width,
+            visible: box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight,
+            lines: note ? range.getClientRects().length : 0,
+            overflow: menu.scrollWidth > menu.clientWidth,
+          };
+        })()`);
+        assert.ok(metrics.visible && !metrics.overflow, `${path} ${width}: ${content}菜单超出视口`);
+        assert.ok(metrics.width >= 160 && metrics.width <= 260, `${path} ${width}: ${content}菜单宽 ${metrics.width}px`);
+        return metrics;
+      };
+      for (const width of [1360, 390]) {
+        await tab.send("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });
+        const pending = once(server, "delete-preview", { signal: t.signal });
+        await tab.eval(`${anchor}.click()`);
+        assert.equal((await measure(width, "正在查能不能删…")).lines, 1);
+        const [fail] = await pending;
+        fail(500, { error: { message: longError } });
+        const failure = await measure(width, "没查到删除清单：");
+        assert.equal(failure.width, 260);
+        assert.ok(failure.lines > 1 && failure.lines < longError.length / 4, "长句正常换行");
+        const retried = once(server, "delete-preview", { signal: t.signal });
+        await tab.eval(`${popup}.querySelector("[data-delete-slot] button").click()`);
+        assert.equal((await measure(width, "正在查能不能删…")).lines, 1);
+        const [succeed] = await retried;
+        succeed(200, { removesWork: true, delete: [] });
+        await measure(width, "删除作品");
+        assert.ok(await tab.eval(`document.activeElement === ${popup}.querySelector("[data-delete-path]")`));
+        await tab.eval(`${anchor}.click()`);
+        await tab.waitFor(`!${anchor}.parentElement.open && !${popup}.querySelector("[data-delete-slot]").textContent`, [], { what: "关闭菜单" });
+      }
+    }
   } finally {
     await tab?.close?.().catch(() => {});
     await closeAllAccounts({ shutdown: true });

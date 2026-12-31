@@ -5237,7 +5237,7 @@ function approveBatchRows({ cut, all, scope, deleted, when, seen, at, missingClo
     approved,
     perItem,
     ...(held.length ? { held } : {}),
-    ...(blocked.length ? { blocked, message: [`已确认 ${approved.length} 条`, ...blocked.map((b) => `${blockedReason(b)}，没带上`)].join("；") } : {}),
+    ...(blocked.length ? { blocked, message: [`已确认 ${approved.filter((a) => a.state !== "notify_pending").length} 条`, ...blocked.map((b) => `${blockedReason(b)}，没带上`)].join("；") } : {}),
     ...(removed.length ? { removed } : {}),
     ...(incomplete.length ? { incomplete } : {}),
   };

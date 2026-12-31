@@ -203,6 +203,21 @@ test("ACC-words-06 CLI 确认已恢复的 YouTube 稿时如实提示核对发布
       await daemon.close();
     }
   });
+  await t.test("publish.approve 返回的 message 只数真正确认的稿", () => {
+    const f = fixture({ platform: "youtube", offline: true });
+    const { publishId, groupId, workId, handlers } = f;
+    f.unclear();
+    handlers["publish.drop"]({ publishId });
+    handlers["publish.restore"]({ publishId });
+    const ready = addAccount({ groupId, platform: "xiaohongshu", handle: "message-ready" });
+    const banned = addAccount({ groupId, platform: "douyin", handle: "message-banned" });
+    setAccountState(banned.id, "banned");
+    const queued = createPublish({ workId, accountId: ready.id });
+    createPublish({ workId, accountId: banned.id });
+    const res = handlers["publish.approve"]({ cutId: queued.cutId, when: "now" });
+    assert.deepEqual(new Map(res.approved.map((a) => [a.publishId, a.state])), new Map([[publishId, "notify_pending"], [queued.id, "queued"]]));
+    assert.match(res.message, /^已确认 1 条；.*封禁.*没带上/);
+  });
 });
 
 for (const { when, mixed, legacy } of [

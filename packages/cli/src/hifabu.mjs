@@ -2425,12 +2425,7 @@ async function cmdPublish() {
     const mode = has("--now") ? "now" : when;
     const data = await send("publish.approve", { cutId, publishId, when: mode, ...(at != null ? { at } : {}), ...(seen?.length ? { seen } : {}) }, { log });
     if (human) {
-      if (data.blocked?.length) {
-        const confirmed = data.approved.filter((a) => a.state !== "notify_pending").length;
-        const message = confirmed === data.approved.length ? data.message : null;
-        console.log(message ?? [`已确认 ${confirmed} 条`,
-          ...data.blocked.map((b) => `${platformLabelOf(b.platform)}：${b.reason}，没带上`)].join("；"));
-      }
+      if (data.message && !data.already) console.log(data.message);
       const action = data.already ? "" : mode === "now" ? "现在发布 · " : "定时发布 · ";
       for (const a of data.approved) {
         if (a.state === "notify_pending") console.log(`${a.publishId}：${internationalPublishReviewMessage(a.platform)}`);

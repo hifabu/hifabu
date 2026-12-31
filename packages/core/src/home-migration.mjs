@@ -31,7 +31,8 @@ const missing = (file) => lstatSync(file, { throwIfNoEntry: false, bigint: true 
 const mode = (info) => Number(info.mode & 0o7777n);
 const names = (dir) => readdirSync(dir).sort();
 const optionalNames = (dir) => missing(dir) ? names(dir) : [];
-const identity = (info) => info ? [String(info.dev), String(info.ino)].join(":") : null;
+// Device numbers can change across a reboot, so a journal must not rely on them. Preparation checks the volume.
+const identity = (info) => info ? String(info.ino) : null;
 const signature = (info) => info ? [identity(info), info.size, info.mtimeNs, info.mode].join(":") : null;
 
 const messages = {

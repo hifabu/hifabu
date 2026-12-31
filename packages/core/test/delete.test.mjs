@@ -1773,7 +1773,8 @@ function publishFixture(publishId, publishedAt, externalId, state = "published")
 test("ACC-delete-18 已发布稿从作品、日历、今天和数据查询消失，保留排期占用和其他作品的排名", () => {
   const f = fixture(["删除的成片", "还在的成片"]);
   const day = 86400e3;
-  const at = Date.now() - 3 * day;
+  // 两条稿相隔 1 小时，固定在中午，任何时刻运行都落在同一天。
+  const at = new Date(Date.now() - 3 * day).setHours(12, 0, 0, 0);
   const deleted = f.draft("bilibili", { at });
   const live = f.draft("bilibili", { cut: 1, at });
   const accountId = f.accounts.bilibili;

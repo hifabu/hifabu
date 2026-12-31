@@ -3,7 +3,7 @@ import { constants, accessSync, readFileSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { basename, delimiter, extname, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { programPaths } from "./home-paths.mjs";
+import { APP_ROOT, programPaths } from "./home-paths.mjs";
 import { readEnv } from "./env.mjs";
 import { downloadReleaseFile, ReleaseIntegrityError } from "./update.mjs";
 
@@ -70,7 +70,7 @@ function approvedUrl(raw, local = false) {
 }
 
 function readManifest() {
-  const path = readEnv("HIFABU_RELEASE_MANIFEST") || join(app, "release-manifest.json");
+  const path = readEnv("HIFABU_RELEASE_MANIFEST") || join(APP_ROOT, "release-manifest.json");
   try {
     const manifest = JSON.parse(readFileSync(path, "utf8"));
     if (manifest?.schema !== "hifabu.release/1" || !Object.keys(manifest.components ?? {}).length) throw new Error("invalid manifest");

@@ -884,32 +884,43 @@ export function dataDirs() {
   return [p.config, p.state];
 }
 
+function linkedPublisherData({ state, db, socket, log, browserProfile, serviceMeta, daemonReady }) {
+  // A user-created link can share its target with other software. Only remove Hifabu's entries there.
+  const sqliteFiles = (file) => [file, `${file}-journal`, `${file}-shm`, `${file}-wal`];
+  return [
+    ...sqliteFiles(db), ...sqliteFiles(`${socket}.lock`), socket, log, browserProfile, serviceMeta, daemonReady,
+    ...["assets", "evidence", "geo", "inbox-files", "inbox-relay", "inbox-publisher.json", "inbox.json",
+      "install.in-progress", "relay", "relay-inbox", "route-salt", "service.pid", "tasks", "update.lock"]
+      .map((name) => join(state, name)),
+  ];
+}
+
 function purgePublisherData(log) {
-  const { config, state, makerState } = homePaths();
-  const shared = dirname(makerState) === state;
-  const entry = shared ? lstatSync(state, { throwIfNoEntry: false }) : null;
-  const removeEmptyState = shared && (!entry || entry.isDirectory());
+  const paths = homePaths();
+  const { config, state, makerState } = paths;
+  const entry = lstatSync(state, { throwIfNoEntry: false });
   const dirs = [config];
 
-  if (removeEmptyState) {
-    // The maker can create files during uninstall. Only remove the state root if it is empty.
-    const names = entry ? readdirSync(state) : [];
+  if (entry?.isDirectory()) {
     const maker = basename(makerState).toLowerCase();
-    dirs.push(...names.filter((name) => name.toLowerCase() !== maker).map((name) => join(state, name)));
-  } else if (!shared || !entry.isSymbolicLink() || !existsSync(makerState)) {
+    dirs.push(...readdirSync(state).filter((name) => name.toLowerCase() !== maker).map((name) => join(state, name)));
+  } else if (entry?.isSymbolicLink()) {
+    dirs.push(...linkedPublisherData(paths));
+  } else if (entry) {
     dirs.push(state);
   }
 
   log(`--purge：将删除以下发布机数据（库、配置、凭证、浏览器登录）：\n${dirs.map((dir) => `  ${dir}`).join("\n")}`);
   const purged = [];
   for (const dir of dirs) {
-    if (existsSync(dir)) {
-      rmSync(dir, { recursive: !shared || dir !== state, force: true });
+    if (lstatSync(dir, { throwIfNoEntry: false })) {
+      rmSync(dir, { recursive: dir !== state, force: true });
       purged.push(dir);
     }
   }
-  if (removeEmptyState) {
+  if (entry?.isDirectory()) {
     try {
+      // The maker can create its directory during uninstall, so never recursively remove the state root.
       rmdirSync(state);
       return [...purged.filter((dir) => dirname(dir) !== state), state];
     } catch (err) {

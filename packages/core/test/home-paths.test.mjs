@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -44,6 +44,32 @@ test("ACC-brand-12 旧配置、登录态或数据库都让整套路径继续用�
     assert.equal(paths.socket, join(paths.state, "vk.sock"));
     assert.equal(paths.log, join(paths.state, "vk.log"));
     assert.equal(paths.conflict, false);
+  }
+});
+
+test("ACC-brand-12 新配置不可读取时仍使用旧目录，并检查可读的新状态", (t) => {
+  for (const newPublisherState of [false, true]) {
+    const root = home(t);
+    const legacyDb = join(root, ".local", "state", "versekit", "vk.db");
+    const config = join(root, ".config", "hifabu");
+    touch(legacyDb);
+    if (newPublisherState) touch(join(root, ".local", "state", "hifabu", "hifabu.db"));
+    const permissionTest = process.platform !== "win32" && process.getuid() !== 0;
+    if (permissionTest) {
+      touch(join(config, "marker"));
+      chmodSync(config, 0);
+    } else {
+      // A file in place of the directory exercises an unreadable optional probe on Windows and as root.
+      touch(config);
+    }
+    try {
+      assert.throws(() => readdirSync(config), { code: permissionTest ? "EACCES" : "ENOTDIR" });
+      const paths = homePaths({ HIFABU_HOME: root });
+      assert.equal(paths.db, legacyDb);
+      assert.equal(paths.conflict, newPublisherState);
+    } finally {
+      if (permissionTest) chmodSync(config, 0o700);
+    }
   }
 });
 

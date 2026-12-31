@@ -16,11 +16,11 @@ const makerDirectory = "maker";
 const legacyProgram = ".versekit";
 const currentProgram = ".hifabu";
 
-function entries(directory) {
+function entries(directory, { optional = false } = {}) {
   try {
     return readdirSync(directory, { withFileTypes: true });
   } catch (err) {
-    if (err.code === "ENOENT") return [];
+    if (err.code === "ENOENT" || (optional && err.code)) return [];
     throw err;
   }
 }
@@ -43,9 +43,9 @@ function dataLayout(root, name, fileStem) {
   };
 }
 
-function hasPublisherData(layout, { ignoreMaker = false } = {}) {
-  return entries(layout.config).length > 0 ||
-    entries(layout.state).some((entry) => !(ignoreMaker && entry.name === makerDirectory && entry.isDirectory()));
+function hasPublisherData(layout, { ignoreMaker = false, optional = false } = {}) {
+  return entries(layout.config, { optional }).length > 0 ||
+    entries(layout.state, { optional }).some((entry) => !(ignoreMaker && entry.name === makerDirectory && entry.isDirectory()));
 }
 
 /** Keep every caller on the same layout for a given home throughout the process. */
@@ -61,7 +61,8 @@ export function homePaths(env = process.env) {
       ...paths,
       root,
       makerState: join(current.state, makerDirectory),
-      conflict: useLegacy && hasPublisherData(current, { ignoreMaker: true }),
+      // The unselected layout is only inspected to show a notice. It cannot block the old installation.
+      conflict: useLegacy && hasPublisherData(current, { ignoreMaker: true, optional: true }),
     }));
   }
   return selectedHomes.get(resolved);

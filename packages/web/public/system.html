@@ -317,9 +317,13 @@
   async function loadSections(group) {
     ui.sectionErr = null;
     const components = loadComponents();
+    const updateStatus = VK.request("/api/update").catch(() => null);
     if (!group) {
-      const [relay, machine] = await Promise.all([VK.request("/api/relay").catch(() => null), VK.request("/api/machine").catch(() => null), loadFeishu(), components]);
-      ui.egress = null; ui.plan = null; ui.machine = machine; ui.update = null; ui.relay = relay; ui.checktime = null;
+      const [relay, machine, update] = await Promise.all([
+        VK.request("/api/relay").catch(() => null), VK.request("/api/machine").catch(() => null),
+        updateStatus, loadFeishu(), components,
+      ]);
+      ui.egress = null; ui.plan = null; ui.machine = machine; ui.update = update; ui.relay = relay; ui.checktime = null;
       return;
     }
     const previousEgress = ui.egress;
@@ -327,7 +331,7 @@
     const [plan, machine, update, relay, ct, egress] = await Promise.all([
       VK.request(`/api/plan?${q}`).catch((e) => { ui.sectionErr = e.message; return null; }),
       VK.request(`/api/machine?${q}`).catch(() => null),
-      VK.request("/api/update").catch(() => null),
+      updateStatus,
       VK.request("/api/relay").catch(() => null),
       VK.request("/api/login-check/time").catch(() => null),
       VK.request(`/api/egress?${q}`).catch(() => null),

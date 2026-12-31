@@ -206,15 +206,15 @@
 
 <section id="uninstall">
   <h2>How to uninstall</h2>
-  <p>After installation, you can check status on the publishing computer's <strong>System</strong> page. To uninstall, open Terminal on that computer and run <code>hifabu service uninstall --human</code>. This removes the background service and app files and keeps your platform logins, videos, and schedule. Add <code>--purge</code> to remove your local data too.</p>
-  <p>If you want to remove local files manually, Hifabu stores files in these folders on fresh installations. Existing installations keep their original directories.</p>
+  <p>After installation, you can check status on the publishing computer's <strong>System</strong> page. To uninstall, open Terminal on that computer and run <code>hifabu service uninstall --human</code>. This removes the background service and app files and keeps your platform logins, videos, and schedule. Add <code>--purge</code> to remove local publishing data too. This preserves the maker queue and login.</p>
+  <p>Hifabu stores files in these folders on fresh installations. Existing installations keep their original directories.</p>
   <ul>
     <li>Program &amp; private runtime: <code>~/.hifabu</code></li>
     <li>Config &amp; credentials: <code>~/.config/hifabu</code></li>
     <li>Database, browser logins &amp; logs: <code>~/.local/state/hifabu</code></li>
   </ul>
   <p>Uninstalling also signs this device out of Hifabu if it can connect. If the uninstaller says the device is still listed, you can remove it from <a href="../account">My Hifabu</a>.</p>
-  <p class="zh" lang="zh-CN">装好后在发布机的「系统」页查看状态。要卸载，在这台电脑的终端运行 <code>hifabu service uninstall --human</code>。默认保留平台登录、作品和排期，加 <code>--purge</code> 可一起删除本机数据。手动清理可删除上面三个目录（全新安装）。卸载时会尝试注销这台设备，若提示设备还在列表里，可以到<a href="../account">「我的 Hifabu」</a>移除。</p>
+  <p class="zh" lang="zh-CN">装好后在发布机的「系统」页查看状态。要卸载，在这台电脑的终端运行 <code>hifabu service uninstall --human</code>。默认保留平台登录、作品和排期，加 <code>--purge</code> 可一起删除本机发布机数据，并保留制作机队列和登录。卸载时会尝试注销这台设备，若提示设备还在列表里，可以到<a href="../account">「我的 Hifabu」</a>移除。</p>
 </section>
 
 <section id="versions">

@@ -132,6 +132,9 @@ test("ACC-release-05: 下载页全部动态字段取自清单、包含 §3.1 全
   assert.match(uninstall, /发布机的「系统」页查看状态/);
   assert.match(uninstall, /若提示设备还在列表里，可以到<a href="\.\.\/account">「我的 Hifabu」/);
   assert.doesNotMatch(uninstall, /发布机控制台|系统 → 卸载 Hifabu|卸载后别忘了/);
+  assert.doesNotMatch(uninstall, /remove local files manually|手动清理可删除/);
+  assert.match(uninstall, /preserves the maker queue/);
+  assert.match(uninstall, /保留制作机队列/);
   assert.match(htmlA, /同一个网络/);
   assert.match(htmlA, /com\.hifabu\.daemon/);
   assert.match(htmlA, /<details class="verify">/);

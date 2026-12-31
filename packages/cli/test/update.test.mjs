@@ -803,7 +803,9 @@ test("ACC-update-04 新包故意坏掉（起得来、/api 不通过自检）：�
   // 回到了旧版本，服务照常可用
   assert.equal(appVersion(main), "9.9.9");
   assert.ok(!existsSync(join(main.prefix, "app.prev")));
-  assert.equal(JSON.parse(readFileSync(join(main.prefix, "app/.hifabu-build.json"), "utf8")).commit, B);
+  for (const stamp of [".versekit-build.json", ".hifabu-build.json"]) {
+    assert.equal(JSON.parse(readFileSync(join(main.prefix, "app", stamp), "utf8")).commit, B);
+  }
   assert.equal(await status(main.port), 200);
   assert.equal(await status(main.port, "/api/now"), 200, "旧版本的 /api 是好的");
   assert.equal(json(await vk(main, "service", "status")).running, true);

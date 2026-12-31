@@ -406,28 +406,39 @@ test("ACC-install-04：--purge 先列出要删的目录，再删数据", { skip:
   assert.ok(!existsSync(join(h.home, ".local/state/hifabu")));
 });
 
-test("ACC-brand-12 发布机 --purge 保留制作机队列和登录数据", { skip: posixOnly, timeout: 120000 }, async (t) => {
-  const h = await newHome(t);
-  assert.equal((await install(h)).code, 0);
-  const state = join(h.home, ".local/state/hifabu");
-  const maker = join(state, "maker");
-  const queue = join(maker, "queue", "proof.txt");
-  mkdirSync(join(maker, "queue"), { recursive: true });
-  writeFileSync(queue, "queued");
-  writeFileSync(join(maker, "device.json"), "maker login");
-  mkdirSync(join(state, "browser"), { recursive: true });
-  writeFileSync(join(state, "browser", "session"), "publisher login");
-  writeFileSync(join(h.home, ".config/hifabu/credentials/session"), "publisher credential");
+for (const linked of [false, true]) {
+  test(`ACC-brand-12 发布机 --purge 清理${linked ? "链接" : "普通"}状态目录并保留制作机`, { skip: posixOnly, timeout: 120000 }, async (t) => {
+    const h = await newHome(t);
+    const state = join(h.home, ".local/state/hifabu");
+    const linkedTarget = join(h.home, "linked-state");
+    if (linked) {
+      mkdirSync(join(h.home, ".local/state"), { recursive: true });
+      mkdirSync(linkedTarget);
+      symlinkSync(linkedTarget, state);
+      writeFileSync(join(linkedTarget, "unrelated.txt"), "not publisher data");
+    }
+    assert.equal((await install(h)).code, 0);
+    const maker = join(state, "maker");
+    const queue = join(maker, "queue", "proof.txt");
+    mkdirSync(join(maker, "queue"), { recursive: true });
+    writeFileSync(queue, "queued");
+    writeFileSync(join(maker, "device.json"), "maker login");
+    mkdirSync(join(state, "browser"), { recursive: true });
+    writeFileSync(join(state, "browser", "session"), "publisher login");
+    writeFileSync(join(h.home, ".config/hifabu/credentials/session"), "publisher credential");
 
-  const r = await sh(h, vkOf(h), ["service", "uninstall", "--purge", "--human"]);
-  assert.equal(r.code, 0, r.stdout + r.stderr);
-  assert.equal(readFileSync(queue, "utf8"), "queued");
-  assert.equal(readFileSync(join(maker, "device.json"), "utf8"), "maker login");
-  assert.deepEqual(readdirSync(state), ["maker"]);
-  assert.ok(!existsSync(join(h.home, ".config/hifabu")));
-  assert.ok(!existsSync(vkOf(h)));
-  assert.equal(await status(h.port), null);
-});
+    const r = await sh(h, vkOf(h), ["service", "uninstall", "--purge", "--human"]);
+    assert.equal(r.code, 0, r.stdout + r.stderr);
+    assert.equal(readFileSync(queue, "utf8"), "queued");
+    assert.equal(readFileSync(join(maker, "device.json"), "utf8"), "maker login");
+    assert.ok(!existsSync(join(state, "hifabu.db")));
+    assert.deepEqual(readdirSync(state).sort(), linked ? ["maker", "unrelated.txt"] : ["maker"]);
+    if (linked) assert.equal(readFileSync(join(linkedTarget, "unrelated.txt"), "utf8"), "not publisher data");
+    assert.ok(!existsSync(join(h.home, ".config/hifabu")));
+    assert.ok(!existsSync(vkOf(h)));
+    assert.equal(await status(h.port), null);
+  });
+}
 
 test("ACC-release-02：任一文件 SHA-256 不符就停止，首次失败无残留", { skip: posixOnly, timeout: 60000 }, async (t) => {
   for (const path of ["/deps/node.tar.gz", `/${FIRST}/app.tar.gz`, `/${FIRST}/install.sh`, `/${FIRST}/manifest.json`]) {

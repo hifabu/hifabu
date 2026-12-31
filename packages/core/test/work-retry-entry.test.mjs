@@ -64,7 +64,7 @@ test("ACC-cover-01 封面警告出现在作品经过中，发布状态与经过�
     }],
   };
   const { main } = await renderWork(work);
-  assert.match(main.innerHTML, /都发完了/);
+  assert.match(main.innerHTML, /class="wh-sum">上传于 [^<]+ · 发布 1 个平台<\/div>/);
   assert.doesNotMatch(main.innerHTML, /class="st pub"/);
   assert.match(main.innerHTML, /<summary>看经过<\/summary>[\s\S]*B站 已发布[\s\S]*<span class="">B站 封面没设上：封面文件不存在<\/span>/);
   assert.doesNotMatch(main.innerHTML, /class="note bad"|没发出去|再试一次/);
@@ -125,7 +125,7 @@ test("ACC-unconfirmed-01/02/03/04 作品页和确认面板跨平台显示三个�
   for (const { id } of publishes) {
     assert.match(main.innerHTML, new RegExp(`data-publish-id="${id}"[^]*?可能已经发出去了，结果没确认到[^]*?<div class="acts"><div data-review-id="${id}"[^>]*>[^]*?已经发出去了[^]*?没发出去，重发[^]*?不发了`));
   }
-  assert.doesNotMatch(main.innerHTML, /没有发出去|再试一次|0 条等你确认/);
+  assert.doesNotMatch(main.innerHTML, /没有发出去|再试一次|0 条等待确认/);
   await reviewClick(matched.id, "retry");
   assert.deepEqual(calls, [[matched.id, false]]);
   assert.equal(toasts.at(-1), "核对到了，已经发出去，没有重发");
@@ -175,12 +175,12 @@ test("ACC-unconfirmed-01/04 今天页要核对的作品各占一块，写要你�
   }, "today");
   assert.match(main.innerHTML, /焦点作品<\/a><div class="chips sub"><span>3 条要你核对/);
   assert.match(main.innerHTML, /其他作品<\/a><div class="chips sub"><span>1 条要你核对/);
-  assert.match(main.innerHTML, /href="\/work\?id=w_other&amp;cut=c_other">看内容、改标题或时间/);
+  assert.match(main.innerHTML, /class="more-item" href="\/work\?id=w_other&amp;cut=c_other">详细信息/);
   assert.equal((main.innerHTML.match(/data-review-action="confirm"/g) ?? []).length, 4);
   assert.equal((main.innerHTML.match(/可能已经发出去了，结果没确认到/g) ?? []).length, 4);
-  assert.match(main.innerHTML, /data-settle-work="w">都处理完了/);
-  assert.match(main.innerHTML, /data-settle-work="w_other">都处理完了/);
-  assert.doesNotMatch(main.innerHTML, /0 条等你确认|去确认|没有发出去|再试一次/);
+  assert.match(main.innerHTML, /data-settle-work="w">处理完毕/);
+  assert.match(main.innerHTML, /data-settle-work="w_other">处理完毕/);
+  assert.doesNotMatch(main.innerHTML, /0 条等待确认|去确认|没有发出去|再试一次/);
   for (const file of readdirSync(web).filter((name) => /\.(js|html)$/.test(name))) {
     assert.doesNotMatch(source(file), /window\.confirm/);
   }
@@ -192,7 +192,7 @@ test("ACC-unconfirmed-05 只给排队中的稿撤回按钮，正在发的稿保�
   const { main, withdraw, toasts } = await renderWork({ id: "w", title: "作品", cuts: [{ id: "c", title: "成片", publishes: [queued, ...running] }] }, {
     async dropPublish(id) { assert.equal(id, queued.id); queued.state = "canceled"; },
   });
-  assert.match(main.innerHTML, /改<\/button><details class="more-menu">[^]*?data-withdraw="queued">不发了/);
+  assert.match(main.innerHTML, /修改<\/button><details class="more-menu">[^]*?data-withdraw="queued">不发了/);
   assert.equal((main.innerHTML.match(/正在发，停不下来了/g) ?? []).length, 2);
   assert.equal((main.innerHTML.match(/data-withdraw=/g) ?? []).length, 1);
   await withdraw(queued.id);
@@ -282,11 +282,11 @@ test("ACC-problems-12/15 和 ACC-xhs-confirm-03 小红书在普通行中计数�
       { id: "short", title: "短片", versions: [], publishes: [sibling] },
     ],
   });
-  assert.match(main.innerHTML, /class="plat-row"[^>]*data-publish-id="xhs"[^]*改小红书的内容或时间">改<\/button><details class="more-menu">[^]*?data-skip-pub="xhs">不发/);
-  assert.match(main.innerHTML, /短片」里也有一条 <button[^>]*>这条不发/);
-  assert.match(main.innerHTML, /长片」里也有一条 <button[^>]*>这条不发/);
+  assert.match(main.innerHTML, /class="plat-row"[^>]*data-publish-id="xhs"[^]*修改小红书的内容或时间">修改<\/button><details class="more-menu">[^]*?data-skip-pub="xhs">暂时挂起/);
+  assert.match(main.innerHTML, /短片」里也有一条 <button[^>]*>暂时挂起/);
+  assert.match(main.innerHTML, /长片」里也有一条 <button[^>]*>暂时挂起/);
   assert.match(main.innerHTML, /小红书会发两条同一个作品/);
-  assert.match(main.innerHTML, /data-arg="now">现在发这 3 条/);
+  assert.match(main.innerHTML, /data-arg="now">现在发布这 3 条/);
   assert.match(main.innerHTML, /class="solo tkset"/);
 });
 

@@ -17,6 +17,19 @@
 
   const CONNECTION_ERROR = "连不上发布机，可能正在重启";
 
+  // 发布机也服务命令行和飞书。网页只在展示错误时换词，保留错误码和结构化细节。
+  function publishErrorText(path, message) {
+    if (!/^\/api\/(?:today|works|cuts|publishes|calendar)(?:[/?]|$)/.test(path)) return message;
+    return message
+      .replace(/现在就发|现在发(?!布)/g, "现在发布")
+      .replace(/确认，按时间发|按时间发|预约发/g, "定时发布")
+      .replace(/还没定时间/g, "尚未确认发布时间")
+      .replace(/等你确认/g, "等待确认")
+      .replace(/已经先不发了/g, "已挂起")
+      .replace(/(?:这支)?先不发(?!了)/g, "暂时挂起")
+      .replace(/都处理完了/g, "处理完毕");
+  }
+
   async function request(path, { method = "GET", body, signal } = {}) {
     const options = {
       method,
@@ -44,7 +57,7 @@
       // 结构化细节（最近能排的时间、哪条平台稿、超限清单）挂在错误对象上，页面据此在原地说清楚。
       const message = data.error?.message;
       const technical = /\bHTTP\s+\d+\b|\bfailed\s+to\s+fetch\b/i.test(message);
-      const err = new Error(!message || technical ? "请求没成功，请再试一次" : message);
+      const err = new Error(!message || technical ? "请求没成功，请再试一次" : publishErrorText(path, message));
       for (const k of ["code", "suggestedAt", "publishId", "problems", "conflicts", "suggestion", "choice", "current"]) if (data.error?.[k] != null) err[k] = data.error[k];
       throw err;
     }
@@ -434,7 +447,7 @@
 
   /* 确认、改、跳过、重试：每一个都对应 commands.mjs 里的命令，页面不自己拼状态。
    * 成功后由页面重新拉一次 today / work——数字只认服务端那一份。 */
-  /** when：scheduled（预约发，默认）或 now（现在发）。整批在成片面板底栏选（ACC-v3-time-08）。 */
+  /** when：scheduled（定时发布，默认）或 now（现在发布）。整批在成片面板底栏选。 */
   /** seen：页面上看过的每条稿的核对标记，确认时由发布机核对；没有就不带。 */
   async function approveCut(cutId, when = "scheduled", seen = null) {
     if (!cutId) throw new Error("先指定一支成片");

@@ -276,7 +276,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
 
   const PUBLISHED = new Set(["published", "published_limited"]);
   const SCHEDULED = new Set(["queued", "auto_running", "draft_running"]);
-  const FIL = [["all", "全部"], ["awaiting_confirm", "等你确认"], ["scheduled", "排着要发"], ["done", "都发完了"], ["problem", "有问题"]];
+  const FIL = [["all", "全部"], ["awaiting_confirm", "等待确认"], ["scheduled", "排着要发"], ["done", "都发完了"], ["problem", "有问题"]];
   const WDS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
   const VIEWS = [["list", "列表"], ["week", "周"], ["month", "月"]];
   const RANK = { bad: 0, wait: 1, sched: 2, pub: 3 };
@@ -301,12 +301,13 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     // 改时间：打开的小窗、正在拖的卡、提交中、结果还没查清的请求、刚改过的稿。
     pop: null, press: null, drag: null, skipClick: false, busy: false, sending: null, saving: new Set(), moved: new Set(), unsure: [], toast: null,
   };
+  const calendarLabel = (row) => row.cal === "wait" ? "等待确认" : row.calLabel;
   const keyOf = (w) => w.status?.key ?? "none";
 
   const isPublished = (p) => PUBLISHED.has(p.state) && !(forcedPrivate(p) && p.ackedAt == null);
   const isCovered = (p, xs) => Boolean(p.coveredBy) || (canDrop(p) && xs.some(isPublished));
 
-  /** 一句还差什么：与作品页 work.html 同一套计数与说法（ACC-layout-04 / B19 / B20）；都发完的不写、不带颜色。 */
+  /** 一句还差什么：都发完的不写、不带颜色。 */
   function stateText(w) {
     const ps = w.platformList ?? [];
     const drafts = ps.filter((p) => p.state === "draft_pending");
@@ -316,7 +317,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
       const confirms = ps.filter((p) => ["pending_confirm", "notify_pending"].includes(p.state) && !resultUnconfirmed(p)).length;
       return [
         problems ? "bad" : "wait",
-        [review, problems && `有 ${problems} 条出了问题`, confirms && `${confirms} 条等你确认`, draftText(drafts)].filter(Boolean).join(" · "),
+        [review, problems && `有 ${problems} 条出了问题`, confirms && `${confirms} 条等待确认`, draftText(drafts)].filter(Boolean).join(" · "),
       ];
     }
     const problems = ps.filter((p) => !resultUnconfirmed(p) && needsAttention(p)).length;
@@ -325,8 +326,8 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
         return ["bad", problems ? `有 ${problems} 条出了问题` : "出了问题"];
       case "awaiting_confirm": {
         const confirms = ps.filter((p) => ["pending_confirm", "notify_pending"].includes(p.state)).length;
-        const text = [confirms && `${confirms} 条等你确认`, draftText(drafts, !!confirms)].filter(Boolean).join(" · ");
-        return ["wait", text || w.status?.label || "等你确认"];
+        const text = [confirms && `${confirms} 条等待确认`, draftText(drafts, !!confirms)].filter(Boolean).join(" · ");
+        return ["wait", text || "等待确认"];
       }
       case "scheduled": {
         const sched = ps.filter((p) => SCHEDULED.has(p.state)).length;
@@ -338,6 +339,8 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
       }
       case "covered":
         return ["", ""];
+      case "skipped":
+        return ["", "已挂起"];
       case "canceled":
         return ["", "不发了"];
       default:
@@ -357,7 +360,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
       const xs = by.get(k);
       const active = xs.filter((x) => !["skipped", "canceled"].includes(x.state));
       if (!active.length) {
-        return pfBadge(k, "off", xs.every((x) => x.state === "canceled") ? "不发了" : "先不发");
+        return pfBadge(k, "off", xs.every((x) => x.state === "canceled") ? "不发了" : "已挂起");
       }
       const nonCovered = active.filter((x) => !isCovered(x, active));
       const bad = nonCovered.some((x) => canDrop(x) || (forcedPrivate(x) && x.ackedAt == null));
@@ -370,7 +373,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
       const pubd = nonCovered.filter(isPublished).length;
       const coveredByPublished = active.some((x) => x.coveredBy && PUBLISHED.has(x.coveredBy.state));
       if (hasReview || hasAwait) {
-        const tip = hasReview && hasAwait ? "有等你处理的" : hasReview ? "要你核对" : pubd ? `已发 ${pubd} 条，有等你确认的` : "等你确认";
+        const tip = hasReview && hasAwait ? "有等你处理的" : hasReview ? "要你核对" : pubd ? `已发 ${pubd} 条，有等待确认的` : "等待确认";
         return pfBadge(k, "dot-wait", tip);
       }
       if (pubd > 0 || coveredByPublished) {
@@ -429,7 +432,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
       const name = pfName(q.platform);
       const rs = (byDay[k] ?? []).filter((r) => r.platform === q.platform);
       const hidden = q.used - rs.length;
-      return `<div class="qlist"><b>${md(d)} ${esc(name)}有 ${q.used} 条，每天最多 ${q.cap} 条</b>${rs.map((r) => `<a href="${evHref(r)}"><span>${when(r.at).t}</span><span>${esc(r.calLabel)}</span><span>${esc(r.title)}</span></a>`).join("")}${hidden > 0 ? `<div class="sub">另有 ${hidden} 条是现在发或自己发的，不在日历上</div>` : ""}</div>`;
+      return `<div class="qlist"><b>${md(d)} ${esc(name)}有 ${q.used} 条，每天最多 ${q.cap} 条</b>${rs.map((r) => `<a href="${evHref(r)}"><span>${when(r.at).t}</span><span>${esc(calendarLabel(r))}</span><span>${esc(r.title)}</span></a>`).join("")}${hidden > 0 ? `<div class="sub">另有 ${hidden} 条是现在发布或自己发的，不在日历上</div>` : ""}</div>`;
     }
     return "";
   }
@@ -478,12 +481,12 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     const paused = rs.some((r) => r.paused);
     const wait = paused || rs.some((r) => r.cal === "wait");
     const cls = bad ? "bad" : wait ? "wait" : "";
-    const tips = rs.map((r) => `${timeSet(r) ? "" : "建议 "}${when(r.at).t} ${r.calLabel}${r.cutCount > 1 && r.cutTitle ? `（${r.cutTitle}）` : ""}`);
+    const tips = rs.map((r) => `${timeSet(r) ? "" : "建议 "}${when(r.at).t} ${calendarLabel(r)}${r.cutCount > 1 && r.cutTitle ? `（${r.cutTitle}）` : ""}`);
     const cut = rs.every((r) => r.cutId === rs[0].cutId) ? rs[0].cutId : null;
     return {
       cls: cls ? " " + cls : "",
       paused,
-      dot: cls ? `<i class="sdot${bad ? " bad" : ""}" title="${bad ? "出了问题" : paused ? "暂停中" : "等你确认"}" aria-hidden="true"></i>` : "",
+      dot: cls ? `<i class="sdot${bad ? " bad" : ""}" title="${bad ? "出了问题" : paused ? "暂停中" : "等待确认"}" aria-hidden="true"></i>` : "",
       logos: rs.map((r, i) => pfBadge(r.platform, r.cal === "bad" ? "err" : "", tips[i])).join(""),
       href: evHref({ workId: rs[0].workId, cutId: cut }),
       title: `${esc(rs[0].title)}&#10;${esc(rs.map((r, i) => `${pfName(r.platform)} ${tips[i]}`).join("；"))}`,
@@ -651,7 +654,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
   }
 
   const MONTH_CARDS = 3;
-  const DOT_SAY = { bad: "有出问题的", wait: "有等你确认的", sched: "已确认", pub: "已发布" };
+  const DOT_SAY = { bad: "有出问题的", wait: "有等待确认的", sched: "已确认", pub: "已发布" };
   /** 小月历一天的点：红、黄有哪个画哪个；都没有时，还没发完画墨圈，发完画灰点。 */
   function dayDots(cards) {
     const has = new Set(cards.flatMap((c) => c.rows.map((r) => r.cal)));
@@ -1207,7 +1210,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     await redraw();
     if (job.kind === "undo") {
       const back = result.moved.some((m) => m.timeSource === "system");
-      if (back) say({ text: result.moved.every((m) => m.timeSource === "system") ? `已撤销，时间还没定，建议 ${[...new Set(times)].map(fullTime).join("、")}。` : "已撤销，各平台回到原来各自的时间，其中有还没定时间的。" });
+      if (back) say({ text: result.moved.every((m) => m.timeSource === "system") ? `已撤销，尚未确认发布时间，建议 ${[...new Set(times)].map(fullTime).join("、")}。` : "已撤销，各平台回到原来各自的时间，其中有尚未确认发布时间的。" });
       else say({ text: new Set(times).size > 1 ? "已撤销，各平台回到原来各自的时间。" : `已改回 ${fullTime(times[0])}。` });
     } else {
       // 同一天里这个作品发过或正在发的不跟着动，说一句。
@@ -1315,7 +1318,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     const oneDay = new Set(rs.map((r) => dayOf(new Date(r.at)))).size === 1;
     const who = mixed
       ? `现在 ${rs.map((r) => `${pfName(r.platform)} ${timeSet(r) ? "" : "建议 "}${oneDay ? "" : md(new Date(r.at)) + " "}${hm(new Date(r.at))}`).join("、")}。保存后都用下面这个时间。`
-      : `${nameOf(rs)}${rs.length > 1 ? "一起改。" : ""}${unset.length ? `${rs.length > 1 ? "" : " · "}${unset.length < rs.length ? nameOf(unset) : ""}还没定时间，这是建议的时间。` : ""}`;
+      : `${nameOf(rs)}${rs.length > 1 ? "一起改。" : ""}${unset.length ? `${rs.length > 1 ? "" : " · "}${unset.length < rs.length ? nameOf(unset) : ""}尚未确认发布时间，这是建议的时间。` : ""}`;
     const anchor = timeButton(snap.ids);
     anchor?.setAttribute("aria-expanded", "true");
     const pop = timePopup({

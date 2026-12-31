@@ -199,9 +199,9 @@ test("ACC-v3-fid-03/04/05/06 封面、侧栏按平台、墨色主按钮、发布
   // 第三个是选时间小窗自己的确认键（日历和确认共用，ACC-user-time-02）。
   assert.equal(inkOn(panel).filter((t) => t !== "${save}").length, 2, "成片面板每个状态只有一个墨色");
   assert.equal(inkOn(panel).length, 3);
-  assert.ok(inkOn(panel).some((t) => /nowText|^现在发/.test(t)));
+  assert.ok(inkOn(panel).some((t) => /publishNowLabel|^现在发布/.test(t)));
   assert.doesNotMatch(panel, /预约发<\/button>|data-ed="mode"/, "底栏不再有预约发 | 现在发开关（ACC-confirm-fb-07）");
-  assert.match(panel, /按时间发<\/button>/);
+  assert.match(panel, /定时发布<\/button>/);
   assert.match(panel, /data-ed="save"/);
   // 系统页：墨色出现在「这一步要你做的事」上（要重新登录的主按钮、展开的接入账号、短信的发验证码和登录、窗口登录的我登录好了、官方授权、填凭证、接中转）。
   const sysInk = [...system.matchAll(/"([^"]{1,12})", "btn pri"/g)].map((m) => m[1]).sort();

@@ -164,7 +164,7 @@ test("超过当天上限才在表头用红字提示，点了列出是哪几条�
   const open = page.list().match(/<div class="qlist">[\s\S]*?<div class="wk">/)[0];
   assert.match(open, /每天最多 2 条/);
   assert.equal(open.match(/<a href="\/work\?id=w1/g).length, 2);
-  assert.match(open, /另有 1 条是现在发或自己发的，不在日历上/);
+  assert.match(open, /另有 1 条是现在发布或自己发的，不在日历上/);
   await page.click("data-over", "2026-12-03|douyin");
   assert.doesNotMatch(page.list(), /qlist/);
 });

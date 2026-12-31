@@ -73,6 +73,23 @@ test("ACC-brand-12 新配置不可读取时仍使用旧目录，并检查可读�
   }
 });
 
+test("ACC-brand-12 旧目录列不出内容时仍使用旧目录", { skip: process.platform === "win32" || process.getuid() === 0 }, (t) => {
+  for (const [directory, mode] of [["config", 0o300], ["state", 0o300], ["config", 0], ["state", 0]]) {
+    const root = home(t);
+    const paths = { config: join(root, ".config", "versekit"), state: join(root, ".local", "state", "versekit") };
+    touch(join(paths[directory], directory === "config" ? "config.json" : "vk.db"));
+    chmodSync(paths[directory], mode);
+    try {
+      assert.throws(() => readdirSync(paths[directory]), { code: "EACCES" });
+      const selected = homePaths({ HIFABU_HOME: root });
+      assert.equal(selected.config, paths.config);
+      assert.equal(selected.db, join(paths.state, "vk.db"));
+    } finally {
+      chmodSync(paths[directory], 0o700);
+    }
+  }
+});
+
 test("ACC-brand-12 maker 目录不算发布机数据，有实际冲突时继续选择旧数据", (t) => {
   for (const scenario of ["maker alone", "maker and old", "both"]) {
     const root = home(t);

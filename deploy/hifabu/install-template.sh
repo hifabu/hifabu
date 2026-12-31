@@ -224,7 +224,7 @@ main() {
     ' "$path_module" >"$TMP/home-paths" || die "无法读取安装目录" "检查目录权限和程序包"
   else
     # Use the core module's relative paths before the installer has a Node runtime.
-    if ! printf '%s' "$INSTALL_PATH_DEFAULTS" | perl -MJSON::PP -MCwd=getcwd -MErrno=ENOENT -e '
+    if ! printf '%s' "$INSTALL_PATH_DEFAULTS" | perl -MJSON::PP -MCwd=getcwd -MErrno=EACCES,ENOENT,EPERM -e '
       my ($home, $data_home, $explicit) = @ARGV;
       my $paths = decode_json(do { local $/; <STDIN> });
       sub absolute {
@@ -243,6 +243,7 @@ main() {
         my ($dir) = @_;
         if (!opendir(my $entries, $dir)) {
           return 0 if $! == ENOENT;
+          return 1 if $! == EACCES || $! == EPERM;
           die "Cannot read $dir: $!\n";
         } else {
           return scalar grep { $_ ne "." && $_ ne ".." } readdir($entries);

@@ -206,7 +206,7 @@ test("ACC-brand-12 安装器和内核按相同规则解析带符号链接和 .. 
   const script = join(WORK, "paths-only-install.sh");
   writeFileSync(script, renderInstallerPaths(template).replace("@HIFABU_RELEASE_MANIFEST@", "'{}'"));
 
-  for (const misplacedLegacy of [true, false]) {
+  for (const { misplacedLegacy = false, unlisted = false } of [{ misplacedLegacy: true }, {}, { unlisted: true }]) {
     const h = await newHome(t);
     const target = join(h.home, "physical", "subdir");
     mkdirSync(target, { recursive: true });
@@ -215,11 +215,16 @@ test("ACC-brand-12 安装器和内核按相同规则解析带符号链接和 .. 
     const legacyState = join(h.home, misplacedLegacy ? "physical/data" : "data", ".local/state/versekit");
     mkdirSync(legacyState, { recursive: true });
     writeFileSync(join(legacyState, "service.json"), "{}");
+    if (unlisted) chmodSync(legacyState, 0o300);
 
-    const coreMeta = homePaths({ HIFABU_HOME: suppliedRoot }).serviceMeta;
+    let coreMeta, r;
+    try {
+      coreMeta = homePaths({ HIFABU_HOME: suppliedRoot }).serviceMeta;
+      r = await sh(h, "bash", ["-x", script], { env: { HIFABU_HOME: suppliedRoot } });
+    } finally {
+      chmodSync(legacyState, 0o700);
+    }
     assert.equal(coreMeta, join(h.home, "data", ".local/state", misplacedLegacy ? "hifabu" : "versekit", "service.json"));
-
-    const r = await sh(h, "bash", ["-x", script], { env: { HIFABU_HOME: suppliedRoot } });
     assert.equal(r.code, 1, r.stdout + r.stderr);
     assert.match(r.stderr, /无法读取内嵌版本清单/);
     const copied = r.stderr.split("\n").find((line) => line.startsWith("+ cp -p ") && line.includes("service.prev"));
@@ -406,10 +411,18 @@ test("ACC-install-04：--purge 先列出要删的目录，再删数据", { skip:
   assert.ok(!existsSync(join(h.home, ".local/state/hifabu")));
 });
 
-for (const linked of [false, true]) {
-  test(`ACC-brand-12 发布机 --purge 清理${linked ? "链接" : "普通"}状态目录并保留制作机`, { skip: posixOnly, timeout: 120000 }, async (t) => {
+for (const { label, linked = false, legacy = false, withMaker = true } of [
+  { label: "普通状态目录" },
+  { label: "链接状态目录", linked: true },
+  { label: "没有制作机的链接状态目录", linked: true, withMaker: false },
+  { label: "旧状态目录链接", linked: true, legacy: true },
+]) {
+  test(`ACC-brand-12 发布机 --purge 清理${label}并保留其他内容`, { skip: posixOnly, timeout: 120000 }, async (t) => {
     const h = await newHome(t);
-    const state = join(h.home, ".local/state/hifabu");
+    const currentState = join(h.home, ".local/state/hifabu");
+    const state = legacy ? join(h.home, ".local/state/versekit") : currentState;
+    const config = join(h.home, legacy ? ".config/versekit" : ".config/hifabu");
+    const stem = legacy ? "vk" : "hifabu";
     const linkedTarget = join(h.home, "linked-state");
     if (linked) {
       mkdirSync(join(h.home, ".local/state"), { recursive: true });
@@ -418,23 +431,31 @@ for (const linked of [false, true]) {
       writeFileSync(join(linkedTarget, "unrelated.txt"), "not publisher data");
     }
     assert.equal((await install(h)).code, 0);
-    const maker = join(state, "maker");
+    const maker = join(currentState, "maker");
     const queue = join(maker, "queue", "proof.txt");
-    mkdirSync(join(maker, "queue"), { recursive: true });
-    writeFileSync(queue, "queued");
-    writeFileSync(join(maker, "device.json"), "maker login");
+    if (withMaker) {
+      mkdirSync(join(maker, "queue"), { recursive: true });
+      writeFileSync(queue, "queued");
+      writeFileSync(join(maker, "device.json"), "maker login");
+    }
     mkdirSync(join(state, "browser"), { recursive: true });
     writeFileSync(join(state, "browser", "session"), "publisher login");
-    writeFileSync(join(h.home, ".config/hifabu/credentials/session"), "publisher credential");
+    mkdirSync(join(config, "credentials"), { recursive: true });
+    writeFileSync(join(config, "credentials/session"), "publisher credential");
+    assert.ok(existsSync(join(state, `${stem}.db`)));
+    const reservation = join(state, `${stem}.sock.pid`);
+    if (!existsSync(reservation)) writeFileSync(reservation, JSON.stringify({ pid: 999999 }));
 
     const r = await sh(h, vkOf(h), ["service", "uninstall", "--purge", "--human"]);
     assert.equal(r.code, 0, r.stdout + r.stderr);
-    assert.equal(readFileSync(queue, "utf8"), "queued");
-    assert.equal(readFileSync(join(maker, "device.json"), "utf8"), "maker login");
-    assert.ok(!existsSync(join(state, "hifabu.db")));
-    assert.deepEqual(readdirSync(state).sort(), linked ? ["maker", "unrelated.txt"] : ["maker"]);
+    if (withMaker) {
+      assert.equal(readFileSync(queue, "utf8"), "queued");
+      assert.equal(readFileSync(join(maker, "device.json"), "utf8"), "maker login");
+    }
+    assert.deepEqual(readdirSync(state).sort(),
+      [...(withMaker && !legacy ? ["maker"] : []), ...(linked ? ["unrelated.txt"] : [])]);
     if (linked) assert.equal(readFileSync(join(linkedTarget, "unrelated.txt"), "utf8"), "not publisher data");
-    assert.ok(!existsSync(join(h.home, ".config/hifabu")));
+    assert.ok(!existsSync(config));
     assert.ok(!existsSync(vkOf(h)));
     assert.equal(await status(h.port), null);
   });

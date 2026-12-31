@@ -888,7 +888,7 @@ function linkedPublisherData({ state, db, socket, log, browserProfile, serviceMe
   // A user-created link can share its target with other software. Only remove Hifabu's entries there.
   const sqliteFiles = (file) => [file, `${file}-journal`, `${file}-shm`, `${file}-wal`];
   return [
-    ...sqliteFiles(db), ...sqliteFiles(`${socket}.lock`), socket, log, browserProfile, serviceMeta, daemonReady,
+    ...sqliteFiles(db), ...sqliteFiles(`${socket}.lock`), `${socket}.pid`, socket, log, browserProfile, serviceMeta, daemonReady,
     ...["assets", "evidence", "geo", "inbox-files", "inbox-relay", "inbox-publisher.json", "inbox.json",
       "install.in-progress", "relay", "relay-inbox", "route-salt", "service.pid", "tasks", "update.lock"]
       .map((name) => join(state, name)),

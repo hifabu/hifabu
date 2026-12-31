@@ -199,7 +199,9 @@
             $candidate = Join-Path $env:HIFABU_HOME $directory
             if (!(Test-Path -LiteralPath $candidate)) { continue }
             if (!(Test-Path -LiteralPath $candidate -PathType Container)) { throw "无法读取数据目录 $candidate" }
-            if (Get-ChildItem -LiteralPath $candidate -Force | Select-Object -First 1) {
+            try { $occupied = [bool](Get-ChildItem -LiteralPath $candidate -Force | Select-Object -First 1) }
+            catch [System.UnauthorizedAccessException] { $occupied = $true }
+            if ($occupied) {
                 $data = $defaults.legacy
                 break
             }

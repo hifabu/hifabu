@@ -25,6 +25,16 @@ function entries(directory, { optional = false } = {}) {
   }
 }
 
+/** Known files can stay readable in a directory that cannot be listed, so treat it as existing data. */
+function hasLegacyData(layout) {
+  try {
+    return hasPublisherData(layout);
+  } catch (err) {
+    if (err.code === "EACCES" || err.code === "EPERM") return true;
+    throw err;
+  }
+}
+
 function dataLayout(root, name, fileStem) {
   const config = join(root, ".config", name);
   const state = join(root, ".local", "state", name);
@@ -55,7 +65,7 @@ export function homePaths(env = process.env) {
   if (!selectedHomes.has(resolved)) {
     const current = dataLayout(resolved, currentName, currentName);
     const legacy = dataLayout(resolved, legacyName, legacyStem);
-    const useLegacy = hasPublisherData(legacy);
+    const useLegacy = hasLegacyData(legacy);
     const paths = useLegacy ? legacy : current;
     selectedHomes.set(resolved, Object.freeze({
       ...paths,

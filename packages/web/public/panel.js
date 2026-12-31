@@ -7,6 +7,7 @@
 window.VKPanel = function createPanel(state) {
   const VK = window.VK;
   const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const deletePlatformNotice = "只从发布机删除，成片文件还在。平台上的作品还在，要撤下请到平台处理。";
   // 封面不入库，占位图与设计稿一致（docs/design/app.js 的 BLANK）：页面不因为缺图坏掉。
   const BLANK = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480"><rect width="640" height="480" fill="#dcdcd8"/><path d="M290 200l80 40-80 40z" fill="#9a9a95"/></svg>');
   /**
@@ -2075,6 +2076,6 @@ window.VKPanel = function createPanel(state) {
     blocked, blockerHtml, isCopyBlocker, hardBlockers, loginAdvisory, loginAccountId, pendingLoginHtml, reconfirmReason,
     nowBlocked, nowBlockHtml, sendingNow, isEditable, editableOf, withdraw, skipButton, skippedRow, canceledRow, duplicateNotes, duplicateHint,
     canDrop, forcedPrivate, needsAttention, dropMessage, openPublished, publishedLinkLabel, studioLabel, studioHome, studioVideo, markPublic, coverRatioNote, coverRow, detHtml,
-    reloginText, reloginLink, settleWorkButton, settleWork, fitDeleteMenus,
+    reloginText, reloginLink, settleWorkButton, settleWork, fitDeleteMenus, deletePlatformNotice,
   };
 };

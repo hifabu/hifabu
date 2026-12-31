@@ -273,7 +273,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
   const {
     esc, cover, ORDER, pfBadge, pfName, when,
     canDrop, forcedPrivate, resultUnconfirmed, needsAttention, reviewText, draftText, timeSet, timePopup,
-    PER_ITEM, batchOf, hardBlockers, loginAdvisory, needsTime, suggestedConfirmAt, seenOf, reviewMessage, fitDeleteMenus,
+    PER_ITEM, batchOf, hardBlockers, loginAdvisory, needsTime, suggestedConfirmAt, seenOf, reviewMessage, fitDeleteMenus, deletePlatformNotice,
   } = window.VKPanel({ editing: new Set(), ver: new Map() });
   fitDeleteMenus(document.getElementById("list"));
 
@@ -849,9 +849,9 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
       const list = await VK.request(path, { method: "POST", body: {} });
       if (!current()) return;
       if (!(list.removesWork || list.delete?.length)) {
-        const note = list.keep?.length && !list.blocked?.length ? "都已经发过，会保留" : "没有可删的内容";
+        const note = list.blocked?.map(deleteRowReason).join("；") || "没有可删的内容";
         slot.innerHTML = anchor.hasAttribute("data-delete-empty")
-          ? `<span class="delete-menu-note">${note}</span>` : "";
+          ? `<span class="delete-menu-note">${esc(note)}</span>` : "";
         return;
       }
       slot.innerHTML = `<button class="more-item" type="button" data-delete-path="${esc(path)}">${esc(anchor.dataset.deleteLabel)}</button>`;
@@ -896,7 +896,8 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
       const section = (label, rows) => `<p><b>${label}${rows.length} 条</b></p>` +
         (rows.length ? `<ul>${rows.map((row) => `<li>${esc(deleteRowReason(row))}</li>`).join("")}</ul>` : "");
       deleteList.innerHTML = `<p>「${esc(list.title)}」${list.removesWork ? "将从作品列表移除。" : ""}</p>` +
-        section(list.canDelete ? "将删除 " : "可删 ", list.delete) + section("留下 ", list.keep) + section("不能删 ", list.blocked) +
+        section(list.canDelete ? "将删除 " : "可删 ", list.delete) + (list.keep.length ? section("保留历史记录 ", list.keep) : "") +
+        (list.blocked.length ? section("不能删 ", list.blocked) : "") +
         `<p class="sub">${esc(list.note)}</p>`;
       deleteConfirm.disabled = !list.canDelete;
     }
@@ -1055,7 +1056,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
       return plan.preview && plan.canDelete && plan.version
         ? { id, title, plan }
         : { title, reason: plan.workRemoved === true ? "作品已经不在了"
-          : blocked || (plan.keep?.length ? "都已经发过，会保留" : "没收到删除清单") };
+          : blocked || plan.keep?.map(deleteRowReason).join("；") || "没收到删除清单" };
     } catch (err) {
       return { title, reason: err.code === "work_deleted" ? "作品已经不在了" : `没查到删除清单：${err.message}` };
     }
@@ -1067,11 +1068,11 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     const removed = job.items.filter(({ plan }) => plan.removesWork).length;
     const kept = job.items.length - removed;
     batchPlan.innerHTML = `<p>删掉 <b>${removed}</b> 个作品。</p>` +
-      (kept ? `<p>留下 <b>${kept}</b> 个已经发过的作品，只删里面还没发的平台稿。</p>` : "") +
+      (kept ? `<p>部分删除 <b>${kept}</b> 个作品，其中带历史发布记录的稿会保留。</p>` : "") +
       (job.skipped.length
         ? `<details${job.items.length ? "" : " open"}><summary>跳过 ${job.skipped.length} 个作品</summary><ul>${issueList(job.skipped)}</ul></details>`
         : "<p>跳过 0 个作品。</p>") +
-      "<p>已经发到平台上的内容不会被删。</p>";
+      `<p>${esc(deletePlatformNotice)}</p>`;
     batchProgress.textContent = job.items.length ? "" : "这次没有可删的作品，请查看跳过原因。";
     document.getElementById("batch-title").textContent = "批量删除";
     batchConfirm.textContent = `确认删除（${job.items.length} 项）`;
@@ -1122,7 +1123,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
   async function checkWorkAfterMissingResult({ id, plan }) {
     const unknown = { reason: "没收到结果，请到各账号组核对" };
     try {
-      // 不带版本的删除预览涵盖所有账号组。稿件变为留下或不能删时，也仍然在。
+      // 不带版本的删除预览涵盖所有账号组，也包含判定为保留或不能删的稿件。
       const current = await VK.request(deleteWorkPath(id), { method: "POST", body: {} });
       if (current.workRemoved === true) return goneAfterMissingResult;
       const sections = [current.delete, current.keep, current.blocked];
@@ -1221,7 +1222,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     const failed = issues.filter((item) => !item.gone && !item.kept).length;
     issues.push(...job.skipped);
     const message =
-      `删了 ${removed} 个，留下 ${kept} 个，没删成 ${failed} 个，跳过 ${job.skipped.length} 个` +
+      `删了 ${removed} 个${kept ? `，部分删除 ${kept} 个` : ""}，没删成 ${failed} 个，跳过 ${job.skipped.length} 个` +
       (gone ? `。另核对到 ${gone} 个作品已不在列表` : "");
     return { message, issues };
   }

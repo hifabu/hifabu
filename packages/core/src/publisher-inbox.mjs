@@ -83,10 +83,15 @@ function applyDeletionToReceipt(accountId, delivery) {
   if (state !== "ingested" || !workId) return delivery;
   const receipt = getRelayDelivery(`${accountId}.${id}`);
   if (receipt?.state !== "ingested" || receipt.workId !== workId) return delivery;
-  const ids = new Set(["drafts", "created", "updated", "kept"].flatMap((key) =>
+  const ids = new Set(["drafts", "created", "updated", "kept", "deleted"].flatMap((key) =>
     (summary[key] ?? []).map(({ publishId }) => publishId).filter(Boolean)));
-  const publishIds = new Set([...ids].filter((id) => isPublishDeleted(id) && getPublish(id)?.work_id === workId));
-  const updated = withDeliveryDeletion(summary, { workDeleted: isWorkDeleted(workId), publishIds });
+  const deletedStates = new Map();
+  for (const id of ids) {
+    if (!isPublishDeleted(id)) continue;
+    const row = getPublish(id);
+    if (row?.work_id === workId) deletedStates.set(id, row.state);
+  }
+  const updated = withDeliveryDeletion(summary, { workDeleted: isWorkDeleted(workId), deletedStates });
   return updated === summary ? delivery : { ...delivery, summary: updated };
 }
 

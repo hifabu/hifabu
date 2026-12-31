@@ -309,16 +309,20 @@ test("ACC-firstframe-03 副本由原片、封面或其他作品引用时保留",
   for (const { variant } of [first, cover, other]) assert.ok(existsSync(variant));
 });
 
-test("ACC-firstframe-03 有已发布稿时保留作品和副本", async () => {
+test("ACC-firstframe-03 / ACC-delete-17 整件删除已发布稿时清理收件副本，保留原片和发布记录", async () => {
   const item = await receiveForDelete("keep-published", 1);
   approve(item.official);
   core.transitionPublish(item.official, "auto_running", { reason: "offline_test" });
   applyPublishResult(item.official, { state: "published", id: "kept", url: "https://example.invalid/kept", visibility: "private" },
     publishInputFor(item.official), { collect: false });
+  const published = store.getPublish(item.official);
   const result = deleteWork(publisher, item.workId);
-  assert.equal(result.workRemoved, false);
-  assert.deepEqual(result.kept, [item.official]);
-  assert.ok(existsSync(item.variant));
+  assert.equal(result.workRemoved, true);
+  assert.deepEqual(result.kept, []);
+  assert.ok(result.deleted.includes(item.official));
+  assert.deepEqual(store.getPublish(item.official), published);
+  assert.equal(existsSync(item.variant), false);
+  assert.deepEqual(readFileSync(item.original), mp4(1));
 });
 
 test("ACC-firstframe-03 不越过收件目录和符号链接，清理错误不影响已提交的删除", async (t) => {

@@ -53,22 +53,31 @@ export const deletedDeliveryDeclined = { ...publisherDeclined, reason: "发布�
 
 export const deletedWorkMessage = "发布机上已删除，需要的话重新交一次";
 export const deletedDraftMessage = "这条平台稿已在发布机删除，重新交付不会恢复";
+export const deletedPublishedMessage = "已发布，发布机上已删除";
+const wasPublished = (state) => state === "published" || state === "published_limited";
+
+export function deletedDeliveryReceipt(row) {
+  const published = wasPublished(row.state);
+  return { ...row, state: published ? row.state : "canceled", deleted: true,
+    reason: published ? deletedPublishedMessage : deletedDraftMessage };
+}
 
 /** Keep the original delivery and project only irreversible deletions onto its receipt. */
-export function withDeliveryDeletion(summary, { workDeleted, publishIds }) {
-  if (!workDeleted && !publishIds.size) return summary;
-  const isDeleted = (row) => publishIds.has(row.publishId);
-  const deleted = new Map((summary.deleted ?? []).map((row) => [row.publishId, row]));
-  const mark = (rows) => rows.map((row) => {
+export function withDeliveryDeletion(summary, { workDeleted, deletedStates }) {
+  if (!workDeleted && !deletedStates.size) return summary;
+  const deleted = new Map();
+  const isDeleted = ({ publishId }) => deletedStates.has(publishId);
+  const mark = (row) => {
     if (!isDeleted(row)) return row;
-    const canceled = { ...row, state: "canceled", deleted: true, reason: deletedDraftMessage };
-    const { blockers, suggestedAt, timeSource, ...receipt } = canceled;
-    deleted.set(row.publishId, receipt);
-    return canceled;
-  });
+    const marked = deletedDeliveryReceipt({ ...row, state: deletedStates.get(row.publishId) });
+    const { blockers, suggestedAt, timeSource, ...receipt } = marked;
+    deleted.set(row.publishId, { ...deleted.get(row.publishId), ...receipt });
+    return marked;
+  };
+  for (const row of summary.deleted ?? []) deleted.set(row.publishId, mark(row));
   const entries = {};
-  for (const key of ["drafts", "created", "updated", "kept"]) {
-    if (Array.isArray(summary[key])) entries[key] = mark(summary[key]);
+  for (const key of ["created", "updated", "kept", "drafts"]) {
+    if (Array.isArray(summary[key])) entries[key] = summary[key].map(mark);
   }
   // Older makers treat every entry in drafts as still waiting, regardless of state.
   const drafts = workDeleted ? [] : (entries.drafts ?? []).filter((row) => !isDeleted(row));
@@ -87,13 +96,18 @@ export function withDeliveryDeletion(summary, { workDeleted, publishIds }) {
       return !removedDestinations.has(key) || activeDestinations.has(key);
     }) }),
   }));
+  const receipts = [...deleted.values()];
+  const canceled = receipts.filter(({ state }) => !wasPublished(state)).length;
+  const message = canceled === receipts.length
+    ? `已交到发布机。已取消 ${canceled} 条平台稿，发布机上已删除。`
+    : `已交到发布机。${receipts.length} 条平台稿已在发布机删除。`;
   return {
     ...summary, ...entries,
     ...(cuts && { cuts }),
     ...(workDeleted && { workDeleted: true }),
-    deleted: [...deleted.values()], problems,
+    deleted: receipts, problems,
     confirmBlocked: problems.filter(({ blocksConfirm }) => blocksConfirm).length,
-    message: workDeleted ? deletedWorkMessage : `已交到发布机。已取消 ${deleted.size} 条平台稿，发布机上已删除。`,
+    message: workDeleted ? deletedWorkMessage : message,
   };
 }
 
@@ -106,9 +120,12 @@ export function deliveryStatusView(row, { lastPullAt = null, downloadBytesPerSec
     const drafts = summary?.drafts?.length;
     const receivedMessage = summary?.message ?? (drafts == null ? "到了。请在发布机的「今天」页或飞书确认。" : `到了。${drafts} 条等你确认。`);
     const deleted = (summary?.deleted ?? []).filter(({ deleted }) => deleted === true);
-    const details = deleted.map(({ cut, platform, account }) =>
-      `${[cut, copyLabel(platform), account].filter(Boolean).join(" · ")}：${deletedDraftMessage}`);
-    const message = summary?.workDeleted ? deletedWorkMessage : [receivedMessage, ...details].join("\n");
+    const details = deleted.filter(({ state }) => !summary?.workDeleted || wasPublished(state)).map(({ cut, platform, account, state }) => {
+      const target = [cut, platform && copyLabel(platform), account].filter(Boolean).join(" · ");
+      const reason = wasPublished(state) ? deletedPublishedMessage : deletedDraftMessage;
+      return target ? `${target}：${reason}` : reason;
+    });
+    const message = [summary?.workDeleted ? deletedWorkMessage : receivedMessage, ...details].join("\n");
     const label = summary?.workDeleted ? "已删除" : deleted.length && !drafts ? "已交到发布机" : "等你确认";
     return { ...meta, state: "awaiting_confirmation", label,
       summary, reason: row.reason ?? null, message };

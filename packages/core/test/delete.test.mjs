@@ -95,15 +95,15 @@ test("ACC-delete-01 预览列出要删的、要留下的、不能删的和清单
   const before = [dump(), counts()];
   const list = handlers["work.delete"]({ workId: f.workId });
   assert.deepEqual([dump(), counts()], before);
-  assert.deepEqual([list.delete, list.keep, list.blocked].map((rows) => rows.map(({ publishId }) => publishId)), [[pending], [sent], [boxed]]);
+  assert.deepEqual([list.delete, list.keep, list.blocked].map((rows) => rows.map(({ publishId }) => publishId).sort()), [[pending, sent].sort(), [], [boxed]]);
   assert.match(list.version, /^[0-9a-f]{64}$/);
   assert.equal(list.canDelete, false);
-  assert.match(list.delete[0].reason, /没有提交/);
+  assert.match(list.delete.find(({ publishId }) => publishId === pending).reason, /没有提交/);
   assert.match(previewOf(pending).delete[0].reason, /没有提交/);
-  assert.match(list.keep[0].reason, /已经发出去了/);
+  assert.match(list.delete.find(({ publishId }) => publishId === sent).reason, /已经发出去了/);
   assert.match(list.blocked[0].reason, /草稿箱/);
   assert.match(list.blocked[0].nextStep, /草稿箱/);
-  assert.match(list.note, /成片文件还在，平台上的内容不受影响/);
+  assert.match(list.note, /成片文件还在。平台上的作品还在，要撤下请到平台处理/);
 
   const result = remove({ publishId: pending });
   assert.deepEqual([result.state, result.deleted], ["canceled", [pending]]);
@@ -234,8 +234,6 @@ const UNSAFE = {
   "正在发布": ["bilibili", "publishing", (id) => attempt(id)],
   "正在生成平台草稿": ["douyin", "drafting", (id) => move(id, "queued", "draft_running")],
   "任务已被领走": ["bilibili", "claimed", (id) => { move(id, "queued"); core.enqueue({ kind: "publish", targetType: "publish", targetId: id }); running(id); }],
-  "已发布": ["bilibili", "published", (id) => attempt(id, "published")],
-  "已发布但受限": ["youtube", "published", (id) => attempt(id, "published_limited")],
   "已送到平台草稿箱": ["douyin", "in_draft_box", (id) => move(id, "queued", "draft_running", "draft_pending")],
   "草稿箱里的又收走了": ["douyin", "in_draft_box", (id) => move(id, "queued", "draft_running", "draft_pending", "canceled")],
   "等人处理": ["bilibili", "awaiting_manual", (id) => attempt(id, ["notify_pending", "platform_reject"])],
@@ -578,24 +576,52 @@ test("ACC-delete-03 没有开始事件：可以人工确认重发，但不记成
   assert.equal(previewOf(id).blocked[0].code, "unconfirmed");
 });
 
-test("ACC-delete-04 有已发布的：作品和已发布的留下，不清待改内容，采集照旧；其余删掉不能恢复", () => {
+test("ACC-delete-17/18 整件删除已发布和未发布稿，保留已发布稿的原行和成片", () => {
   const f = fixture();
   const sent = f.draft("bilibili");
   const pending = f.draft("youtube");
   attempt(sent, "published");
   const overrides = JSON.stringify({ title: "原文案", pendingEdit: { title: "新文案", deliveryId: "d" } });
   db().prepare("UPDATE publish SET overrides_json = ? WHERE id = ?").run(overrides, sent);
+  const before = row(sent);
   const list = handlers["work.delete"]({ workId: f.workId });
-  assert.deepEqual([list.canDelete, list.removesWork], [true, false]);
+  assert.deepEqual([list.canDelete, list.removesWork], [true, true]);
   const result = handlers["work.delete"]({ workId: f.workId, version: list.version });
-  assert.deepEqual([result.workRemoved, result.deleted, result.kept], [false, [pending], [sent]]);
-  assert.deepEqual([row(sent).state, row(sent).overrides_json], ["published", overrides]);
-  assert.ok(core.enqueue({ kind: "collect", targetType: "publish", targetId: sent }), "采集任务照常能排");
-  const shown = handlers["work.show"]({ workId: f.workId, group: f.groupId }).work;
-  assert.deepEqual(shown.cuts.flatMap((c) => c.publishes.map(({ id }) => id)), [sent]);
-  assert.ok(handlers["work.list"]({ group: f.groupId }).works.some(({ id }) => id === f.workId));
+  assert.deepEqual([result.workRemoved, new Set(result.deleted), result.kept], [true, new Set([pending, sent]), []]);
+  assert.deepEqual(row(sent), before);
+  assert.equal(readFileSync(asset, "utf8"), "video");
+  assert.throws(() => handlers["work.show"]({ workId: f.workId, group: f.groupId }), { code: "work_deleted" });
+  assert.ok(!handlers["work.list"]({ group: f.groupId }).works.some(({ id }) => id === f.workId));
   assert.throws(() => handlers["publish.restore"]({ publishId: pending }), { code: "publish_deleted" });
-  assert.throws(() => remove({ workId: f.workId }), { code: "nothing_to_delete" });
+  assert.deepEqual(remove({ workId: f.workId }), result);
+});
+
+test("ACC-delete-17 已发布和部分可见稿有仍在执行的任务时拒绝删除，包括过期租约", () => {
+  for (const [state, leaseOffset] of [["published", 60e3], ["published_limited", -60e3]]) {
+    const f = fixture();
+    const publishId = f.draft("bilibili");
+    publishFixture(publishId, Date.now() - 1000, "BV0123456789", state);
+    const initial = previewOf(publishId);
+    const run = core.enqueue({ kind: "publish", targetType: "publish", targetId: publishId });
+    db().prepare("UPDATE run SET state = 'running', lease_until = ? WHERE id = ?").run(Date.now() + leaseOffset, run);
+    assert.throws(() => handlers["publish.delete"]({ publishId, version: initial.version }), {
+      code: "delete_list_changed",
+    });
+    for (const [name, args] of [["publish.delete", { publishId }], ["work.delete", { workId: f.workId }]]) {
+      const plan = handlers[name](args);
+      assert.deepEqual([plan.canDelete, plan.blocked[0].publishId, plan.blocked[0].code], [false, publishId, "claimed"]);
+      assert.throws(() => handlers[name]({ ...args, version: plan.version }), { code: "delete_blocked" });
+      assert.equal(store.isPublishDeleted(publishId), false);
+    }
+    db().prepare("UPDATE run SET state = 'done', lease_until = NULL WHERE id = ?").run(run);
+    const before = row(publishId);
+    const result = remove({ publishId });
+    assert.equal(result.workRemoved, true);
+    assert.equal(result.state, state);
+    assert.equal(store.isWorkDeleted(f.workId), true);
+    assert.deepEqual(row(publishId), before);
+    assert.deepEqual(remove({ publishId }), result);
+  }
 });
 
 test("ACC-delete-04 有一条不能删就整次不删，说清是哪条、怎么处理", () => {
@@ -737,14 +763,14 @@ test("ACC-delete-05 改期和取消排期的业务拒绝保留原文案并列出
     for (const deleted of [false, true]) await t.test(`${entry} ${code} ${phase ?? ""} 有删除稿=${deleted}`, () => {
       const f = fixture();
       const id = f.draft("bilibili");
-      if (deleted) remove({ publishId: id });
       if (phase === "running") move(f.draft("xiaohongshu"), "queued", "auto_running");
       if (phase === "claimed") {
         const live = f.draft("xiaohongshu");
         handlers["publish.approve"]({ publishId: live });
         running(live);
       }
-      if (entry === "schedule.cancel" && !phase) f.draft("xiaohongshu");
+      if (!phase) f.draft("xiaohongshu");
+      if (deleted) remove({ publishId: id });
 
       const before = [dump(), counts()];
       const reason = "B站这条已经删除";
@@ -789,8 +815,8 @@ test("ACC-delete-05 批量改时间优先说明已删除并原子拒绝整批", 
 
 test("ACC-delete-05 排期的参数、作品不存在和写库错误不附加删除清单", () => {
   const f = fixture();
-  remove({ publishId: f.draft("bilibili") });
   handlers["publish.approve"]({ publishId: f.draft("xiaohongshu") });
+  remove({ publishId: f.draft("bilibili") });
   const at = Date.now() + 9 * 3600e3;
   const cases = [
     ["schedule.move", { workId: f.workId, at: "无效" }, "E_BAD_TIME"],
@@ -840,9 +866,10 @@ test("ACC-delete-05 领任务时跳过已删除的稿，别的任务照常领", 
 });
 
 test("ACC-delete-05 旧卡片按成片先不发时会说明被删除的平台稿", () => {
-  const f = fixture();
+  const f = fixture(["长片", "另一支"]);
   const id = f.draft("bilibili");
   const [cutId] = f.cutIds;
+  f.draft("youtube", { cut: 1 });
   remove({ publishId: id });
   const before = row(id);
   assert.throws(() => handlers["publish.skip"]({ cutId }),
@@ -981,7 +1008,7 @@ test("ACC-delete-05 旧飞书卡片撤销跳过和保存表单说明被删除的
 test("ACC-delete-05 不带稿件编号的旧表单有删除稿时整张不保存", async (t) => {
   const { cardActions } = await import("../src/cards.mjs");
   for (const scenario of ["同平台第一条已删除", "已删 B 站稿后补了小红书", "没有删除稿"]) await t.test(scenario, async () => {
-    const f = fixture();
+    const f = fixture(["长片", "另一支"]);
     const [cutId] = f.cutIds;
     const first = f.draft("bilibili");
     let second;
@@ -996,6 +1023,7 @@ test("ACC-delete-05 不带稿件编号的旧表单有删除稿时整张不保存
     const key = `legacy-form:${cutId}`;
     const action = { cmd: "card.save_edit", args: { cutId }, key, exp: now + 60e3 };
     const deleted = scenario !== "没有删除稿";
+    if (scenario === "已删 B 站稿后补了小红书") f.draft("youtube", { cut: 1 });
     if (deleted) remove({ publishId: first });
     if (scenario === "已删 B 站稿后补了小红书") second = f.draft("xiaohongshu");
     const before = [dump(), counts()];
@@ -1116,7 +1144,7 @@ test("ACC-delete-08 两页只在展开菜单时查询，处理空结果、重试
     assert.deepEqual([requests[0].path, requests[0].method, requests[0].body], [path, "POST", "{}"]);
     assert.match(slot.innerHTML, /正在查能不能删/);
     const before = handlers["work.delete"]({ workId: f.workId });
-    assert.deepEqual(before.delete.map(({ publishId }) => publishId), [safe]);
+    assert.deepEqual(new Set(before.delete.map(({ publishId }) => publishId)), new Set([safe, sent]));
     requests[0].reject(new Error("发布机暂时连不上"));
     await tick();
     assert.match(slot.innerHTML, /没查到删除清单：发布机暂时连不上/);
@@ -1131,11 +1159,11 @@ test("ACC-delete-08 两页只在展开菜单时查询，处理空结果、重试
     toggle(true);
     const stale = requests[2];
     toggle(false);
-    remove({ publishId: safe });
+    remove({ workId: f.workId });
     toggle(true);
     requests[3].resolve(handlers["work.delete"]({ workId: f.workId }));
     await tick();
-    assert.match(slot.innerHTML, page === "works" ? /都已经发过，会保留/ : /没有可删的内容/);
+    assert.match(slot.innerHTML, /没有可删的内容/);
     stale.resolve(before);
     await tick();
     assert.doesNotMatch(slot.innerHTML, /data-delete-path/);
@@ -1207,8 +1235,14 @@ function batchPage(fixtures, { beforeCommit, commit, recheck } = {}) {
     view: "list",
   };
   const previews = new Map(), commits = [], reads = [];
+  const panelWindow = { VK: {}, addEventListener() {} };
+  runInNewContext(readFileSync(new URL("../../web/public/panel.js", import.meta.url), "utf8"), {
+    window: panelWindow, document: { addEventListener() {} },
+    MutationObserver: class { observe() {} },
+  });
+  const { deletePlatformNotice } = panelWindow.VKPanel({});
   runInNewContext(script, {
-    state, esc: String, pfName: String, shell: {},
+    state, esc: String, pfName: String, shell: {}, deletePlatformNotice,
     document: { getElementById: el, querySelectorAll: () => [] },
     window: { addEventListener: (type, fn) => pageEvents.set(type, fn) },
     load: async () => { loads++; },
@@ -1260,8 +1294,8 @@ test("ACC-delete-14/15 一次预览确认连续删除 50 个作品", async () =>
   assert.equal(page.previews.size, 50);
   assert.equal(page.stats().mostPreviews, 4);
   assert.match(page.el("batch-plan").innerHTML, /删掉 <b>50<\/b> 个作品/);
-  assert.doesNotMatch(page.el("batch-plan").innerHTML, /留下 <b>0<\/b>/);
-  assert.match(page.el("batch-plan").innerHTML, /已经发到平台上的内容不会被删/);
+  assert.doesNotMatch(page.el("batch-plan").innerHTML, /部分删除 <b>0<\/b>/);
+  assert.match(page.el("batch-plan").innerHTML, /平台上的作品还在，要撤下请到平台处理/);
   assert.equal(page.stats().focused, "batch-cancel");
   assert.match(page.el("batch-confirm").textContent, /50/);
   assert.equal(page.commits.length, 0);
@@ -1274,11 +1308,11 @@ test("ACC-delete-14/15 一次预览确认连续删除 50 个作品", async () =>
   assert.equal(page.stats().mostCommits, 1);
   assert.equal(page.stats().loads, 1);
   assert.equal(page.state.selectedWorks.size, 0);
-  assert.match(page.el("batch-summary").textContent, /删了 50 个，留下 0 个，没删成 0 个，跳过 0 个/);
+  assert.match(page.el("batch-summary").textContent, /删了 50 个，没删成 0 个，跳过 0 个/);
   for (const { workId } of works) assert.throws(() => store.showWork(workId), { code: "work_deleted" });
 });
 
-test("ACC-delete-14/15 留下已发布作品、跳过正在发的作品，过期与回执丢失只影响各自作品", async () => {
+test("ACC-delete-14/15/17 删除已发布作品、跳过正在发的作品，过期与回执丢失只影响各自作品", async () => {
   const [whole, runningWork, stale, partial, lost, last] = Array.from({ length: 6 }, () => fixture());
   const published = partial.draft("bilibili");
   const unpublished = partial.draft("youtube");
@@ -1303,8 +1337,8 @@ test("ACC-delete-14/15 留下已发布作品、跳过正在发的作品，过期
     },
   });
   await page.el("batch-delete").fire("click");
-  assert.match(page.el("batch-plan").innerHTML, /删掉 <b>3<\/b> 个作品/);
-  assert.match(page.el("batch-plan").innerHTML, /留下 <b>2<\/b> 个已经发过的作品/);
+  assert.match(page.el("batch-plan").innerHTML, /删掉 <b>5<\/b> 个作品/);
+  assert.doesNotMatch(page.el("batch-plan").innerHTML, /部分删除/);
   const [skippedDraft] = handlers["work.delete"]({ workId: runningWork.workId }).blocked;
   const planText = page.el("batch-plan").innerHTML;
   assert.match(planText, /跳过 1 个作品.*正在发/);
@@ -1315,9 +1349,9 @@ test("ACC-delete-14/15 留下已发布作品、跳过正在发的作品，过期
   await page.el("batch-confirm").fire("click");
   assert.deepEqual(page.commits.map(({ workId }) => workId), [whole, stale, partial, lost, last].map((w) => w.workId));
   assert.equal(page.commits[1].version, page.previews.get(stale.workId).version);
-  assert.match(page.el("batch-summary").textContent, /删了 2 个，留下 2 个，没删成 1 个，跳过 1 个/);
+  assert.match(page.el("batch-summary").textContent, /删了 3 个，没删成 1 个，跳过 1 个。另核对到 1 个作品已不在列表/);
   assert.match(page.el("batch-issues").innerHTML, /请重新查看删除清单/);
-  assert.match(page.el("batch-issues").innerHTML, /没收到结果，重新核对后作品已保留，清单中的待删平台稿已全部清理/);
+  assert.match(page.el("batch-issues").innerHTML, /没收到结果，重新核对后作品已不在列表/);
   assert.deepEqual(page.reads, [lost.workId]);
   assert.deepEqual([...page.state.selectedWorks], [runningWork, stale].map((w) => w.workId));
   assert.deepEqual([published, unpublished, lostPublished, lostDraft, added, pending].map((id) => row(id).state),
@@ -1360,10 +1394,10 @@ test("ACC-delete-15 回执丢失后核对所有账号组，区分仍在、无法
   assert.deepEqual(page.reads, [otherGroup.workId, unknown.workId, gone.workId]);
   assert.equal(row(draft).state, "pending_confirm");
   const issues = page.el("batch-issues").innerHTML;
-  assert.match(issues, /还看到 1 条：长片 · bilibili · @other-group/);
+  assert.match(issues, /还看到 2 条：.*长片 · bilibili · @other-group/);
   assert.match(issues, /没收到结果，请到各账号组核对/);
   assert.match(issues, /没收到结果，重新核对后作品已不在列表/);
-  assert.match(page.el("batch-summary").textContent, /删了 0 个，留下 0 个，没删成 2 个，跳过 0 个。另核对到 1 个作品已不在列表/);
+  assert.match(page.el("batch-summary").textContent, /删了 0 个，没删成 2 个，跳过 0 个。另核对到 1 个作品已不在列表/);
   assert.deepEqual([...page.state.selectedWorks], [otherGroup.workId, unknown.workId]);
   assert.throws(() => store.showWork(gone.workId), { code: "work_deleted" });
 
@@ -1383,6 +1417,7 @@ test("ACC-delete-15 回执丢失后，部分稿件仍在或原定移除的作品
   const onlyDraft = whole.draft("bilibili");
   const page = batchPage([partial, whole], {
     commit(workId) {
+      if (workId === whole.workId) whole.draft("youtube");
       remove({ publishId: workId === partial.workId ? removedDraft : onlyDraft });
       throw new Error("连接中断");
     },
@@ -1393,9 +1428,9 @@ test("ACC-delete-15 回执丢失后，部分稿件仍在或原定移除的作品
   assert.deepEqual([published, removedDraft, remainingDraft, onlyDraft].map((id) => row(id).state),
     ["published", "canceled", "pending_confirm", "canceled"]);
   assert.equal(store.showWork(whole.workId).id, whole.workId);
-  assert.match(page.el("batch-summary").textContent, /删了 0 个，留下 0 个，没删成 2 个，跳过 0 个/);
+  assert.match(page.el("batch-summary").textContent, /删了 0 个，没删成 2 个，跳过 0 个/);
   const issues = page.el("batch-issues").innerHTML;
-  assert.match(issues, /还看到 1 条：长片 · douyin/);
+  assert.match(issues, /还看到 2 条：.*长片 · douyin/);
   assert.match(issues, /清单中的待删平台稿已全部清理，但原定移除的作品仍在/);
   assert.deepEqual([...page.state.selectedWorks], [partial.workId, whole.workId]);
 });
@@ -1598,6 +1633,7 @@ test("ACC-delete-05 成片确认和先不发的各出口保留原结果，只附
     const unrelated = f.draft("youtube", { cut: 2 });
     if (entry.whole) remove({ workId: f.workId });
     else if (!entry.noDeletion) {
+      f.draft("shipinhao", { cut: 2 });
       remove({ publishId: f.id });
       remove({ publishId: unrelated });
     }
@@ -1647,9 +1683,10 @@ test("ACC-delete-05 只传 seen 跨成片确认，附带每支相邻删除稿，
 });
 
 test("ACC-delete-05 删除稿已在 current 里，原字段保留，HTTP 和 CLI 客户端只报告一次", async () => {
-  const f = fixture();
+  const f = fixture(["长片", "另一支"]);
   const [cutId] = f.cutIds;
   const publishId = f.draft("bilibili");
+  f.draft("youtube", { cut: 1 });
   const args = { cutId, seen: store.confirmChoice({ cutId }).seen };
   remove({ publishId });
   const daemon = await startDaemon({ offline: true, port: 0, handlers });
@@ -1681,8 +1718,8 @@ test("ACC-delete-05 删除稿已在 current 里，原字段保留，HTTP 和 CLI
 test("ACC-delete-05 提交结果未知，确认和跳过都不附带删除清单", (t) => {
   const f = fixture();
   const [cutId] = f.cutIds;
-  remove({ publishId: f.draft("bilibili") });
   f.draft("xiaohongshu");
+  remove({ publishId: f.draft("bilibili") });
   const before = dump();
   const conn = db();
   const exec = conn.exec.bind(conn);
@@ -1726,11 +1763,7 @@ for (const platform of ["youtube", "tiktok", "tiktok-api"]) {
   }
 }
 
-// 模拟下一阶段写入的删除记录：本单命令仍必须拒绝删除已发布稿。
-const markPublishedDeleted = (publishId) => {
-  db().prepare("INSERT INTO publish_deletion (publish_id, work_id, list_version, deleted_at) VALUES (?,?,?,?)")
-    .run(publishId, row(publishId).work_id, "fixture", Date.now());
-};
+const markPublishedDeleted = (publishId) => remove({ publishId });
 
 function publishFixture(publishId, publishedAt, externalId, state = "published") {
   move(publishId, "queued", "auto_running");
@@ -1825,6 +1858,34 @@ test("ACC-delete-18 列表按账号和编号拦截删除记录，异账号和同
   db().prepare("DELETE FROM post WHERE account_id=? AND external_id=?").run(f.accounts.bilibili, externalId);
   store.recordListPage(f.accounts.bilibili, [item], { capturedAt: at + 2 });
   assert.equal(db().prepare("SELECT id FROM post WHERE account_id=? AND external_id=?").get(f.accounts.bilibili, externalId), undefined);
+});
+
+test("ACC-delete-18 实际删除将可靠编号和当时的 Hifabu 账号一起留给同步，重启后仍可补报", async () => {
+  const f = fixture();
+  const publishId = f.draft("bilibili");
+  const externalId = "BV0123456789";
+  const cloudAccount = f.workId;
+  publishFixture(publishId, Date.now() - 100 * 86400e3, externalId);
+  const authenticated = createCoreHandlers({ samples: { access: () => ({ account: cloudAccount, current: () => true }) } });
+  const plan = authenticated["work.delete"]({ workId: f.workId });
+  assert.deepEqual(store.statsPushDeletions(cloudAccount), []);
+  authenticated["work.delete"]({ workId: f.workId, version: plan.version });
+  core.close();
+  core.migrate();
+  assert.deepEqual(store.statsPushDeletions("different-account"), []);
+  assert.deepEqual(store.statsPushDeletions(cloudAccount).map(({ id, platform, externalId }) => [id, platform, externalId]),
+    [[publishId, "bilibili", externalId]]);
+  const sent = [];
+  const pusher = createStatsPusher({ access: () => ({
+    identity: cloudAccount, account: cloudAccount, current: () => true,
+    async push(body) {
+      sent.push(...(body.deletions ?? []));
+      return { collectFor: [], results: Object.fromEntries(Object.entries(body).map(([kind, rows]) => [kind, rows.map(() => "accepted")])) };
+    },
+  }) });
+  await pusher.pulse();
+  assert.deepEqual(sent.map(({ platform, externalId }) => [platform, externalId]), [["bilibili", externalId]]);
+  assert.deepEqual(store.statsPushDeletions(cloudAccount), []);
 });
 
 test("ACC-delete-18 只有标题的删除记录不隐藏历史误关联的同名作品，也不补报它的编号", () => {

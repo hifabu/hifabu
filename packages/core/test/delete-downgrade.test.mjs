@@ -387,6 +387,14 @@ test("ACC-delete-07/18 旧触发器升级和 publish 重建后，真实旧版也
   for (const state of ["canceled", "published", "queued"]) {
     assert.throws(() => core.open().prepare("UPDATE publish SET state=? WHERE id=?").run(state, publishId), DELETED);
   }
+  const original = store.upsertWork({ title: "整件删除后退回", source: video("whole.mp4"),
+    cuts: [{ title: "长片", versions: [{ language: "zh", asset: video("whole.mp4") }] }] });
+  const cut = store.showWork(original.id).cuts[0];
+  const sent = store.createPublish({ workId: original.id, cutId: cut.id, accountId, mode: "auto" }).id;
+  core.transitionPublish(sent, "queued");
+  core.transitionPublish(sent, "auto_running");
+  core.transitionPublish(sent, "published_limited", { patch: { published_at: publishedAt, external_id: externalId } });
+  assert.equal(remove(mk(), "publish.delete", { publishId: sent }).workRemoved, true);
 
   const downgrade = `
     const { publishId, accountId } = args;
@@ -402,19 +410,23 @@ test("ACC-delete-07/18 旧触发器升级和 publish 重建后，真实旧版也
       release: await attempt(() => handlers["publish.release"]({ publishId })),
       enqueue: await attempt(() => core.enqueue({ kind: "publish", targetType: "publish", targetId: publishId, lane: accountId })),
       cancel: await attempt(() => db.prepare("UPDATE publish SET state='canceled' WHERE id=?").run(publishId)),
+      updateWork: await attempt(() => db.prepare("UPDATE work SET title='旧版更新' WHERE id=?").run(args.removedWork)),
       row: db.prepare("SELECT state, published_at, external_id FROM publish WHERE id=?").get(publishId),
     };
   `;
-  for (let i = 0; i < 2; i++) {
-    const result = await old(home, downgrade, { publishId, accountId });
+  for (const id of [publishId, sent, publishId, sent]) {
+    const result = await old(home, downgrade, { publishId: id, accountId, removedWork: original.id });
     assert.deepEqual(result.claimed, []);
     assert.match(result.restore.error, /已经发出.*不能恢复/);
     assert.match(result.retry.error, /已经发布成功/);
     for (const action of ["release", "enqueue", "cancel"]) assert.match(result[action].error, DELETED, action);
+    assert.match(result.updateWork.error, /已经从发布机删除/);
     assert.deepEqual(result.row, { state: "published_limited", published_at: publishedAt, external_id: externalId });
   }
   core.migrate();
   assert.equal(store.isPublishDeleted(publishId), true);
+  assert.equal(store.isPublishDeleted(sent), true);
+  assert.equal(store.isWorkDeleted(original.id), true);
   assert.deepEqual(store.listCalendarPublishes({ groupId }), []);
   assert.throws(() => mk()["publish.restore"]({ publishId }), { code: "publish_deleted" });
 });

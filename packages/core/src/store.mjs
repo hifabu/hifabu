@@ -4422,10 +4422,9 @@ export function restorePublish({ publishId }, preflightDraft) {
   }, { immediate: true });
 }
 
-// ------------------------------------------------------------------ 删除待发稿和作品（ACC-delete-01 至 05、07）
+// ------------------------------------------------------------------ 删除平台稿和作品（ACC-delete-01 至 05、07、17 至 19）
 //
-// 删除 = 状态转成 canceled，再另记一条删除记录。publish / run / event 的行、成片文件和平台内容都不动。
-// 只删能证明没提交过的：查到任何提交痕迹、或者证据读不出来，都不删。
+// 已发布稿保留原状态；其余能删的稿转成 canceled。两者都登记删除记录，并保留历史和成片文件。
 
 export const publishNotDeleted = (publishId) => `NOT EXISTS (SELECT 1 FROM publish_deletion pd WHERE pd.publish_id = ${publishId})`;
 export const NOT_DELETED = publishNotDeleted("p.id");
@@ -4460,9 +4459,14 @@ export const isWorkDeleted = (workId) =>
 export const deletedMessage = (row) => `${platformName(row.platform)}这条已经删除`;
 
 export function deletedDeliveryDrafts(cutId, groupId) {
-  return open().prepare(`SELECT p.id AS publishId, a.platform, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account
+  return open().prepare(`SELECT p.id AS publishId, p.state, a.platform, COALESCE(NULLIF(a.display_name, ''), a.handle) AS account
     FROM publish p JOIN publish_deletion d ON d.publish_id = p.id JOIN account a ON a.id = p.account_id
     WHERE p.cut_id = ? AND a.group_id = ? ORDER BY p.id`).all(cutId, groupId);
+}
+
+export function workHasDeletedPublishedDrafts(workId) {
+  return Boolean(open().prepare(`SELECT 1 FROM publish_deletion d JOIN publish p ON p.id = d.publish_id
+    WHERE d.work_id = ? AND p.state IN ('published','published_limited') LIMIT 1`).get(workId));
 }
 
 const windowsPathTail = (source) => /^[a-z]:\\/i.test(source ?? "") ? source.slice(2) : null;
@@ -4641,13 +4645,12 @@ function deletionVerdict(row, { runs, events, posts, snapshots, records }) {
   // 不能叫人为了删除去点「重发」：点了会马上排队，真的发出去。
   const check = `先到${name}核对有没有发出去。发出去了就留着；没发出去的现在也不能删，${row.state === "canceled" ? "留着不会再发" : "可以选「不发了」，之后不会再发"}`;
   const stays = "这条留在发布机上。平台上的作品要撤下，请到平台处理";
-  if (PUBLISHED_STATES.has(row.state)) return { outcome: "keep", code: "published", reason: `${name}这条已经发出去了` };
-  if (row.published_at != null) return { outcome: "keep", code: "published", reason: `${name}这条有已发布的记录` };
+  const claimed = runs.some(({ kind, state }) => kind === "publish" && state === "running");
   if (row.state === "auto_running") return blocked("publishing", `${name}这条正在发布`, "等它发完再看");
   if (row.state === "draft_running") return blocked("drafting", `${name}这条正在生成平台草稿`, "等它结束再看");
-  if (runs.some(({ kind, state }) => kind === "publish" && state === "running")) {
-    return blocked("claimed", `${name}这条的发布任务已经开始`, "等它结束再看");
-  }
+  if (claimed) return blocked("claimed", `${name}这条的发布任务已经开始`, "等它结束再看");
+  if (PUBLISHED_STATES.has(row.state)) return { outcome: "delete", reason: `${name}这条已经发出去了` };
+  if (row.published_at != null) return { outcome: "keep", code: "published", reason: `${name}这条有已发布的记录` };
   if (!Object.hasOwn(PUBLISH_TRANSITIONS, row.state)) return blocked("evidence_unreadable", `${name}这条的状态无法识别`, "先把 Hifabu 更新到最新版本再试");
   let history;
   try {
@@ -4721,7 +4724,7 @@ function deletionList(conn, { workId, publishId = null }) {
     ...(publishId ? { publishId } : {}), workId, title: work.title, version,
     ...groups, removesWork,
     canDelete: !groups.blocked.length && (groups.delete.length > 0 || removesWork),
-    note: "只从发布机删除，成片文件还在，平台上的内容不受影响",
+    note: "只从发布机删除，成片文件还在。平台上的作品还在，要撤下请到平台处理。",
   };
 }
 
@@ -4766,12 +4769,16 @@ export function rememberDeletedPublishReceipt(row, { id, url, state }) {
   }
 }
 
-function deletePublishRow(conn, { publishId, workId, version, now }) {
+function deletePublishRow(conn, { publishId, workId, version, now, cloudAccount, workRemoved = false }) {
   const row = getPublish(publishId);
-  if (row.state !== "canceled") transitionPublish(publishId, "canceled", { reason: DELETE_REASON });
+  const state = PUBLISHED_STATES.has(row.state) ? row.state : "canceled";
+  if (row.state !== state) transitionPublish(publishId, state, { reason: DELETE_REASON });
   cancelQueuedPublishRuns(conn, publishId);
-  recordPublishDeletion(conn, { publishId, workId, version, now });
-  const result = { publishId, workId, version, state: "canceled", deleted: [publishId], message: `${platformName(row.platform)}这条已经从发布机删除` };
+  recordPublishDeletion(conn, { publishId, workId, version, now, cloudAccount });
+  const result = { publishId, workId, version, state, deleted: [publishId],
+    ...(workRemoved && { workRemoved }),
+    message: `${platformName(row.platform)}这条已经从发布机删除${workRemoved ? "，作品也已从列表移除" : ""}`,
+  };
   emit({ type: "publish.deleted", publishId, payload: result, dedupeKey: `publish:${publishId}:deleted` });
   return result;
 }
@@ -4797,7 +4804,7 @@ function runDeletion(target, version, { repeated, apply }) {
         throw coded("delete_blocked", `有 ${list.blocked.length} 条不能删，这次什么都没删：${list.blocked.map((row) => `${row.reason}（${row.nextStep}）`).join("；")}`,
           { current: list, blocked: list.blocked });
       }
-      if (!list.canDelete) throw coded("nothing_to_delete", "没有可以删的平台稿：剩下的都已经发出去了", { current: list });
+      if (!list.canDelete) throw coded("nothing_to_delete", "没有可以删的平台稿", { current: list });
       return apply(conn, list, Date.now());
     }, { immediate: true });
   } catch (err) {
@@ -4812,15 +4819,25 @@ function runDeletion(target, version, { repeated, apply }) {
 }
 
 /** publish.delete：删一条平台稿。不带 version 只看清单。 */
-export function deletePublish({ publishId, version = null }) {
-  return runDeletion(() => {
+export function deletePublish({ publishId, version = null }, { cloudAccount, log = () => {} } = {}) {
+  const result = runDeletion(() => {
     const row = open().prepare("SELECT work_id FROM publish WHERE id = ?").get(publishId);
     if (!row) throw coded("publish_not_found", `没有这条平台稿：${publishId}`);
     return { publishId, workId: row.work_id };
   }, version, {
     repeated: (conn) => deletionResult(conn, `publish:${publishId}:deleted`),
-    apply: (conn, { workId }, now) => deletePublishRow(conn, { publishId, workId, version, now }),
+    apply: (conn, { workId, title }, now) => {
+      // 单条预览只锁定这条稿；作品页多选逐条执行，删到最后一条时才登记整个作品。
+      const another = conn.prepare(`SELECT 1 FROM publish p WHERE work_id = ? AND id <> ? AND ${NOT_DELETED} LIMIT 1`)
+        .get(workId, publishId);
+      const workRemoved = !another;
+      const result = deletePublishRow(conn, { publishId, workId, version, now, cloudAccount, workRemoved });
+      if (workRemoved) finishWorkDeletion(conn, { workId, title, version, now, deleted: result.deleted, kept: [] });
+      return result;
+    },
   });
+  if (version != null && result.workRemoved) cleanupFirstFrameFiles(result.workId, log);
+  return result;
 }
 
 const firstFrameFilesKey = (workId) => `relay.first_frame_files.${workId}`;
@@ -4922,8 +4939,26 @@ function cleanupFirstFrameFiles(workId, log) {
   }
 }
 
-/** work.delete：删整个作品。已发布的留下；有任何一条不能删就整次不删。不带 version 只看清单。 */
-export function deleteWork({ workId, version = null }, { log = () => {} } = {}) {
+function finishWorkDeletion(conn, { workId, title, version, now, deleted, kept }) {
+  const workRemoved = !kept.length;
+  if (workRemoved) {
+    // 旧库只存解析后的路径。相同路径尾部的重交交给人工确认。
+    const pathTail = windowsPathTail(getWork(workId).source);
+    if (pathTail != null) conn.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)")
+      .run(legacyRootKey(workId), JSON.stringify(pathTail));
+    conn.prepare("INSERT INTO work_deletion (work_id, list_version, deleted_at) VALUES (?,?,?)").run(workId, version, now);
+  }
+  const n = deleted.length;
+  const result = { workId, title, version, workRemoved, deleted, kept,
+    message: workRemoved ? `作品「${title}」已经从发布机删除${n ? `，一起删了 ${n} 条平台稿` : ""}`
+      : `已删除 ${n} 条平台稿。另有 ${kept.length} 条带历史发布记录的稿仍在作品中。`,
+  };
+  emit({ type: "work.deleted", payload: result, dedupeKey: `work:${workId}:deleted:${version}` });
+  return result;
+}
+
+/** work.delete：有任何一条被阻止就整次不删。不带 version 只看清单。 */
+export function deleteWork({ workId, version = null }, { cloudAccount, log = () => {} } = {}) {
   const result = runDeletion(() => {
     if (!getWork(workId)) throw coded("work_not_found", `没有这个作品：${workId}`);
     return { workId };
@@ -4933,23 +4968,9 @@ export function deleteWork({ workId, version = null }, { log = () => {} } = {}) 
       return deletionResult(conn, `work:${workId}:deleted:${removed ?? version}`);
     },
     apply: (conn, list, now) => {
-      for (const { publishId } of list.delete) deletePublishRow(conn, { publishId, workId, version, now });
-      if (list.removesWork) {
-        // 旧库只存解析后的路径，原清单是否自带盘符已无法区分。遇到相同路径尾部先保留投递，交给人工确认。
-        const pathTail = windowsPathTail(getWork(workId).source);
-        if (pathTail != null) conn.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)")
-          .run(legacyRootKey(workId), JSON.stringify(pathTail));
-        conn.prepare("INSERT INTO work_deletion (work_id, list_version, deleted_at) VALUES (?,?,?)").run(workId, version, now);
-      }
-      const n = list.delete.length;
-      const result = {
-        workId, title: list.title, version, workRemoved: list.removesWork,
-        deleted: list.delete.map(({ publishId }) => publishId), kept: list.keep.map(({ publishId }) => publishId),
-        message: list.removesWork ? `作品「${list.title}」已经从发布机删除${n ? `，一起删了 ${n} 条平台稿` : ""}`
-          : `已删除 ${n} 条平台稿，留下 ${list.keep.length} 条已发布的`,
-      };
-      emit({ type: "work.deleted", payload: result, dedupeKey: `work:${workId}:deleted:${version}` });
-      return result;
+      const deleted = list.delete.map(({ publishId }) => publishId);
+      for (const publishId of deleted) deletePublishRow(conn, { publishId, workId, version, now, cloudAccount });
+      return finishWorkDeletion(conn, { workId, title: list.title, version, now, deleted, kept: list.keep.map(({ publishId }) => publishId) });
     },
   });
   if (version != null && result.workRemoved) cleanupFirstFrameFiles(workId, log);

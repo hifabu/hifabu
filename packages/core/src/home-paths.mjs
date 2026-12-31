@@ -416,9 +416,9 @@ export function programPaths(env = process.env, { runningApp = APP_ROOT } = {}) 
     : installedRoot ? dirname(installedRoot) : defaultProgramDirectory(homedir());
   const app = join(prefix, "app");
   let installed = installedRoot === app;
-  if (installedRoot && explicit && !installed) {
-    // Node resolves symlinks in the CLI entry point, while the caller may use the
-    // original spelling for the program prefix (e.g. /tmp on macOS).
+  if (installedRoot && (explicit || marker) && !installed) {
+    // Node resolves the CLI entry point. An explicit prefix or a migration
+    // marker can still use the original spelling (e.g. /tmp on macOS).
     try {
       installed = realpathSync(app) === realpathSync(installedRoot);
     } catch (err) {

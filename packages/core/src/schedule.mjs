@@ -5,7 +5,7 @@
 // Web 和 CLI 都只读这里的结果——同一个数字只算一遍，才不会「页面 ≠ CLI --json ≠ /api」。
 
 import { open, transitionPublish, emit } from "./index.mjs";
-import { appendDeletedDrafts, assertNotClaimed, assertWorkNotDeleted, deletedDrafts, isPublishDeleted, markPublishTimeChosen, inTransaction, whenLabel } from "./store.mjs";
+import { appendDeletedDrafts, assertNotClaimed, assertWorkNotDeleted, deletedDrafts, isPublishDeleted, markPublishTimeChosen, NOT_DELETED, inTransaction, scheduleDeletedMessage, whenLabel } from "./store.mjs";
 
 /** 同一账号前后两条排期相隔不超过这个分钟数就算撞车：一个号不可能同时发两条。 */
 export const CONFLICT_WINDOW_MIN = 30;
@@ -86,7 +86,7 @@ function scheduledRows(conn, { from, to, group }) {
          JOIN work w ON w.id = p.work_id
          JOIN account a ON a.id = p.account_id
         WHERE p.scheduled_at IS NOT NULL
-          AND p.state != 'canceled'
+          AND p.state != 'canceled' AND ${NOT_DELETED}
           AND p.scheduled_at BETWEEN ? AND ?${g.sql}
         ORDER BY p.scheduled_at, p.work_id, a.platform`,
     )
@@ -98,6 +98,9 @@ function scheduledRows(conn, { from, to, group }) {
  * 返回结构化的「谁和谁撞」，不是布尔值——卡片要据此在两张卡上都打标记。
  */
 export function detectConflicts(rows) {
+  const side = (row) => row.deleted
+    ? { workId: null, title: scheduleDeletedMessage, publishId: null, at: row.at }
+    : { workId: row.work_id, title: row.title, publishId: row.publish_id, at: row.at };
   const byAccount = new Map();
   for (const r of rows) {
     if (!byAccount.has(r.account_id)) byAccount.set(r.account_id, []);
@@ -116,8 +119,8 @@ export function detectConflicts(rows) {
           platform: a.platform,
           handle: a.handle,
           gapMin: Math.round((b.at - a.at) / 60e3),
-          a: { workId: a.work_id, title: a.title, publishId: a.publish_id, at: a.at },
-          b: { workId: b.work_id, title: b.title, publishId: b.publish_id, at: b.at },
+          a: side(a),
+          b: side(b),
         });
       }
     }
@@ -233,10 +236,11 @@ function conflictsIfMoved(conn, work, movable, at) {
   const accountIds = [...new Set(movable.map((r) => r.account_id))];
   const others = conn
     .prepare(
-      `SELECT p.id AS publish_id, p.work_id, w.title, p.scheduled_at AS at, p.account_id, a.platform, a.handle
+      `SELECT p.id AS publish_id, p.work_id, w.title, p.scheduled_at AS at, p.account_id, a.platform, a.handle,
+              NOT (${NOT_DELETED}) AS deleted
          FROM publish p JOIN work w ON w.id = p.work_id JOIN account a ON a.id = p.account_id
         WHERE p.scheduled_at BETWEEN ? AND ?
-          AND p.state != 'canceled'
+          AND p.state != 'canceled' AND (p.state IN ('published','published_limited') OR ${NOT_DELETED})
           AND p.work_id != ?
           AND p.account_id IN (${accountIds.map(() => "?").join(",")})`,
     )
@@ -261,15 +265,15 @@ export function moveSchedule({ workId, at, force = false, now = Date.now() }) {
 
 function moveScheduleIn(conn, work, rows, { at, force }) {
   const workId = work.id;
-  const running = rows.filter((r) => RUNNING.has(r.state));
+  const running = rows.filter((r) => !isPublishDeleted(r.publish_id) && RUNNING.has(r.state));
   if (running.length) {
     throw coded("E_SCHEDULE_RUNNING", `${running.map((r) => r.platform).join("、")} 正在发布，等它结束再改期`);
   }
-  const movable = rows.filter((r) => r.state === "queued");
+  const movable = rows.filter((r) => r.state === "queued" && !isPublishDeleted(r.publish_id));
   if (!movable.length) throw coded("E_SCHEDULE_NOTHING", "这个作品没有还在排队的发布，没有可以改期的");
   assertNotClaimed(conn, movable.filter((r) => r.at !== at).map((r) => ({ id: r.publish_id, platform: r.platform })), { code: "E_SCHEDULE_RUNNING" });
   const skipped = rows
-    .filter((r) => r.state !== "queued")
+    .filter((r) => !movable.includes(r))
     .map((r) => ({ publishId: r.publish_id, platform: r.platform, state: r.state, ...deletedNote(r) }));
 
   const conflicts = conflictsIfMoved(conn, work, movable, at);
@@ -316,13 +320,13 @@ export function cancelSchedule({ workId }) {
 
 function cancelScheduleIn(conn, work, rows) {
   const workId = work.id;
-  const running = rows.filter((r) => RUNNING.has(r.state));
+  const running = rows.filter((r) => !isPublishDeleted(r.publish_id) && RUNNING.has(r.state));
   if (running.length) {
     throw coded("E_SCHEDULE_RUNNING", `${running.map((r) => r.platform).join("、")} 正在发布，等它结束再取消`);
   }
-  const targets = rows.filter((r) => CANCELLABLE.has(r.state));
+  const targets = rows.filter((r) => CANCELLABLE.has(r.state) && !isPublishDeleted(r.publish_id));
   const skipped = rows
-    .filter((r) => !CANCELLABLE.has(r.state))
+    .filter((r) => !targets.includes(r))
     .map((r) => ({ publishId: r.publish_id, platform: r.platform, state: r.state, ...deletedNote(r) }));
   if (!targets.length) {
     if (rows.length && rows.every((r) => r.state === "canceled")) {

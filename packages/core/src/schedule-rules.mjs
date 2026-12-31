@@ -10,6 +10,7 @@
 // 确认时只计入已排期、正在发和已发出的平台稿（ACC-confirm-fb-11）。
 
 import { open } from "./index.mjs";
+import { NOT_DELETED, scheduleDeletedMessage } from "./store.mjs";
 import { readConfig } from "./config.mjs";
 
 export const DEFAULT_PLAN_RULES = Object.freeze({ daily_cap: null, min_gap_minutes: 10 });
@@ -18,6 +19,7 @@ export const DEFAULT_PLAN_RULES = Object.freeze({ daily_cap: null, min_gap_minut
 export const SLOT_FREE_STATES = ["skipped", "canceled", "failed", "blocked", "expired"];
 
 const CONFIRMED_SLOT_STATES = ["queued", "auto_running", "draft_running", "published", "published_limited"];
+const occupiesSlot = () => `(p.state IN ('published', 'published_limited') OR ${NOT_DELETED})`;
 
 // Both range queries must match the expression in idx_publish_effective_at.
 export const PUBLISH_EFFECTIVE_AT = "COALESCE(p.published_at, p.scheduled_at)";
@@ -139,9 +141,9 @@ export function takenTimes(accountId, excludePublishId, { confirmedOnly = false 
   const placeholders = states.map(() => "?").join(",");
   return open()
     .prepare(
-      `SELECT COALESCE(published_at, scheduled_at) AS t FROM publish
+      `SELECT COALESCE(published_at, scheduled_at) AS t FROM publish p
         WHERE account_id = ? AND id != ? AND state ${operator} (${placeholders})
-          AND COALESCE(published_at, scheduled_at) IS NOT NULL`,
+          AND COALESCE(published_at, scheduled_at) IS NOT NULL AND ${occupiesSlot()}`,
     )
     .all(accountId, excludePublishId, ...states)
     .map((r) => r.t);
@@ -157,12 +159,15 @@ export function takenSlots(accountId, excludePublishId, { confirmedOnly = false 
   const placeholders = states.map(() => "?").join(",");
   return open()
     .prepare(
-      `SELECT p.id AS publishId, p.state, COALESCE(p.published_at, p.scheduled_at) AS t, p.work_id AS workId, w.title AS workTitle, p.cut_id AS cutId, c.title AS cutTitle
+      `SELECT p.id AS publishId, p.state, COALESCE(p.published_at, p.scheduled_at) AS t, p.work_id AS workId, w.title AS workTitle, p.cut_id AS cutId, c.title AS cutTitle, NOT (${NOT_DELETED}) AS deleted
          FROM publish p LEFT JOIN work w ON w.id = p.work_id LEFT JOIN cut c ON c.id = p.cut_id
         WHERE p.account_id = ? AND p.id != ? AND p.state ${operator} (${placeholders})
-          AND COALESCE(p.published_at, p.scheduled_at) IS NOT NULL`,
+          AND COALESCE(p.published_at, p.scheduled_at) IS NOT NULL AND ${occupiesSlot()}`,
     )
-    .all(accountId, excludePublishId, ...states);
+    .all(accountId, excludePublishId, ...states)
+    .map(({ deleted, ...slot }) => deleted
+      ? { t: slot.t, state: slot.state, message: scheduleDeletedMessage }
+      : slot);
 }
 
 /** 挡住 `at` 的那一条：最小间隔挡的是冲突时间那条；每日上限挡的是当天离它最近的一条。 */
@@ -186,7 +191,8 @@ const fmt = (t) => {
  */
 export function assertPlanSlot(row, at, { now = Date.now(), config } = {}) {
   const rules = planRules(row.platform, config);
-  const taken = takenTimes(row.account_id, row.id);
+  const slots = takenSlots(row.account_id, row.id);
+  const taken = slots.map((slot) => slot.t);
   const v = violationAt(at, taken, rules);
   if (!v) return { ok: true, rules };
   const suggestedAt = nearestAvailable(at, taken, rules, now);
@@ -195,7 +201,8 @@ export function assertPlanSlot(row, at, { now = Date.now(), config } = {}) {
       ? `${row.platform} 这个账号那天已经排了 ${v.count} 条，每日上限 ${rules.dailyCap} 条`
       : `和 ${fmt(v.conflictAt)} 那条隔得太近，最小间隔 ${rules.minGapMinutes} 分钟`;
   const hint = suggestedAt != null ? `最近的可用时间：${fmt(suggestedAt)}` : "近期没有可用时间";
-  const err = new Error(`改的时间违反平台规则：${why}。${hint}`);
+  const deleted = blockingSlot(v, at, slots)?.message;
+  const err = new Error(`改的时间违反平台规则：${why}。${deleted ? `${deleted}。` : ""}${hint}`);
   err.code = v.reason === "daily_cap" ? "plan_daily_cap" : "plan_min_gap";
   err.suggestedAt = suggestedAt;
   throw err;
@@ -237,7 +244,7 @@ export function dayUsage({ from, to, groupId = null, config } = {}) {
          FROM publish p JOIN account a ON a.id = p.account_id
         WHERE p.state NOT IN (${placeholders})
           AND ${PUBLISH_EFFECTIVE_AT} BETWEEN ? AND ?
-          AND (? IS NULL OR a.group_id = ?)`,
+          AND (? IS NULL OR a.group_id = ?) AND ${occupiesSlot()}`,
     )
     .all(...SLOT_FREE_STATES, from, to, groupId, groupId);
   const per = new Map();

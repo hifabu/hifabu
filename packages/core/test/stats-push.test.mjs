@@ -16,7 +16,8 @@ import { callCloud } from "../../cloud/src/transport.mjs";
 import { close as closeServer, fakeGoogle, listen } from "../../cloud/test/fake-google.mjs";
 import { close, enqueue, migrate, open, paths } from "../src/index.mjs";
 import { createRunner } from "../src/runner.mjs";
-import { getCollectBudget, collectBudgetDay, pauseForPlatformError, recordListPage, resetStatsPush, statsPushHashes, statsPushState } from "../src/store.mjs";
+import { applyPublishResult } from "../src/publish-flow.mjs";
+import { getCollectBudget, collectBudgetDay, pauseForPlatformError, recordListPage, inTransaction, recordPublishDeletion, resetStatsPush, statsPushHashes, statsPushState } from "../src/store.mjs";
 import { createStatsPusher, platformAccountKey } from "../src/stats-push.mjs";
 
 const posixKeyFile = process.platform === "win32" && "requires the cloud signing-key loader with POSIX 0600 permissions";
@@ -66,7 +67,7 @@ function fixture(override = {}) {
     if (!credential) return null;
     const identity = credential;
     return {
-      identity, current: () => credential === identity,
+      identity, account: override.account?.(identity) ?? null, current: () => credential === identity,
       push: async (body) => {
         requests.push(body);
         return override.push ? override.push(body) : reply(body);
@@ -306,6 +307,9 @@ for (const batch of ["account roster", "posts"]) {
     const credentialsDir = paths().credentials;
     writeFileSync(join(credentialsDir, "hifabu-machine.json"), JSON.stringify({ ...credentials, origin, refreshToken }), { mode: 0o600 });
     const cloud = createCloudHandlers({ credentialsDir, offline: true, log() {}, publisherInbox: true, onSignOut: () => resetStatsPush(null) });
+    const access = cloud.publisherStatsAccess();
+    assert.equal(access.account, createHash("sha256").update(`${origin}\n${user.id}`).digest("hex"));
+    assert.equal(access.identity, createHash("sha256").update(`${origin}\n${refreshToken}`).digest("hex"));
     const pusher = createStatsPusher({ access: cloud.publisherStatsAccess, now });
     savePost();
     await pusher.pulse({ collected: true });
@@ -466,4 +470,145 @@ test("ACC-collect-robust-04: an old cloud rejecting collectIssue still receives 
   assert.equal(requests[2].posts[0].metrics.play, 10);
   await create().pulse();
   assert.equal(requests.length, 3, "重启后扫描也不重复发送账号名单");
+});
+
+function deletedPublication(id, cloudAccount, externalId = null, beforeCommit = () => {}) {
+  const publishedAt = now() - 500 * day;
+  const db = open();
+  inTransaction(() => {
+    db.prepare("INSERT INTO work (id, title, asset_path, created_at) VALUES (?,?,'video',?)").run(id, id, publishedAt);
+    db.prepare(`INSERT INTO publish (id, work_id, account_id, state, published_at, external_id, created_at, updated_at)
+      VALUES (?,?,'a1','published',?,?,?,?)`).run(id, id, publishedAt, externalId, publishedAt, publishedAt);
+    recordPublishDeletion(db, { publishId: id, workId: id, version: "fixture", now: now() - 410 * day, cloudAccount });
+    beforeCommit();
+  }, { immediate: true });
+}
+
+const deletionState = (id) => open().prepare("SELECT cloud_account, accepted_at, external_id FROM publish_deletion_push WHERE publish_id=?").get(id);
+
+test("ACC-delete-18: offline deletions survive restart, sign-out and a different account, and resume with a new credential for the original account", async () => {
+  let offline = false;
+  const { create, requests, signIn } = fixture({
+    account: (identity) => identity === "login-other" ? "account-other" : identity === "unknown" ? null : "account-one",
+    push(body) {
+      if (offline) throw new Error("offline");
+      return reply(body, []);
+    },
+  });
+  const id = "old-deleted";
+  const externalId = "BV1234567890";
+  const pusher = create({ canReadPosts: () => false });
+  await pusher.pulse();
+  deletedPublication(id, "account-one", externalId);
+  deletedPublication("owner-unknown", null, "BV1234567891");
+  offline = true;
+  await pusher.pulse();
+  assert.equal(requests.at(-1).deletions[0].externalId, externalId);
+  assert.equal(deletionState(id).accepted_at, null);
+  requests.length = 0;
+  pusher.stop();
+  close();
+  migrate();
+  assert.equal(deletionState(id).cloud_account, "account-one");
+
+  offline = false;
+  time += 5 * 60e3;
+  const restarted = create({ canReadPosts: () => false });
+  for (const identity of [null, "login-other", "unknown"]) {
+    signIn(identity);
+    await restarted.pulse();
+    assert.equal(deletionState(id).accepted_at, null);
+    assert.ok(!requests.some((body) => body.deletions));
+  }
+  signIn("login-one-reconnected");
+  await restarted.pulse();
+  const pushes = requests.filter((body) => body.deletions);
+  assert.deepEqual(pushes, [{ deletions: [{ platform: "bilibili", externalId, deletedAt: now() - 5 * 60e3 - 410 * day }] }]);
+  assert.equal(deletionState(id).accepted_at, now());
+  assert.equal(deletionState("owner-unknown").accepted_at, null);
+  await restarted.pulse();
+  assert.equal(requests.filter((body) => body.deletions).length, 1);
+  assert.ok(!requests.some((body) => body.posts));
+});
+
+for (const mode of ["reject", "ignore"]) {
+  test(`ACC-delete-18: a legacy server can ${mode} deletions without dropping them or blocking regular stats`, async () => {
+    let legacy = true;
+    const { pusher, requests } = fixture({
+      account: () => "account-one",
+      push(body) {
+        if (legacy && body.deletions) {
+          if (mode === "reject") throw httpError(400, { code: "stats_request_invalid", field: "deletions" });
+          return reply({});
+        }
+        return reply(body);
+      },
+    });
+    const id = "legacy-deleted";
+    deletedPublication(id, "account-one", "BV1234567890");
+    savePost();
+    await pusher.pulse({ collected: true });
+    assert.equal(deletionState(id).accepted_at, null);
+    assert.equal(requests.find((body) => body.posts).posts[0].externalId, "BV-first");
+    legacy = false;
+    time += hour;
+    await pusher.pulse();
+    assert.equal(deletionState(id).accepted_at, now());
+  });
+}
+
+test("ACC-delete-18: only a reliable late ID with an accepted receipt completes a deletion", async () => {
+  let status = "stale";
+  const { pusher, requests } = fixture({
+    account: () => "account-one",
+    push(body) {
+      return { ...reply(body, []), ...(body.deletions && { results: { deletions: [status] } }) };
+    },
+  });
+  const id = "late-id";
+  deletedPublication(id, "account-one", "title, not a platform ID");
+  await pusher.pulse();
+  assert.ok(!requests.some((body) => body.deletions));
+  assert.equal(applyPublishResult(id, {
+    state: "published", id: "BV1234567890", url: "https://www.bilibili.com/video/BV1234567890", visibility: "public",
+  }).skipped, true);
+  assert.equal(open().prepare("SELECT external_id FROM publish WHERE id=?").get(id).external_id, "title, not a platform ID");
+  await pusher.pulse();
+  assert.equal(requests.at(-1).deletions[0].externalId, "BV1234567890");
+  assert.equal(deletionState(id).accepted_at, null);
+  status = "accepted";
+  time += hour;
+  await pusher.pulse();
+  assert.equal(deletionState(id).accepted_at, now());
+});
+
+test("ACC-delete-18: a deletion and its account-bound pending record roll back together", () => {
+  const db = open();
+  assert.throws(() => deletedPublication("rolled-back", "account-one", "BV1234567890", () => {
+    throw new Error("模拟写入失败");
+  }), /模拟写入失败/);
+  assert.equal(db.prepare("SELECT 1 FROM publish_deletion WHERE publish_id='rolled-back'").get(), undefined);
+  assert.equal(deletionState("rolled-back"), undefined);
+});
+
+test("ACC-delete-18: the real account service accepts deletions from a publisher that does not own collection", async (t) => {
+  const cloud = openStatsStore(join(root, "deletion-service.db"), { clock: now });
+  t.after(() => cloud.close());
+  const devices = [{ id: "collector", createdAt: now() - 1, lastSeenAt: now() }, { id: "publisher", createdAt: now(), lastSeenAt: now() }];
+  const pushAs = (deviceId, body) => cloud.push({ userId: "owner", deviceId }, checkBatch(body, assert.fail), devices);
+  const externalId = "BV1234567890";
+  assert.deepEqual(pushAs("collector", {
+    accounts: [{ platform: "bilibili", accountKey: expectedKey, state: "ok" }],
+  }).collectFor, [expectedKey]);
+  assert.deepEqual(pushAs("collector", {
+    posts: [{ platform: "bilibili", accountKey: expectedKey, externalId, title: "作品", publishedAt: now(), at: now() }],
+  }).results.posts, ["accepted"]);
+  assert.equal(cloud.query("owner", { days: 90, include: [] }).posts.length, 1);
+
+  deletedPublication("cloud-delete", "account-one", externalId);
+  const { pusher } = fixture({ account: () => "account-one", push: (body) => pushAs("publisher", body) });
+  await pusher.pulse();
+  assert.deepEqual(statsPushState().collectFor, []);
+  assert.equal(deletionState("cloud-delete").accepted_at, now());
+  assert.deepEqual(cloud.query("owner", { days: 90, include: [] }).posts, []);
 });

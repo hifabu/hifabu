@@ -1,5 +1,5 @@
 // 删除待发稿和整个作品（ACC-delete-01 至 05、07、13，ACC-problems-10，ACC-restore-01）。
-import { after, before, test } from "node:test";
+import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { runInNewContext } from "node:vm";
 import { useLegacyPublishTable } from "./old-release.mjs";
+import { mockChromeVersion } from "../../adapter-bilibili/test/fixtures/chrome-version.mjs";
 
 process.env.HIFABU_OFFLINE = "1";
 const home = mkdtempSync(join(tmpdir(), "vk-del-"));
@@ -20,16 +21,22 @@ const cli = (...args) => promisify(execFile)(process.execPath, [cliFile, ...args
 const core = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
+const { createStatsPusher } = await import("../src/stats-push.mjs");
 const { call } = await import("../../cli/src/client.mjs");
 const { createRunner } = await import("../src/runner.mjs");
 const { startDaemon } = await import("../src/daemon.mjs");
 const { cardCallbackValue, findCommand } = await import("../src/commands.mjs");
-const { handleCardEvent } = await import("../src/notify.mjs");
+const { deliverPending, handleCardEvent } = await import("../src/notify.mjs");
 const { ROUTES } = await import("../src/routes.mjs");
 const { applyApproval, signApproval } = await import("../src/approval.mjs");
 const { updateConfig } = await import("../src/config.mjs");
 const { AdapterError } = await import("../src/errors.mjs");
-const { applyPublishError, publishClickLedger, publishSubmissionLedger } = await import("../src/publish-flow.mjs");
+const { applyPublishError, applyPublishResult, applyTerminalFailure, recordSnapshot, publishClickLedger, publishSubmissionLedger } = await import("../src/publish-flow.mjs");
+
+const { baselineFor, play24hOf } = await import("../src/baseline.mjs");
+const { buildBootstrap } = await import("../src/overview.mjs");
+const { sweepAccountLists } = await import("../src/scheduler.mjs");
+const { takenSlots } = await import("../src/schedule-rules.mjs");
 
 const PLATFORMS = ["bilibili", "xiaohongshu", "douyin", "shipinhao", "youtube", "tiktok", "tiktok-api"];
 const handlers = createCoreHandlers({ adapters: PLATFORMS.map((platform) => ({ platform, adapter: { ready: () => null } })), log: () => {} });
@@ -814,10 +821,13 @@ test("ACC-delete-05 领任务时跳过已删除的稿，别的任务照常领", 
   const id = f.draft("bilibili");
   const other = f.draft("xiaohongshu");
   remove({ publishId: id });
-  // 模拟旧版留下的排队任务：删除记录落库前就在。
+  // 直接注入旧版遗留的排队任务，测试实际领取逻辑，避免新版入队或迁移先把它处理掉。
+  const { sql: guard } = db().prepare("SELECT sql FROM sqlite_schema WHERE name='trg_deleted_publish_run'").get();
   db().exec("DROP TRIGGER trg_deleted_publish_run");
-  const stale = core.enqueue({ kind: "publish", targetType: "publish", targetId: id, lane: f.accounts.bilibili });
-  core.migrate();
+  const stale = core.newId("run");
+  db().prepare(`INSERT INTO run (id, kind, target_type, target_id, lane, priority, created_at)
+    VALUES (?,'publish','publish',?,?,100,?)`).run(stale, id, f.accounts.bilibili, Date.now());
+  db().exec(guard);
   move(other, "queued");
   const live = core.enqueue({ kind: "publish", targetType: "publish", targetId: other, lane: f.accounts.xiaohongshu });
   const runner = createRunner({ handlers: {}, log: () => {} });
@@ -1064,7 +1074,8 @@ test("ACC-delete-07 数据库只多了记录表、索引和触发器；旧库重
   core.migrate();
   assert.doesNotMatch(db().prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'publish'").get().sql, /UNIQUE \(work_id, account_id\)/);
   const triggers = db().prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'trg_deleted_%'").all();
-  assert.equal(triggers.length, 10);
+  assert.equal(triggers.length, 11);
+  assert.ok(triggers.some(({ name }) => name === "trg_deleted_publish_queue"));
   assert.throws(() => db().prepare("DELETE FROM publish_deletion WHERE publish_id = ?").run(id), /删除记录不能去掉/);
   assert.throws(() => db().prepare("UPDATE publish SET state = 'queued' WHERE id = ?").run(id), /已经删除/);
 });
@@ -1714,3 +1725,572 @@ for (const platform of ["youtube", "tiktok", "tiktok-api"]) {
     });
   }
 }
+
+// 模拟下一阶段写入的删除记录：本单命令仍必须拒绝删除已发布稿。
+const markPublishedDeleted = (publishId) => {
+  db().prepare("INSERT INTO publish_deletion (publish_id, work_id, list_version, deleted_at) VALUES (?,?,?,?)")
+    .run(publishId, row(publishId).work_id, "fixture", Date.now());
+};
+
+function publishFixture(publishId, publishedAt, externalId, state = "published") {
+  move(publishId, "queued", "auto_running");
+  core.transitionPublish(publishId, state, { patch: { published_at: publishedAt, external_id: externalId } });
+}
+
+test("ACC-delete-18 已发布稿从作品、日历、今天和数据查询消失，保留排期占用和其他作品的排名", () => {
+  const f = fixture(["删除的成片", "还在的成片"]);
+  const day = 86400e3;
+  const at = Date.now() - 3 * day;
+  const deleted = f.draft("bilibili", { at });
+  const live = f.draft("bilibili", { cut: 1, at });
+  const accountId = f.accounts.bilibili;
+  const externalId = "BV0123456789";
+  publishFixture(deleted, at, externalId);
+  publishFixture(live, at + 3600e3, "BV1123456789");
+  recordSnapshot({ publishId: deleted, source: "api", status: "ok", metrics: { play: 600 }, capturedAt: at + day });
+  recordSnapshot({ publishId: live, source: "api", status: "ok", metrics: { play: 200 }, capturedAt: at + day + 3600e3 });
+  const post = db().prepare("SELECT id FROM post WHERE publish_id=?").get(deleted).id;
+  const list = (seen, total) => store.recordListPage(accountId, [
+    { externalId, title: "已删除平台作品", publishedAt: at, source: "api", metrics: { play: total } },
+    ...Array.from({ length: 4 }, (_, i) => ({
+      externalId: `unlinked-${i}`, title: `账号作品 ${i}`, publishedAt: at, source: "api", metrics: { play: i + 1 },
+    })),
+  ], { capturedAt: seen, followersTotal: total });
+  list(at + day + 3600e3, 800);
+  list(at + 2 * day, 900);
+  assert.equal(handlers["stats.posts"]({ group: f.groupId }).rows.find((p) => p.publishId === live).ranks.play.of, 6);
+  assert.equal(baselineFor({ publishId: live, accountId, publishedAt: at + 3600e3 }).historyCount, 1);
+  const totals = () => handlers["stats.daily"]({ group: f.groupId, metric: "fans_delta" });
+  const followers = totals();
+  assert.ok(followers.accounts.length);
+  const beforePlay = handlers["stats.daily"]({ group: f.groupId, metric: "play" });
+  const count = buildBootstrap().rollup.counts.publishedPublishes;
+  const before = row(deleted);
+
+  markPublishedDeleted(deleted);
+
+  assert.deepEqual(row(deleted), before);
+  assert.equal(buildBootstrap().rollup.counts.publishedPublishes, count - 1);
+  assert.deepEqual(store.showWork(f.workId).cuts.flatMap((cut) => cut.publishes.map(({ id }) => id)), [live]);
+  assert.deepEqual(handlers["work.list"]({ group: f.groupId }).works.find((w) => w.id === f.workId).platformList.map((p) => p.publishId), [live]);
+  assert.ok(!JSON.stringify(handlers.today({ group: f.groupId })).includes(deleted));
+  const calendar = handlers["publish.list"]({ group: f.groupId, from: at, to: at + 3600e3 });
+  assert.deepEqual(calendar.rows.map((r) => r.id), [live]);
+  assert.equal(calendar.quota[0].used, 2);
+  const slot = takenSlots(accountId, "").find((item) => item.t === at);
+  assert.deepEqual(slot, { t: at, state: "published", message: "这条作品已在 Hifabu 删除，但已发布，仍计入排期规则" });
+  assert.ok(!JSON.stringify(handlers["schedule.list"]({ group: f.groupId, from: at, to: at + 3600e3 })).includes(deleted));
+  assert.deepEqual(handlers["stats.works"]({ group: f.groupId }).rows.map((r) => r.publishId), [live]);
+  assert.deepEqual(handlers["stats.series"]({ publishId: deleted }).points, []);
+  assert.equal(play24hOf(deleted, at), null);
+  assert.equal(baselineFor({ publishId: live, accountId, publishedAt: at + 3600e3 }).historyCount, 0);
+  assert.deepEqual(totals(), followers);
+  assert.notDeepEqual(handlers["stats.daily"]({ group: f.groupId, metric: "play" }), beforePlay);
+  assert.equal(handlers["stats.posts"]({ group: f.groupId }).rows.find((p) => p.publishId === live).ranks.play.of, 5);
+  assert.deepEqual(handlers["stats.post"]({ id: db().prepare("SELECT id FROM post WHERE publish_id=?").get(live).id }).ranks.play, { rank: 1, of: 5 });
+  assert.throws(() => handlers["stats.post"]({ id: post }), /没有这条作品/);
+  assert.ok(!store.feedbackRecords({ groupId: f.groupId }).posts.some((p) => p.externalId === externalId));
+  assert.ok(!store.statsPushPosts([accountId], Date.now()).some((p) => p.external_id === externalId));
+  assert.ok(!store.collectDetailCandidates(accountId, Date.now()).includes(externalId));
+  const snapshots = db().prepare("SELECT * FROM post_snapshot WHERE post_id=?").all(post);
+  store.recordListPostDetail(accountId, externalId, { capturedAt: Date.now(), metrics: { play: 999 }, fields: ["play"] });
+  list(Date.now(), 1000);
+  assert.deepEqual(db().prepare("SELECT * FROM post_snapshot WHERE post_id=?").all(post), snapshots);
+});
+
+test("ACC-delete-18 列表按账号和编号拦截删除记录，异账号和同名不同编号照常记入", () => {
+  const f = fixture(["同名", "另一支成片"]);
+  const deleted = f.draft("bilibili");
+  const other = f.draft("bilibili", { cut: 1 });
+  const noId = f.draft("shipinhao");
+  const otherGroup = store.addGroup({ name: "异账号组" }).id;
+  const anotherAccount = store.addAccount({ platform: "bilibili", handle: "@different-account", groupId: otherGroup }).id;
+  const at = Date.now();
+  const externalId = "BV0123456789";
+  publishFixture(deleted, at, externalId);
+  publishFixture(other, at, externalId);
+  publishFixture(noId, at - 7 * 86400e3, "同名");
+  markPublishedDeleted(deleted);
+  markPublishedDeleted(noId);
+  // 模拟早期列表留过一条尚未关联任何发布稿的同编号作品。
+  db().prepare("UPDATE post SET publish_id=NULL WHERE publish_id=?").run(deleted);
+  const item = { externalId, title: "同名", source: "api", publishedAt: at, metrics: { play: 99 } };
+  store.recordListPage(f.accounts.bilibili, [item], { capturedAt: at + 1 });
+  assert.equal(db().prepare("SELECT publish_id FROM post WHERE account_id=? AND external_id=?").get(f.accounts.bilibili, externalId).publish_id, null);
+  assert.ok(!handlers["stats.posts"]({ group: f.groupId }).rows.some((p) => p.externalId === externalId));
+  store.recordListPage(anotherAccount, [item], { capturedAt: at + 1 });
+  store.recordListPage(f.accounts.shipinhao, [{ ...item, externalId: "actual-platform-id" }], { capturedAt: at + 1 });
+  assert.deepEqual(handlers["stats.posts"]({ group: f.groupId }).rows.map((p) => p.accountId), [f.accounts.shipinhao]);
+  assert.deepEqual(handlers["stats.posts"]({ group: otherGroup }).rows.map((p) => p.accountId), [anotherAccount]);
+  db().prepare("DELETE FROM post WHERE account_id=? AND external_id=?").run(f.accounts.bilibili, externalId);
+  store.recordListPage(f.accounts.bilibili, [item], { capturedAt: at + 2 });
+  assert.equal(db().prepare("SELECT id FROM post WHERE account_id=? AND external_id=?").get(f.accounts.bilibili, externalId), undefined);
+});
+
+test("ACC-delete-18 只有标题的删除记录不隐藏历史误关联的同名作品，也不补报它的编号", () => {
+  const f = fixture(["同名"]);
+  const now = Date.now();
+  const day = 86400e3;
+  const at = now - 9 * day;
+  const publishId = f.draft("shipinhao", { at });
+  const accountId = f.accounts.shipinhao;
+  const cloudAccount = "fixture-account";
+  publishFixture(publishId, at, "同名");
+  const item = {
+    externalId: "different-post-id", title: "同名", publishedAt: at + 7 * day,
+    source: "api", metrics: { play: 42 },
+  };
+  store.recordListPage(accountId, [item], { capturedAt: now - 2000 });
+  const post = db().prepare("SELECT id, publish_id FROM post WHERE account_id=? AND external_id=?").get(accountId, item.externalId);
+  assert.equal(post.publish_id, publishId, "旧版列表的标题匹配确实建立了关联");
+
+  store.inTransaction(() => store.recordPublishDeletion(db(), { publishId, workId: f.workId, version: "fixture", now, cloudAccount }));
+  const read = () => handlers["stats.posts"]({ group: f.groupId }).rows;
+  assert.deepEqual(read().map(({ externalId, publishId }) => [externalId, publishId]), [[item.externalId, null]]);
+  assert.equal(handlers["stats.post"]({ id: post.id }).fromHifabu, false);
+  assert.ok(store.collectDetailCandidates(accountId, now).includes(item.externalId));
+  assert.deepEqual(store.statsPushDeletions(cloudAccount), []);
+  assert.deepEqual(store.feedbackRecords({ groupId: f.groupId, publishedOnly: true }).posts, []);
+  const [ordinaryPost] = store.statsPushPosts([accountId], now);
+  assert.equal(ordinaryPost.external_id, item.externalId);
+  assert.equal(ordinaryPost.publish_id, null);
+  assert.equal(ordinaryPost.work_id, null);
+
+  store.recordListPage(accountId, [{ ...item, metrics: { play: 84 } }], { capturedAt: now - 1000 });
+  const [after] = read();
+  assert.equal(after.id, post.id);
+  assert.equal(after.latest.metrics.play, 84);
+  assert.equal(after.publishId, null);
+  assert.equal(db().prepare("SELECT publish_id FROM post WHERE id=?").get(post.id).publish_id, null);
+  assert.deepEqual(store.statsPushDeletions(cloudAccount), []);
+});
+
+function titleDeletionFixture(cuts = ["短标题"], { platform = "shipinhao", age = 3600e3 } = {}) {
+  const f = fixture(cuts);
+  const now = Date.now();
+  const publishedAt = now - age;
+  const id = f.draft(platform, { at: publishedAt });
+  const accountId = f.accounts[platform];
+  const cloudAccount = f.workId;
+  publishFixture(id, publishedAt, "短标题");
+  const removeTitlePublish = (publishId = id, deletedAt = now) => store.inTransaction(() =>
+    store.recordPublishDeletion(db(), { publishId, workId: f.workId, version: "title-fixture", now: deletedAt, cloudAccount }));
+  const post = (externalId, at = publishedAt) => ({
+    externalId, title: "平台显示的正文", shortTitle: "短标题", publishedAt: at, source: "api", metrics: { play: 42 },
+  });
+  const read = () => handlers["stats.posts"]({ group: f.groupId }).rows;
+  const deletions = () => store.statsPushDeletions(cloudAccount);
+  return { ...f, now, id, publishedAt, platform, accountId, removeTitlePublish, post, read, deletions };
+}
+
+test("ACC-delete-18 时间窗内互相唯一的旧视频号作品在登记删除时隐藏并补报", () => {
+  const f = titleDeletionFixture();
+  const minute = 60e3;
+  const submittedAt = f.publishedAt - 25 * minute;
+  publishClickLedger("shipinhao").recordPublishClick(f.id, submittedAt);
+  const { shortTitle, ...legacyPost } = f.post("already-collected", submittedAt - 10 * minute);
+  const item = { ...legacyPost, title: shortTitle };
+  store.recordListPage(f.accountId, [item], {
+    capturedAt: f.now - 1, complete: true, oldestSeenAt: item.publishedAt, stopReason: "since",
+  });
+  assert.deepEqual(f.read().map(({ externalId }) => externalId), [item.externalId]);
+  assert.equal(f.read()[0].publishId, null, "认定不依赖已有的标题关联");
+  const state = row(f.id);
+
+  f.removeTitlePublish();
+
+  assert.deepEqual(row(f.id), state);
+  assert.deepEqual(f.read(), []);
+  assert.equal(db().prepare("SELECT external_id FROM publish_deletion_push WHERE publish_id=?").get(f.id).external_id, item.externalId);
+  assert.deepEqual(f.deletions().map(({ externalId }) => externalId), [item.externalId]);
+  assert.deepEqual(store.statsPushPosts([f.accountId], f.now), []);
+});
+
+test("ACC-delete-18 删除后才采集到的视频号作品在发布时刻前后十分钟内隐藏并补报", () => {
+  const f = titleDeletionFixture();
+  f.removeTitlePublish();
+  assert.deepEqual(f.deletions(), []);
+  const item = f.post("collected-after-delete", f.publishedAt + 10 * 60e3);
+
+  store.recordListPage(f.accountId, [{ ...item, publishedAt: null }], { capturedAt: f.now - 1 });
+  assert.deepEqual(f.deletions(), []);
+  store.recordListPage(f.accountId, [item], { capturedAt: f.now, stopReason: "budget" });
+  assert.deepEqual(f.read().map(({ externalId }) => externalId), [item.externalId]);
+  assert.deepEqual(f.deletions(), []);
+  store.recordListPage(f.accountId, [item], { capturedAt: f.now + 1, complete: true });
+
+  assert.deepEqual(f.read(), []);
+  assert.deepEqual(f.deletions().map(({ externalId }) => externalId), [item.externalId]);
+  assert.equal(db().prepare("SELECT external_id FROM publish_deletion_push WHERE publish_id=?").get(f.id).external_id, item.externalId);
+  assert.equal(store.recordListPage(f.accountId, [item], { capturedAt: f.now + 2 }).snapshots, 0);
+});
+
+test("ACC-delete-18 登记删除时，未覆盖完整时间窗的历史采集不能确认标题回执", () => {
+  const f = titleDeletionFixture();
+  const item = f.post("only-observed");
+  store.recordListPage(f.accountId, [item], { capturedAt: f.now - 2, stopReason: "budget" });
+  store.recordListPage(f.accountId, [item], {
+    capturedAt: f.now - 1, complete: true, oldestSeenAt: item.publishedAt, stopReason: "since",
+  });
+
+  f.removeTitlePublish();
+
+  assert.deepEqual(f.read().map(({ externalId, publishId }) => [externalId, publishId]), [[item.externalId, null]]);
+  assert.deepEqual(f.deletions(), []);
+  const older = { ...f.post("before-window", f.publishedAt - 11 * 60e3), shortTitle: "其他作品" };
+  store.recordListPage(f.accountId, [older], {
+    capturedAt: f.now, complete: true, oldestSeenAt: older.publishedAt, stopReason: "since",
+  });
+  assert.ok(f.read().some(({ externalId }) => externalId === item.externalId));
+  assert.deepEqual(f.deletions(), []);
+  store.recordListPage(f.accountId, [item, older], {
+    capturedAt: f.now + 1, complete: true, oldestSeenAt: older.publishedAt, stopReason: "since",
+  });
+  assert.deepEqual(f.read().map(({ externalId }) => externalId), [older.externalId]);
+  assert.deepEqual(f.deletions().map(({ externalId }) => externalId), [item.externalId]);
+});
+
+test("ACC-delete-18 同一时间窗的两条同名作品分两页采集时都保留且不补报", () => {
+  const f = titleDeletionFixture();
+  f.removeTitlePublish();
+  const first = f.post("first-page");
+  const second = f.post("second-page", f.publishedAt + 60e3);
+  for (const item of [first, second]) {
+    store.recordListPage(f.accountId, [item], { capturedAt: f.now, markCollected: false });
+    assert.deepEqual(f.deletions(), []);
+  }
+  store.recordListPage(f.accountId, [], {
+    capturedAt: f.now, complete: true, oldestSeenAt: first.publishedAt, stopReason: null,
+  });
+
+  assert.deepEqual(f.read().map(({ externalId, publishId }) => [externalId, publishId]), [
+    [second.externalId, null], [first.externalId, null],
+  ]);
+  assert.deepEqual(f.deletions(), []);
+});
+
+function titleListFixture(f, list) {
+  let now = f.now;
+  const accountHandlers = createCoreHandlers({
+    offline: true,
+    collectClock: { now: () => now, wait: async () => {} },
+    adapters: [{ platform: f.platform, list: "api", adapter: { list } }],
+  });
+  const budget = { pagesLeft: () => 2, publishDue: () => false, holdPages: () => () => {}, beforePage: () => true };
+  return {
+    now: () => now,
+    async run(targetType = "collect_deep") {
+      const kind = targetType === "collect_head" ? "list_head" : "list";
+      const result = await accountHandlers[kind]({ kind, target_type: targetType, lane: f.accountId }, budget);
+      now += 1000;
+      return result;
+    },
+  };
+}
+
+function pagedTitleList(pagesFor) {
+  return async ({ since, pageBudget, beforePage, onPage }) => {
+    const available = pagesFor(since);
+    const pages = available.slice(0, pageBudget);
+    for (const page of pages) {
+      assert.equal(await beforePage(), true);
+      onPage(page);
+    }
+    const complete = pages.length === available.length;
+    return { posts: pages.flat(), pages: pages.length, complete,
+      oldestSeenAt: pages.at(-1)?.at(-1)?.publishedAt ?? null, stopReason: complete ? "since" : "budget" };
+  };
+}
+
+for (const [sameTitle, scenario] of [
+  [true, "两条同名作品在完整采集前后都不误报删除"],
+  [false, "采全确认只有一条候选后才隐藏并补报"],
+]) {
+  test(`ACC-delete-18 单页检查点结束后，${scenario}`, async () => {
+    const f = titleDeletionFixture();
+    f.removeTitlePublish();
+    const first = f.post("first-page", f.publishedAt + 60e3);
+    const second = f.post("second-page");
+    const older = { ...f.post("older", f.publishedAt - 11 * 60e3), shortTitle: "其他作品" };
+    const list = titleListFixture(f, pagedTitleList(() => [[first], sameTitle ? [second, older] : [older]]));
+    const sent = [];
+    const pusher = createStatsPusher({ now: list.now, access: () => ({
+      identity: "title-fixture", account: f.workId, current: () => true,
+      async push(body) {
+        sent.push(...(body.deletions ?? []).map(({ externalId }) => externalId));
+        return { collectFor: [], results: Object.fromEntries(Object.entries(body).map(([key, records]) =>
+          [key, records.map(() => "accepted")])) };
+      },
+    }) });
+
+    assert.deepEqual(await list.run("collect_head"), { pages: 1, stopReason: "budget" });
+    assert.deepEqual(f.read().map(({ externalId }) => externalId), [first.externalId]);
+    assert.deepEqual(f.deletions(), []);
+    await pusher.pulse();
+    assert.deepEqual(sent, []);
+
+    assert.deepEqual(await list.run(), { pages: 2, stopReason: "since" });
+    const visible = sameTitle ? [first, second, older] : [older];
+    const deleted = sameTitle ? [] : [first.externalId];
+    assert.deepEqual(f.read().map(({ externalId, publishId }) => [externalId, publishId]),
+      visible.map(({ externalId }) => [externalId, null]));
+    assert.deepEqual(f.deletions().map(({ externalId }) => externalId), deleted);
+    await pusher.pulse();
+    assert.deepEqual(sent, deleted);
+    assert.deepEqual(f.deletions(), []);
+  });
+}
+
+describe("B 站列表到末页", () => {
+  mockChromeVersion();
+  test("ACC-delete-18 B 站账号只有一条作品，采到底时按本轮 since 确认标题回执", async (t) => {
+    const f = titleDeletionFixture(undefined, { platform: "bilibili" });
+    const externalId = "BV0123456789";
+    const credential = join(home, "title-list-bilibili.json");
+    writeFileSync(credential, JSON.stringify({ cookies: [{ name: "SESSDATA", value: "x" }] }));
+    store.recordAccountCredentialRef(f.accountId, credential);
+    const fetchMock = t.mock.method(globalThis, "fetch", async (url) => {
+      assert.equal(new URL(url).searchParams.get("pn"), "1");
+      return Response.json({ code: 0, data: { arc_audits: [{
+        Archive: { bvid: externalId, title: "短标题", ptime: Math.floor(f.publishedAt / 1000) }, stat: { view: 42 },
+      }] } });
+    });
+    const { default: adapter } = await import("../../adapter-bilibili/src/index.mjs");
+    const list = titleListFixture(f, adapter.list);
+
+    f.removeTitlePublish();
+    assert.deepEqual(f.deletions(), []);
+    assert.deepEqual(await list.run(), { pages: 1, stopReason: "since" });
+    assert.equal(fetchMock.mock.callCount(), 1);
+    assert.deepEqual(f.read(), []);
+    assert.deepEqual(f.deletions().map(({ externalId }) => externalId), [externalId]);
+  });
+});
+
+test("ACC-delete-18 90 天采集后再采 7 天，仍可认定 7 天前的作品", async () => {
+  const day = 86400e3;
+  const f = titleDeletionFixture(undefined, { age: 30 * day });
+  const older = f.post("from-deep-window");
+  const recent = { ...f.post("from-daily-window", f.now - day), shortTitle: "其他作品" };
+  const cutoffs = [];
+  const list = titleListFixture(f, pagedTitleList((since) => {
+    cutoffs.push(since);
+    return [since <= older.publishedAt ? [recent, older] : [recent]];
+  }));
+  assert.deepEqual(await list.run(), { pages: 1, stopReason: "since" });
+  assert.deepEqual(await list.run("collect_daily"), { pages: 1, stopReason: "since" });
+  assert.deepEqual(cutoffs, [f.now - 90 * day, f.now + 1000 - 7 * day]);
+  assert.deepEqual(f.read().map(({ externalId }) => externalId), [recent.externalId, older.externalId]);
+
+  f.removeTitlePublish(f.id, list.now());
+
+  assert.deepEqual(f.read().map(({ externalId }) => externalId), [recent.externalId]);
+  assert.deepEqual(f.deletions().map(({ externalId }) => externalId), [older.externalId]);
+});
+
+test("ACC-delete-18 采全后又采一页，再登记删除仍可认定", async () => {
+  const f = titleDeletionFixture();
+  const item = f.post("collected-again");
+  const older = { ...f.post("older", f.publishedAt - 11 * 60e3), shortTitle: "其他作品" };
+  const list = titleListFixture(f, pagedTitleList(() => [[item], [older]]));
+  assert.deepEqual(await list.run(), { pages: 2, stopReason: "since" });
+  assert.deepEqual(await list.run("collect_head"), { pages: 1, stopReason: "budget" });
+  assert.equal(db().prepare("SELECT last_seen_at FROM post WHERE account_id=? AND external_id=?")
+    .get(f.accountId, item.externalId).last_seen_at, f.now + 1000);
+
+  f.removeTitlePublish(f.id, list.now());
+
+  assert.deepEqual(f.read().map(({ externalId }) => externalId), [older.externalId]);
+  assert.deepEqual(f.deletions().map(({ externalId }) => externalId), [item.externalId]);
+});
+
+for (const seenBefore of [false, true]) {
+  test(`ACC-delete-18 完整采集没见过的同名作品又在首页出现时不认定${seenBefore ? "，更早见过也不算" : ""}`, async () => {
+    const f = titleDeletionFixture();
+    const candidate = f.post("reappeared-same-title", f.publishedAt + 60e3);
+    const actual = f.post("late-same-title");
+    const older = { ...f.post("older", f.publishedAt - 11 * 60e3), shortTitle: "其他作品" };
+    let pages = [[candidate], [older]];
+    const list = titleListFixture(f, pagedTitleList(() => pages));
+    if (seenBefore) await list.run("collect_head");
+    pages = [[older]];
+    assert.deepEqual(await list.run(), { pages: 1, stopReason: "since" });
+    pages = [[candidate], [actual, older]];
+    assert.deepEqual(await list.run("collect_head"), { pages: 1, stopReason: "budget" });
+
+    f.removeTitlePublish(f.id, list.now());
+    assert.ok(f.read().some(({ externalId }) => externalId === candidate.externalId));
+    assert.deepEqual(f.deletions(), []);
+
+    assert.deepEqual(await list.run(), { pages: 2, stopReason: "since" });
+    assert.deepEqual(f.read().map(({ externalId }) => externalId).sort(),
+      [candidate, actual, older].map(({ externalId }) => externalId).sort());
+    assert.deepEqual(f.deletions(), []);
+  });
+}
+
+for (const seenInDeep of [true, false]) {
+  test(`ACC-delete-18 90 天采全后再采全几轮 7 天，${seenInDeep ? "原有认定依据仍有效" : "90 天那轮没见过的作品不认定"}`, async () => {
+    const day = 86_400_000;
+    // The 7-day cutoff falls inside the submission window, so only the 90-day round covers it.
+    const f = titleDeletionFixture(undefined, { age: 7 * day - 5 * 60e3 });
+    const item = f.post("near-weekly-cutoff");
+    const older = { ...f.post("older", f.publishedAt - 11 * 60e3), shortTitle: "其他作品" };
+    const cutoffs = [];
+    let visible = seenInDeep ? [item, older] : [older];
+    const list = titleListFixture(f, pagedTitleList((since) => {
+      cutoffs.push(since);
+      return [visible.filter(({ publishedAt }) => publishedAt >= since)];
+    }));
+    assert.deepEqual(await list.run(), { pages: 1, stopReason: "since" });
+    visible = [item, older];
+    for (let round = 0; round < 3; round += 1) {
+      assert.deepEqual(await list.run("collect_daily"), { pages: 1, stopReason: "since" });
+    }
+    assert.ok(cutoffs[0] < f.publishedAt - 10 * 60e3);
+    for (const since of cutoffs.slice(1)) assert.ok(since > f.publishedAt - 10 * 60e3 && since < f.publishedAt);
+
+    f.removeTitlePublish(f.id, list.now());
+    assert.equal(f.read().some(({ externalId }) => externalId === item.externalId), !seenInDeep);
+    assert.deepEqual(f.deletions().map(({ externalId }) => externalId), seenInDeep ? [item.externalId] : []);
+  });
+}
+
+test("ACC-delete-18 同账号有不带发布时间的同名作品时保留两条且不补报", () => {
+  const f = titleDeletionFixture();
+  f.removeTitlePublish();
+  const undated = f.post("undated-same-title", null);
+  const dated = f.post("dated-same-title");
+  store.recordListPage(f.accountId, [undated], { capturedAt: f.now - 1, complete: true });
+  const { id } = db().prepare("SELECT id FROM post WHERE account_id=? AND external_id=?").get(f.accountId, undated.externalId);
+  assert.equal(handlers["stats.post"]({ id }).publishedAt, null);
+  assert.deepEqual(f.deletions(), []);
+
+  store.recordListPage(f.accountId, [dated, undated], { capturedAt: f.now, complete: true });
+  assert.deepEqual(f.read().map(({ externalId, publishId }) => [externalId, publishId]), [[dated.externalId, null]]);
+  const { externalId, publishedAt, publishId } = handlers["stats.post"]({ id });
+  assert.deepEqual([externalId, publishedAt, publishId], [undated.externalId, null, null]);
+  assert.deepEqual(f.deletions(), []);
+});
+
+test("ACC-delete-18 同一作品能对上两个时间窗时，已删除和未删除的稿都计入", () => {
+  const f = titleDeletionFixture(["短标题", "另一个成片"]);
+  const other = f.draft("shipinhao", { cut: 1, at: f.publishedAt });
+  publishFixture(other, f.publishedAt, "短标题");
+  f.removeTitlePublish();
+  const item = f.post("matches-two-publishes");
+  store.recordListPage(f.accountId, [item], { capturedAt: f.now - 1, complete: true });
+  assert.deepEqual(f.read().map(({ externalId }) => externalId), [item.externalId]);
+  assert.deepEqual(f.deletions(), []);
+
+  f.removeTitlePublish(other);
+  store.recordListPage(f.accountId, [item], { capturedAt: f.now, complete: true });
+  assert.deepEqual(f.read().map(({ externalId, publishId }) => [externalId, publishId]), [[item.externalId, null]]);
+  assert.deepEqual(f.deletions(), []);
+});
+
+test("ACC-delete-18 已发布稿拒绝重试、恢复、核实、审批和旧卡，迟到的成功或失败都不改稿", async (t) => {
+  const f = fixture();
+  const publishId = f.draft("bilibili");
+  publishFixture(publishId, Date.now(), "BV0123456789", "published_limited");
+  const token = signApproval({ publishId });
+  const restoreRun = core.enqueue({ kind: "publish", targetType: "publish", targetId: publishId, lane: f.accounts.bilibili });
+  const collectRun = core.enqueue({ kind: "collect", targetType: "publish", targetId: publishId, lane: f.accounts.bilibili });
+  const operator = "offline-deleted-published";
+  store.bindChannel("feishu", "notification-boundary");
+  store.unbindChannel("feishu");
+  store.bindChannel("feishu", operator);
+  const binding = store.getBinding("feishu");
+  const note = core.emit({ type: "publish.needs_followup", publishId, payload: { kind: "notes", hint: "不应发出" } });
+  const before = row(publishId);
+  markPublishedDeleted(publishId);
+  const codes = { code: "publish_deleted" };
+  for (const cmd of ["publish.retry", "publish.restore", "publish.drop", "publish.release", "publish.confirm", "approval.link",
+    "publish.approve", "publish.now", "publish.manual", "publish.skip", "publish.unskip", "collect.now", "publish.ack"]) {
+    assert.throws(() => handlers[cmd]({ publishId }), codes, cmd);
+  }
+  for (const decision of ["retry", "cancel"]) assert.throws(() => applyApproval(token, decision), codes);
+  assert.throws(() => db().prepare("UPDATE publish SET state='canceled' WHERE id=?").run(publishId), /已经删除/);
+  assert.throws(() => db().prepare("UPDATE publish SET state='published' WHERE id=?").run(publishId), /已经删除/);
+  assert.throws(() => core.enqueue({ kind: "publish", targetType: "publish", targetId: publishId }), codes);
+  const result = { id: "BV9876543210", url: "https://www.bilibili.com/video/BV9876543210", visibility: "public", state: "published", followups: [] };
+  assert.equal(applyPublishResult(publishId, result).skipped, true);
+  assert.equal(applyPublishError(publishId, new AdapterError("auth")).code, "publish_deleted");
+  assert.equal(applyTerminalFailure(publishId, new AdapterError("timeout")), null);
+  assert.deepEqual(row(publishId), before);
+  assert.deepEqual([restoreRun, collectRun].map((id) => db().prepare("SELECT state FROM run WHERE id=?").get(id).state), ["canceled", "canceled"]);
+
+  const daemon = await startDaemon({ offline: true, port: 0, handlers });
+  t.after(() => daemon.close());
+  for (const method of ["GET", "POST"]) {
+    const response = await fetch(`http://127.0.0.1:${daemon.port}/a/${token}`, {
+      method, ...(method === "POST" && { body: new URLSearchParams({ decision: "retry" }) }),
+    });
+    const page = await response.text();
+    assert.equal(response.status, 410);
+    assert.match(page, /已在 Hifabu 删除/);
+    assert.ok(!page.includes(f.title));
+    assert.doesNotMatch(page, /<form|<button/);
+  }
+
+  const updates = [];
+  const channel = { channel: "feishu", send: async ({ card }) => { assert.doesNotMatch(JSON.stringify(card), /不应发出/); return { messageId: "sent" }; }, updateCard: async ({ card }) => { updates.push(card); } };
+  const now = Date.now();
+  await deliverPending({ channel, binding, handlers, now });
+  assert.equal(db().prepare("SELECT state FROM delivery WHERE event_id=?").get(note)?.state, "skipped");
+  const action = { ...cardCallbackValue("collect.now", { publishId }, { key: "old-collect", now, ttlMs: 60e3 }), binding: binding.id };
+  const card = await handleCardEvent({ evt: { action_value: action, operator_id: operator, message_id: "old" },
+    channel, binding, handlers, now });
+  assert.equal(card.code, "publish_deleted");
+  assert.match(JSON.stringify(updates), /删除/);
+  assert.ok(!JSON.stringify(updates).includes(publishId));
+});
+
+test("ACC-delete-18 删除后不领取原检查点，采集中删除不重试也不再排下一次", async (t) => {
+  const previousHome = process.env.HIFABU_HOME;
+  core.close();
+  process.env.HIFABU_HOME = join(home, "deleted-checkpoints");
+  core.migrate();
+  t.after(() => { core.close(); process.env.HIFABU_HOME = previousHome; });
+  let now = Date.now();
+  const hour = 3600e3;
+  const listPlatforms = { bilibili: "web" };
+  const sweep = () => sweepAccountLists({ now, random: () => 0, listPlatforms });
+  const seed = (externalId) => {
+    const f = fixture();
+    const publishId = f.draft("bilibili");
+    const accountId = f.accounts.bilibili;
+    publishFixture(publishId, now - 6 * hour, externalId);
+    store.recordListPage(accountId, [], { capturedAt: now - hour });
+    return { publishId, accountId };
+  };
+  const entered = Promise.withResolvers();
+  const complete = Promise.withResolvers();
+  const calls = [];
+  const runner = createRunner({
+    now: () => now,
+    handlers: { listPlatforms, list_head: async (run) => { calls.push(run.lane); entered.resolve(); return complete.promise; } },
+    log: () => {},
+  });
+  t.after(() => runner.stop());
+  const first = seed("BV1234567890");
+  const [queued] = sweep();
+  assert.equal(db().prepare("SELECT lane FROM run WHERE id=?").get(queued).lane, first.accountId);
+  markPublishedDeleted(first.publishId);
+  assert.equal(await runner.tick(), 0);
+  assert.equal(db().prepare("SELECT state FROM run WHERE id=?").get(queued).state, "canceled");
+  assert.deepEqual(calls, []);
+
+  const second = seed("BV1234567891");
+  const [running] = sweep();
+  assert.equal(db().prepare("SELECT lane FROM run WHERE id=?").get(running).lane, second.accountId);
+  const tick = runner.tick();
+  await entered.promise;
+  markPublishedDeleted(second.publishId);
+  complete.reject(new AdapterError("timeout", "采集结束前发生超时"));
+  await tick;
+  assert.deepEqual(calls, [second.accountId]);
+  assert.equal(db().prepare("SELECT state FROM run WHERE id=?").get(running).state, "canceled");
+  now += 18 * hour;
+  assert.ok(sweep().every((id) => db().prepare("SELECT target_type FROM run WHERE id=?").get(id).target_type !== "collect_head"));
+});

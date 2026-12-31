@@ -38,7 +38,7 @@ import { readConfig } from "./config.mjs";
 import { readEnv } from "./env.mjs";
 import { getAccount, getFeishuSettings, getFeishuDelivery, getRetiredBilibiliAiFollowup, patchFeishuDelivery, postStorageReady, getBinding, getChannelBoundary, getRelayState, inTransaction, withPublishWriteLock, confirmationCardVersions } from "./store.mjs";
 import { RETIRED_BILIBILI_AI_FOLLOWUP } from "./contract.mjs";
-import { confirmChoice, deletedDrafts, isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopyOfRow, publishBlockers, confirmationBlockers, blockedSentences, internationalPublishReviewMessage, missingPlatformSettings, suggestedSchedule, youtubeVisibilityOf } from "./store.mjs";
+import { confirmChoice, deletedDrafts, isPublishDeleted, isWorkDeleted, NOT_DELETED, isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopyOfRow, publishBlockers, confirmationBlockers, blockedSentences, internationalPublishReviewMessage, missingPlatformSettings, suggestedSchedule, youtubeVisibilityOf } from "./store.mjs";
 import { activePublishVerification } from "./overview.mjs";
 import { timeUnset } from "./time-source.mjs";
 
@@ -277,6 +277,7 @@ function deliveryFailureOf(err) {
 }
 
 function notificationCard(event, now, { retry }) {
+  if (event.publish_id && isPublishDeleted(event.publish_id)) return null;
   if (event.type === "publish.verification_waiting" && activePublishVerification(event.publish_id, now)?.id !== event.id) return null;
   if (retry) return refreshEventCard(event, now, { note: null, actionKey: event.id, retry });
   return renderEventCard(event, eventCardContext(event, { includeRemoved: true }), { now });
@@ -430,6 +431,9 @@ export async function executeAction({ action, operator, binding, handlers = {}, 
   const command = findCommand(parsed.cmd);
   if (!command) return { ok: false, message: "这个按钮已经不可用。" };
   if (!command.remote) return { ok: false, message: "这个操作只能在电脑上执行。" };
+  if (typeof parsed.args?.publishId === "string" && isPublishDeleted(parsed.args.publishId)) {
+    return { ok: false, code: "publish_deleted", message: "这条作品已经删除" };
+  }
 
   const conn = open();
   const duplicate = () => {
@@ -562,12 +566,13 @@ function loadCut(cutId) {
         ORDER BY p.rowid`, // 按建稿顺序：同一毫秒建的不能靠随机 id 排，卡片上的行序会飘
     )
     .all(cutId);
-  const confirmable = rows.filter((r) => isCutConfirmable(r) && !r.removed_at);
+  const visible = rows.filter((r) => !isPublishDeleted(r.publish_id));
+  const confirmable = visible.filter((r) => isCutConfirmable(r) && !r.removed_at);
   return {
     rows,
     batch: confirmable.filter((r) => !PER_ITEM_PLATFORMS.includes(r.platform)),
     perItem: confirmable.filter((r) => PER_ITEM_PLATFORMS.includes(r.platform)),
-    first: rows[0] ?? null,
+    first: visible[0] ?? null,
   };
 }
 
@@ -602,7 +607,7 @@ function cutPosition(workId, cutId) {
   const ids = open()
     .prepare(
       `SELECT c.id FROM cut c WHERE c.work_id = ?
-          AND EXISTS (SELECT 1 FROM publish p WHERE p.cut_id = c.id AND p.state != 'canceled')
+          AND EXISTS (SELECT 1 FROM publish p WHERE p.cut_id = c.id AND p.state != 'canceled' AND ${NOT_DELETED})
         ORDER BY c.position, c.created_at`,
     )
     .all(workId)
@@ -692,7 +697,7 @@ function nextCut(workId, excludeCutId = null) {
       `SELECT p.cut_id FROM publish p
          JOIN account a ON a.id = p.account_id
          JOIN cut c ON c.id = p.cut_id
-        WHERE p.work_id = ? AND p.state = 'pending_confirm' AND a.removed_at IS NULL
+        WHERE p.work_id = ? AND p.state = 'pending_confirm' AND a.removed_at IS NULL AND ${NOT_DELETED}
           AND (? IS NULL OR p.cut_id != ?)
         ORDER BY c.position, c.created_at, p.rowid LIMIT 1`,
     )
@@ -708,7 +713,7 @@ function renderArrivalIn(workId, { handlers, now, note = null, fromRelay = false
   if (!cutId) return null;
   const rows = open().prepare(
     `SELECT p.id, p.cut_id, a.platform, w.title FROM publish p JOIN account a ON a.id = p.account_id JOIN work w ON w.id = p.work_id
-      WHERE p.work_id = ? AND p.state = 'pending_confirm' AND a.removed_at IS NULL`,
+      WHERE p.work_id = ? AND p.state = 'pending_confirm' AND a.removed_at IS NULL AND ${NOT_DELETED}`,
   ).all(workId);
   const found = publishBlockers(rows.map((r) => r.id));
   const readyCount = rows.filter((r) => !confirmationBlockers(found[r.id]).length).length;
@@ -744,6 +749,7 @@ function deliveredEvent(channel, messageId) {
 }
 
 function refreshEventCard(event, now, { note = REFRESHED_CARD_GUIDE, actionKey = `${event.id}:${now}`, retry = false } = {}) {
+  if (event.publish_id && isPublishDeleted(event.publish_id)) return null;
   const context = eventCardContext(event);
   const { publish, account } = context;
   if (event.type.startsWith("account.")) {
@@ -800,6 +806,7 @@ function renderSingleConfirmation(publishId, now, note = null) {
 }
 
 function renderSingleConfirmationIn(publishId, now, note) {
+  if (isPublishDeleted(publishId)) return null;
   const cut = cutOfPublish(publishId);
   if (!cut?.cut_id) return null;
   const publish = loadCut(cut.cut_id).rows.find((row) => row.publish_id === publishId);
@@ -923,6 +930,17 @@ export async function handleCardEvent({ evt, channel, binding, handlers = {}, lo
   if (!gate.ok && ["operator", "unbound", "binding_changed"].includes(gate.code)) {
     log(`[channel] ✗ ${gate.message}`);
     return gate;
+  }
+
+  const argsOnCard = gate.parsed?.args;
+  const cardPublishId = !Array.isArray(argsOnCard?.publishIds) && argsOnCard?.publishId;
+  const cardEvent = gate.parsed && deliveredEvent(channel.channel, evt.message_id);
+  const deletedId = cardPublishId || cardEvent?.publish_id;
+  if ((typeof deletedId === "string" && isPublishDeleted(deletedId)) ||
+      (typeof argsOnCard?.workId === "string" && isWorkDeleted(argsOnCard.workId))) {
+    const message = "这条作品已在 Hifabu 删除";
+    await updateCard(channel, evt, resultCard("作品已删除", message, { ok: false }), log);
+    return { ok: false, code: "publish_deleted", message };
   }
 
   // 已过期的旧按钮只读停用记录，其余操作仍走原来的过期判断。
@@ -1074,6 +1092,10 @@ async function refreshCollectedCards({ conn, channel, binding, log, now }) {
       conn.prepare("DELETE FROM meta WHERE key = ? AND value = ?").run(key, value);
       continue;
     }
+    if (isPublishDeleted(publishId)) {
+      conn.prepare("DELETE FROM meta WHERE key = ? AND value = ?").run(key, value);
+      continue;
+    }
     if (now < retryAt || refreshingCollectCards.has(key)) continue;
     const run = conn.prepare(
       `SELECT r.state FROM run r JOIN publish p ON p.id=? WHERE r.id=?
@@ -1120,7 +1142,7 @@ function undoRows({ publishId, publishIds }) {
   if (!cutId || !publishIds.includes(publishId)) return { rows: [], requested: [], first: null, cutId };
   const { rows, first } = loadCut(cutId);
   const requested = rows.filter((r) => publishIds.includes(r.publish_id));
-  return { rows: requested.filter((r) => r.state === "skipped"), requested, first, cutId };
+  return { rows: requested.filter((r) => r.state === "skipped" && !isPublishDeleted(r.publish_id)), requested, first, cutId };
 }
 
 async function undoSkip({ parsed, evt, channel, binding, handlers, log, now }) {
@@ -1175,7 +1197,13 @@ function recordNav({ cmd, parsed, args, operator, now, text }) {
 async function handleNav({ cmd, parsed, args, evt, channel, binding, log, now, handlers }) {
   const done = { ok: true, message: "已处理。" };
   const gone = async (cutId) => {
-    const first = loadCut(cutId).first;
+    const { first, rows } = loadCut(cutId);
+    const deleted = cardDeletedDrafts(rows);
+    if (deleted.length) {
+      const message = deletionLines(deleted).join("；");
+      await updateCard(channel, evt, resultCard("作品已删除", message, { ok: false }), log);
+      return { ok: false, code: "publish_deleted", message };
+    }
     await updateCard(channel, evt, buildCardResult({ title: first?.cut_title ?? "这支成片", lines: ["这支成片已经处理过了，没有等待确认的平台稿。"], groupName: groupNameOf(first?.group_id) }), log);
     return done;
   };

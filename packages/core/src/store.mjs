@@ -1927,7 +1927,7 @@ export function showWork(workId, { coverAdapters = new Map(), preflightDraft } =
   const followups = conn.prepare(
     `SELECT f.publish_id, f.kind, f.verify_hint AS hint
        FROM followup f JOIN publish p ON p.id = f.publish_id JOIN account a ON a.id = p.account_id
-      WHERE p.work_id = ? AND a.platform = 'bilibili' AND f.state = 'open' AND f.kind = 'add_to_collection'
+      WHERE p.work_id = ? AND ${NOT_DELETED} AND a.platform = 'bilibili' AND f.state = 'open' AND f.kind = 'add_to_collection'
       ORDER BY f.rowid`,
   ).all(workId);
   const byPublish = new Map();
@@ -2185,7 +2185,7 @@ export function accountsForPlatforms(platforms, { groupId = null } = {}) {
 // ------------------------------------------------------------------ status / stats
 
 export function countPublished() {
-  return open().prepare("SELECT COUNT(*) n FROM publish WHERE state IN ('published','published_limited')").get().n;
+  return open().prepare(`SELECT COUNT(*) n FROM publish p WHERE state IN ('published','published_limited') AND ${NOT_DELETED}`).get().n;
 }
 
 export function statusSnapshot() {
@@ -2203,15 +2203,15 @@ export function statusSnapshot() {
       list: listAccounts(),
     },
     queue: {
-      queued: count("SELECT COUNT(*) n FROM run WHERE state='queued'"),
-      running: count("SELECT COUNT(*) n FROM run WHERE state='running'"),
-      failed: count("SELECT COUNT(*) n FROM run WHERE state='failed'"),
+      queued: count(`SELECT COUNT(*) n FROM run r WHERE state='queued' AND (target_type != 'publish' OR ${publishNotDeleted("r.target_id")})`),
+      running: count(`SELECT COUNT(*) n FROM run r WHERE state='running' AND (target_type != 'publish' OR ${publishNotDeleted("r.target_id")})`),
+      failed: count(`SELECT COUNT(*) n FROM run r WHERE state='failed' AND (target_type != 'publish' OR ${publishNotDeleted("r.target_id")})`),
     },
     publishes: {
-      published: count("SELECT COUNT(*) n FROM publish WHERE state='published'"),
-      published_limited: count("SELECT COUNT(*) n FROM publish WHERE state='published_limited'"),
-      needs_human: count("SELECT COUNT(*) n FROM publish WHERE state='notify_pending'"),
-      failed: count("SELECT COUNT(*) n FROM publish WHERE state='failed'"),
+      published: count(`SELECT COUNT(*) n FROM publish p WHERE state='published' AND ${NOT_DELETED}`),
+      published_limited: count(`SELECT COUNT(*) n FROM publish p WHERE state='published_limited' AND ${NOT_DELETED}`),
+      needs_human: count(`SELECT COUNT(*) n FROM publish p WHERE state='notify_pending' AND ${NOT_DELETED}`),
+      failed: count(`SELECT COUNT(*) n FROM publish p WHERE state='failed' AND ${NOT_DELETED}`),
     },
     channel: (() => {
       const binding = getBinding("feishu");
@@ -2281,6 +2281,20 @@ function hasPlatformReceipt({ platform, external_id }) {
     && platform !== "tiktok-api";
 }
 
+// Use the same receipt rules for local filtering and cloud synchronization.
+// Video Channels used titles as receipts. TikTok API only gives a video URL for a real post ID.
+const verifiedDeletionReceipt = (platform, id, url) => {
+  const digits = `length(${id}) >= 15 AND ${id} NOT GLOB '*[^0-9]*'`;
+  return `CASE
+    WHEN ${platform} IN ('bilibili','bili') AND length(${id}) = 12
+      AND substr(${id}, 1, 2) = 'BV' AND substr(${id}, 3) NOT GLOB '*[^0-9A-Za-z]*' THEN ${id}
+    WHEN ${platform} IN ('douyin','tiktok') AND ${digits} THEN ${id}
+    WHEN ${platform} = 'tiktok-api' AND ${digits} AND ${url} = 'https://www.tiktok.com/@/video/' || ${id} THEN ${id}
+    WHEN ${platform} IN ('xiaohongshu','xhs') AND length(${id}) = 24 AND ${id} NOT GLOB '*[^0-9A-Fa-f]*' THEN ${id}
+    WHEN ${platform} = 'youtube' AND length(${id}) = 11 AND ${id} NOT GLOB '*[^0-9A-Za-z_-]*' THEN ${id}
+  END`;
+};
+
 export function postStorageReady(conn = open()) {
   return conn.prepare("SELECT value FROM meta WHERE key = ?").get(POST_MIGRATION_KEY)?.value === "1";
 }
@@ -2298,6 +2312,12 @@ function postLinkConflict(accountId, externalId, publishIds) {
 }
 
 function linkPost(conn, post, publishIds) {
+  // Callers have already ruled out a deletion of this exact platform post.
+  if (post.publish_id && isPublishDeleted(post.publish_id)) {
+    conn.prepare("UPDATE post SET publish_id = NULL, checkpoint_24h_at = NULL, checkpoint_24h_play = NULL WHERE id = ?")
+      .run(post.id);
+    post.publish_id = null;
+  }
   if (!publishIds.length) return false;
   if (publishIds.length === 1 && post.publish_id === publishIds[0]) return true;
   if (publishIds.length === 1 && !post.publish_id) {
@@ -2338,7 +2358,7 @@ export function migrateAccountPosts(conn, schema) {
       }
       const rows = conn.prepare(
         `SELECT p.*, a.platform FROM publish p JOIN account a ON a.id = p.account_id
-          WHERE p.state IN ('published', 'published_limited') AND p.external_id IS NOT NULL
+          WHERE p.state IN ('published', 'published_limited') AND p.external_id IS NOT NULL AND ${NOT_DELETED}
           ORDER BY p.account_id, p.external_id, p.id`,
       ).all().filter(hasPlatformReceipt);
       const posts = new Map();
@@ -2356,6 +2376,7 @@ export function migrateAccountPosts(conn, schema) {
       );
       for (const samePost of posts.values()) {
         const row = samePost[0];
+        if (isDeletedPlatformPost(conn, row.account_id, row.external_id)) continue;
         const snapshots = samePost.flatMap(({ id }) => old.all(id)).sort((a, b) => a.captured_at - b.captured_at);
         const first = Math.min(row.published_at ?? Infinity, snapshots[0]?.captured_at ?? Infinity);
         const post = postForReceipt(conn, row, Number.isFinite(first) ? first : row.updated_at);
@@ -2391,12 +2412,13 @@ export function recordPublishedPost(conn, publishId) {
   if (!postStorageReady(conn)) return null;
   const row = conn.prepare(
     `SELECT p.*, a.platform FROM publish p JOIN account a ON a.id = p.account_id
-       WHERE p.id = ? AND p.state IN ('published', 'published_limited')`,
+       WHERE p.id = ? AND p.state IN ('published', 'published_limited') AND ${NOT_DELETED}`,
   ).get(publishId);
   if (!row || !hasPlatformReceipt(row)) return null;
+  if (isDeletedPlatformPost(conn, row.account_id, row.external_id)) return null;
   const post = postForReceipt(conn, row, row.published_at ?? row.updated_at);
   const matches = conn.prepare(
-    `SELECT id FROM publish WHERE account_id = ? AND external_id = ? AND state IN ('published', 'published_limited') ORDER BY id`,
+    `SELECT id FROM publish p WHERE account_id = ? AND external_id = ? AND state IN ('published', 'published_limited') AND ${NOT_DELETED} ORDER BY id`,
   ).all(row.account_id, row.external_id);
   return linkPost(conn, post, matches.map(({ id }) => id)) ? post : null;
 }
@@ -2444,8 +2466,8 @@ export function recordCollectedSnapshot(input) {
   const { publishId, capturedAt, status } = input;
   const conn = open();
   const recorded = inTransaction(() => {
-    if (status === "failed") return { id: null, capturedAt, duplicate: false };
-    const post = conn.prepare("SELECT * FROM post WHERE publish_id = ?").get(publishId) ?? recordPublishedPost(conn, publishId);
+    if (status === "failed" || isPublishDeleted(publishId)) return { id: null, capturedAt, duplicate: false };
+    const post = conn.prepare(`SELECT * FROM post p WHERE publish_id = ? AND ${postNotDeleted()}`).get(publishId) ?? recordPublishedPost(conn, publishId);
     if (!post) return null;
     // recordPublishedPost returns the receipt as read before attaching it.
     const result = capturePost(conn, { ...post, publish_id: publishId }, input, { legacy: true });
@@ -2474,6 +2496,139 @@ function titleMatchKey(platform, item, copy = null) {
   }
 }
 
+const TITLE_MATCH_PLATFORMS = ["bilibili", "douyin", "shipinhao"];
+const DELETION_TITLE_GRACE_MS = 10 * 60e3;
+const LIST_TITLE_KEY = "collect.post_title_key:";
+
+function rememberListTitleKey(conn, platform, item, post) {
+  // Some adapters give a short title or description separately from the display title.
+  const key = titleMatchKey(platform, { shortTitle: item.shortTitle, description: item.description });
+  if (!key) return;
+  const metaKey = LIST_TITLE_KEY + post.id;
+  if (key === titleMatchKey(platform, { title: post.title })) {
+    conn.prepare("DELETE FROM meta WHERE key = ?").run(metaKey);
+  } else {
+    putMeta(metaKey, key);
+  }
+}
+
+function deletionTitleWindow(platform, row) {
+  if (!Number.isSafeInteger(row.published_at)) return null;
+  let submittedAt;
+  try {
+    submittedAt = Object.hasOwn(CLICK_LEDGERS, platform)
+      ? JSON.parse(publishClickLedger(platform).readPublishClick(row.id))
+      : publishSubmissionLedger(platform).read(row.id)?.at;
+  } catch {
+    // Skip matching when the submission ledger cannot be read.
+    return null;
+  }
+  if (submittedAt != null && (!Number.isSafeInteger(submittedAt) || submittedAt > row.published_at)) return null;
+  return { from: (submittedAt ?? row.published_at) - DELETION_TITLE_GRACE_MS, to: row.published_at + DELETION_TITLE_GRACE_MS };
+}
+
+function deletionTitleCoverage(accountId, scan) {
+  const key = `collect.deletion_title_coverage:${accountId}`;
+  const rounds = readMeta(key) ?? [];
+  const covers = (outer, inner) => outer.from <= inner.from && outer.to >= inner.to;
+  if (!scan || rounds.some((round) => covers(round, scan))) return rounds;
+  // A recent shallow round cannot replace older evidence from a wider round.
+  const updated = [...rounds.filter((round) => !covers(scan, round)), scan];
+  putMeta(key, updated);
+  return updated;
+}
+
+const DELETION_TITLE_SEEN_KEY = "collect.deletion_title_seen:";
+
+/** Remember every completed round a post appeared in. A newer, narrower round must not erase wider evidence. */
+function rememberDeletionTitleRound(conn, accountId, { from, to }, coverage) {
+  const kept = new Set(coverage.map((round) => round.to));
+  const seen = conn.prepare("SELECT id FROM post WHERE account_id = ? AND last_seen_at = ? AND published_at >= ?").all(accountId, to, from);
+  for (const { id } of seen) {
+    const key = DELETION_TITLE_SEEN_KEY + id;
+    const rounds = (readMeta(key) ?? []).filter((at) => at !== to && kept.has(at));
+    putMeta(key, [...rounds, to]);
+  }
+}
+
+/** Title links use a wider rule. For a deletion, both directions must be unique in the submission window. */
+function resolveDeletionTitles(conn, accountId, platform, scan = null) {
+  if (!TITLE_MATCH_PLATFORMS.includes(copyPlatformOf(platform)) || !postStorageReady(conn)) return false;
+  const coverage = deletionTitleCoverage(accountId, scan);
+  if (scan) rememberDeletionTitleRound(conn, accountId, scan, coverage);
+  if (!coverage.length) return false;
+  const hasPending = conn.prepare(
+    `SELECT 1 FROM publish_deletion_push d JOIN publish p ON p.id = d.publish_id
+      WHERE p.account_id = :account AND p.state IN ('published','published_limited')
+        AND d.accepted_at IS NULL AND d.external_id IS NULL
+        AND ${verifiedDeletionReceipt(":platform", "p.external_id", "p.external_url")} IS NULL LIMIT 1`,
+  ).get({ account: accountId, platform });
+  if (!hasPending) return false;
+
+  const rows = conn.prepare(
+    `SELECT p.id, p.external_id, p.published_at,
+            ${verifiedDeletionReceipt(":platform", "p.external_id", "p.external_url")} AS receipt_id,
+            outbox.external_id AS resolved_id, outbox.publish_id IS NOT NULL AS deleted
+       FROM publish p LEFT JOIN publish_deletion_push outbox ON outbox.publish_id = p.id
+      WHERE p.account_id = :account AND p.state IN ('published','published_limited')`,
+  ).all({ account: accountId, platform });
+  const draftsByTitle = new Map();
+  const known = new Set();
+  let from = Infinity;
+  let to = -Infinity;
+  for (const row of rows) {
+    const knownId = row.resolved_id ?? row.receipt_id;
+    if (knownId) known.add(knownId);
+    if (row.receipt_id) continue;
+    const window = deletionTitleWindow(platform, row);
+    if (!window) continue;
+    const title = titleMatchKey(platform, row, resolvePublishCopy(row.id));
+    if (!title) continue;
+    const covered = coverage.filter(({ from, to }) => from <= window.from && to >= window.to);
+    const pending = row.deleted && row.resolved_id == null && covered.length > 0;
+    if (pending) {
+      from = Math.min(from, window.from);
+      to = Math.max(to, window.to);
+    }
+    if (!draftsByTitle.has(title)) draftsByTitle.set(title, []);
+    draftsByTitle.get(title).push({ id: row.id, ...window, pending, covered, candidates: [] });
+  }
+  if (from > to) return false;
+
+  const posts = conn.prepare(
+    `SELECT post.external_id AS externalId, post.title, post.published_at AS publishedAt, seen.value AS completeRounds,
+            CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$') END AS matchKey
+       FROM post LEFT JOIN meta m ON m.key = ? || post.id
+       LEFT JOIN meta seen ON seen.key = ? || post.id
+      WHERE post.account_id = ? AND (post.published_at IS NULL OR post.published_at BETWEEN ? AND ?)`,
+  ).all(LIST_TITLE_KEY, DELETION_TITLE_SEEN_KEY, accountId, from, to);
+  const owners = new Map();
+  for (const post of posts) {
+    const title = post.matchKey ?? titleMatchKey(platform, post);
+    for (const draft of draftsByTitle.get(title) ?? []) {
+      // An undated post with the same title could still fall within the window.
+      if (post.publishedAt != null && (post.publishedAt < draft.from || post.publishedAt > draft.to)) continue;
+      draft.candidates.push(post);
+      owners.set(post.externalId, (owners.get(post.externalId) ?? 0) + 1);
+    }
+  }
+
+  const save = conn.prepare("UPDATE publish_deletion_push SET external_id = ? WHERE publish_id = ? AND external_id IS NULL");
+  let saved = false;
+  for (const drafts of draftsByTitle.values()) {
+    for (const { id, pending, covered, candidates } of drafts) {
+      if (!pending || candidates.length !== 1) continue;
+      const [{ externalId, publishedAt, completeRounds }] = candidates;
+      const seenIn = JSON.parse(completeRounds ?? "[]");
+      if (publishedAt != null && owners.get(externalId) === 1 && !known.has(externalId) && covered.some(({ to }) => seenIn.includes(to))) {
+        save.run(externalId, id);
+        saved = true;
+      }
+    }
+  }
+  return saved;
+}
+
 function listPublishMatches(conn, accountId, platform) {
   const exact = new Map();
   const byTitle = new Map();
@@ -2482,7 +2637,7 @@ function listPublishMatches(conn, accountId, platform) {
             (SELECT MAX(e.created_at) FROM event e WHERE e.publish_id = p.id
                AND (json_extract(e.payload_json, '$.to') = 'draft_pending'
                     OR json_extract(e.payload_json, '$.to') = 'notify_pending')) AS attempted_at
-       FROM publish p WHERE p.account_id = ? AND
+       FROM publish p WHERE p.account_id = ? AND ${NOT_DELETED} AND
             (p.state IN ('published','published_limited','draft_pending')
                 OR (p.state = 'notify_pending' AND p.error_code = 'result_unconfirmed'))`,
   ).all(accountId);
@@ -2492,7 +2647,7 @@ function listPublishMatches(conn, accountId, platform) {
       exact.get(row.external_id).push(row.id);
       continue;
     }
-    if (!["bilibili", "douyin", "shipinhao"].includes(copyPlatformOf(platform))) continue;
+    if (!TITLE_MATCH_PLATFORMS.includes(copyPlatformOf(platform))) continue;
     const key = titleMatchKey(platform, row, resolvePublishCopy(row.id));
     if (!key) continue;
     if (!byTitle.has(key)) byTitle.set(key, []);
@@ -2506,7 +2661,7 @@ function listPublishMatches(conn, accountId, platform) {
 }
 
 /** Commit one page. All pages of a round share capturedAt, including any final empty page. */
-export function recordListPage(accountId, posts, { capturedAt = Date.now(), complete = false, oldestSeenAt = null, stopReason = null, followersTotal = null, markCollected = true, collectedAt = capturedAt } = {}) {
+export function recordListPage(accountId, posts, { capturedAt = Date.now(), complete = false, since = null, oldestSeenAt = null, stopReason = null, followersTotal = null, markCollected = true, collectedAt = capturedAt } = {}) {
   if (!Array.isArray(posts) || !Number.isSafeInteger(capturedAt) || capturedAt < 0) throw coded("invalid_list_page", "作品列表页或采集时间无效");
   if (followersTotal != null && (!Number.isSafeInteger(followersTotal) || followersTotal < 0)) {
     throw coded("invalid_followers_total", "适配器返回了无效的账号粉丝总数");
@@ -2529,26 +2684,41 @@ export function recordListPage(accountId, posts, { capturedAt = Date.now(), comp
          WHERE excluded.last_seen_at >= post.last_seen_at AND (post.gone_at IS NULL OR excluded.last_seen_at >= post.gone_at)`,
     );
     const get = conn.prepare("SELECT * FROM post WHERE account_id = ? AND external_id = ?");
-    const candidates = posts.map((item) => {
+    const deleted = conn.prepare(`SELECT ${deletedPostIdentity(":account", ":external")} AS deleted`);
+    const candidates = posts.flatMap((item) => {
       if (!textOf(item?.externalId) || !LIST_SOURCES.has(item.source)) {
         throw coded("invalid_list_post", "作品列表缺少平台作品 ID 或有效的采集来源");
       }
-      return { item, publishIds: matches(item) };
+      if (deleted.get({ account: accountId, external: item.externalId }).deleted) return [];
+      const { externalId, url = null, title = null, publishedAt = null, durationS = null, coverUrl = null } = item;
+      upsert.run(newId("post"), accountId, externalId, url, title, publishedAt, durationS, coverUrl, capturedAt, capturedAt, capturedAt);
+      const post = get.get(accountId, externalId);
+      if (post.last_seen_at === capturedAt) rememberListTitleKey(conn, account.platform, item, post);
+      return [item];
     });
+    const completeRound = complete === true && !INCOMPLETE_LIST_STOPS.has(stopReason);
+    const hasOldest = Number.isSafeInteger(oldestSeenAt) && oldestSeenAt >= 0 && oldestSeenAt <= capturedAt;
+    // The collection timestamp also advances for capped runs. Only a completed list establishes coverage.
+    let coverageFrom = null;
+    if (stopReason == null) coverageFrom = 0;
+    else if (stopReason === "since") coverageFrom = since ?? (hasOldest ? oldestSeenAt : null);
+    const resolved = markCollected && completeRound && coverageFrom != null &&
+      resolveDeletionTitles(conn, accountId, account.platform, { from: coverageFrom, to: capturedAt });
+    const visible = candidates.flatMap((item) =>
+      resolved && deleted.get({ account: accountId, external: item.externalId }).deleted ? [] : [{ item, publishIds: matches(item) }]);
     const postsByPublish = new Map();
-    for (const { item, publishIds } of candidates) {
+    for (const { item, publishIds } of visible) {
       for (const id of publishIds) {
         if (!postsByPublish.has(id)) postsByPublish.set(id, new Set());
         postsByPublish.get(id).add(item.externalId);
       }
     }
     let snapshots = 0;
-    for (const { item, publishIds } of candidates) {
-      const { externalId, url = null, title = null, publishedAt = null, durationS = null, coverUrl = null, source, metrics, status } = item;
-      upsert.run(newId("post"), accountId, externalId, url, title, publishedAt, durationS, coverUrl, capturedAt, capturedAt, capturedAt);
+    for (const { item: { externalId, source, metrics, status }, publishIds } of visible) {
       const post = get.get(accountId, externalId);
-      if (publishIds.some((id) => postsByPublish.get(id).size > 1)) postLinkConflict(accountId, externalId, publishIds);
-      else if (linkPost(conn, post, publishIds)) post.publish_id = publishIds[0];
+      const ambiguous = publishIds.some((id) => postsByPublish.get(id).size > 1);
+      if (ambiguous) postLinkConflict(accountId, externalId, publishIds);
+      if (linkPost(conn, post, ambiguous ? [] : publishIds)) post.publish_id = publishIds[0];
       if (capturePost(conn, post, { capturedAt, source, metrics, status }, { carryDetailRates: account.platform === "xiaohongshu" }).id) {
         snapshots += 1;
       }
@@ -2563,13 +2733,11 @@ export function recordListPage(accountId, posts, { capturedAt = Date.now(), comp
     if (markCollected) bumpCollection(conn, accountId, collectedAt, true);
     const completeKey = `collect.list_complete:${accountId}`;
     const previous = conn.prepare("SELECT value FROM meta WHERE key = ?").get(completeKey);
-    if (complete === true && !INCOMPLETE_LIST_STOPS.has(stopReason)
-        && Number.isSafeInteger(oldestSeenAt) && oldestSeenAt >= 0 && oldestSeenAt <= capturedAt
-        && (!previous || Number(previous.value) < capturedAt)) {
+    if (completeRound && hasOldest && (!previous || Number(previous.value) < capturedAt)) {
       conn.prepare(
-        `UPDATE post SET missing_rounds = missing_rounds + 1,
+        `UPDATE post AS p SET missing_rounds = missing_rounds + 1,
                          gone_at = CASE WHEN missing_rounds = 1 THEN ? ELSE NULL END
-           WHERE account_id = ? AND published_at >= ? AND last_seen_at < ? AND gone_at IS NULL`,
+           WHERE account_id = ? AND published_at >= ? AND last_seen_at < ? AND gone_at IS NULL AND ${postNotDeleted()}`,
       ).run(capturedAt, accountId, oldestSeenAt, capturedAt);
       conn.prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
         .run(completeKey, String(capturedAt));
@@ -2586,12 +2754,12 @@ export function collectDetailCandidates(accountId, at) {
   conn.prepare("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING").run(key, String(at));
   const rows = conn.prepare(
     `SELECT p.external_id AS externalId, COALESCE(pub.published_at, p.published_at) AS publishedAt,
-            p.publish_id IS NOT NULL AS linked, CAST(d.value AS INTEGER) AS detailAt,
+            pub.id IS NOT NULL AS linked, CAST(d.value AS INTEGER) AS detailAt,
             (SELECT json_extract(s.metrics_json, '$.play') FROM post_snapshot s
               WHERE s.post_id = p.id ORDER BY s.captured_at DESC LIMIT 1) AS play
-       FROM post p LEFT JOIN publish pub ON pub.id = p.publish_id
+       FROM post p LEFT JOIN publish pub ON pub.id = p.publish_id AND ${publishNotDeleted("pub.id")}
        LEFT JOIN meta d ON d.key = 'collect.detail_seen:' || p.id
-      WHERE p.account_id = ? AND p.gone_at IS NULL`,
+      WHERE p.account_id = ? AND p.gone_at IS NULL AND ${postNotDeleted()}`,
   ).all(accountId);
   return planCollectDetails(rows, at, readMeta(key));
 }
@@ -2599,6 +2767,7 @@ export function collectDetailCandidates(accountId, at) {
 export function recordListPostDetail(accountId, externalId, { capturedAt, metrics, fields }) {
   const conn = open();
   return inTransaction(() => {
+    if (isDeletedPlatformPost(conn, accountId, externalId)) return;
     const post = conn.prepare("SELECT * FROM post WHERE account_id = ? AND external_id = ? AND gone_at IS NULL").get(accountId, externalId);
     if (!post) throw coded("post_unlinked", "没有对应的小红书作品，无法保存详情数据");
     const last = conn.prepare(
@@ -2663,14 +2832,14 @@ function postMetricDays(conn, account, fields, from, through) {
     `SELECT p.id AS postId, s.captured_at AS at, json_extract(s.metrics_json, :path) AS value
        FROM post p JOIN post_snapshot s ON s.post_id = p.id
       WHERE p.account_id = :id AND s.captured_at BETWEEN :from AND :through
-        AND json_extract(s.metrics_json, :path) IS NOT NULL
+        AND json_extract(s.metrics_json, :path) IS NOT NULL AND ${postNotDeleted()}
       UNION ALL
      SELECT p.id, s.captured_at, json_extract(s.metrics_json, :path)
        FROM post p JOIN post_snapshot s ON s.id = (
          SELECT prior.id FROM post_snapshot prior WHERE prior.post_id = p.id AND prior.captured_at < :from
           AND prior.captured_at <= :through AND json_extract(prior.metrics_json, :path) IS NOT NULL
           ORDER BY prior.captured_at DESC LIMIT 1
-       ) WHERE p.account_id = :id
+       ) WHERE p.account_id = :id AND ${postNotDeleted()}
       ORDER BY postId, at`,
   );
   for (const field of fields) {
@@ -2764,7 +2933,7 @@ export function listStats({ range = "all", publishId = null, groupId = null } = 
   const conn = open();
   const posts = postStorageReady(conn);
   const latest = posts
-    ? `LEFT JOIN post ON post.publish_id = p.id
+    ? `LEFT JOIN post ON post.publish_id = p.id AND ${postNotDeleted("post")}
        LEFT JOIN post_snapshot s ON s.post_id = post.id
         AND s.captured_at = (SELECT MAX(captured_at) FROM post_snapshot WHERE post_id = post.id)`
     : `LEFT JOIN snapshot s ON s.publish_id = p.id
@@ -2780,7 +2949,7 @@ export function listStats({ range = "all", publishId = null, groupId = null } = 
          ${latest}
         WHERE (? IS NULL OR p.id = ?)
           AND (? IS NULL OR a.group_id = ?)
-          AND (? = 0 OR p.created_at >= ?)
+          AND (? = 0 OR p.created_at >= ?) AND ${NOT_DELETED}
         ORDER BY p.created_at DESC`,
     )
     .all(publishId, publishId, groupId, groupId, cutoff, cutoff);
@@ -2854,14 +3023,14 @@ export function feedbackRecords({ groupId = null, publishedOnly = false, days = 
             w.id AS workId, w.title AS workTitle, c.title AS cutTitle, v.language
        FROM post
        JOIN account a ON a.id = post.account_id AND a.removed_at IS NULL
-       LEFT JOIN publish p ON p.id = post.publish_id
+       LEFT JOIN publish p ON p.id = post.publish_id AND ${NOT_DELETED}
        LEFT JOIN work w ON w.id = p.work_id
        LEFT JOIN cut c ON c.id = p.cut_id
        LEFT JOIN cut_version v ON v.id = p.version_id
        LEFT JOIN post_snapshot s ON s.post_id = post.id
         AND s.captured_at = (SELECT MAX(captured_at) FROM post_snapshot WHERE post_id = post.id)
-      WHERE (? IS NULL OR a.group_id = ?) AND (? = 0 OR post.publish_id IS NOT NULL)
-        AND COALESCE(post.published_at, p.published_at, post.first_seen_at) >= ?
+      WHERE (? IS NULL OR a.group_id = ?) AND (? = 0 OR p.id IS NOT NULL)
+        AND COALESCE(post.published_at, p.published_at, post.first_seen_at) >= ? AND ${postNotDeleted("post")}
       ORDER BY a.platform, post.external_id`,
   ).all(groupId, groupId, Number(publishedOnly), now - days * 24 * 3600e3);
   const baselines = new Map(withBaselines(rows.filter((r) => r.publishId)
@@ -2917,19 +3086,20 @@ export function statsPushPosts(accountIds, now) {
   const conn = open();
   if (!postStorageReady(conn)) throw coded("post_storage_unavailable", postMigrationWarning(conn) ?? "账号作品表还没有初始化");
   const rows = conn.prepare(
-    `SELECT post.*, s.metrics_json, p.published_at AS sent_at, p.work_id, c.title AS cut_title, v.language,
+    `SELECT post.*, s.metrics_json, p.id AS live_publish_id, p.published_at AS sent_at, p.work_id, c.title AS cut_title, v.language,
             delivery.scope, delivery.work_key
        FROM post
        LEFT JOIN post_snapshot s ON s.post_id = post.id AND s.captured_at =
          (SELECT MAX(captured_at) FROM post_snapshot WHERE post_id = post.id)
-       LEFT JOIN publish p ON p.id = post.publish_id
+       LEFT JOIN publish p ON p.id = post.publish_id AND ${NOT_DELETED}
        LEFT JOIN cut c ON c.id = p.cut_id
        LEFT JOIN cut_version v ON v.id = p.version_id
        LEFT JOIN relay_work_key delivery ON delivery.work_id = p.work_id
       WHERE post.account_id IN (SELECT value FROM json_each(?))
-        AND COALESCE(post.published_at, p.published_at, post.first_seen_at) >= ?
+        AND COALESCE(post.published_at, p.published_at, post.first_seen_at) >= ? AND ${postNotDeleted("post")}
       ORDER BY post.account_id, post.external_id`,
-  ).all(JSON.stringify(accountIds), now - 400 * DAILY_MS);
+  ).all(JSON.stringify(accountIds), now - 400 * DAILY_MS)
+    .map(({ live_publish_id, ...post }) => ({ ...post, publish_id: live_publish_id }));
   const firstSnapshot = conn.prepare(
     `SELECT captured_at, metrics_json FROM post_snapshot WHERE post_id = ? AND captured_at BETWEEN ? AND ?
        ORDER BY captured_at LIMIT 1`,
@@ -2966,6 +3136,32 @@ export function statsPushPosts(accountIds, now) {
   return rows;
 }
 
+export function statsPushDeletions(cloudAccount) {
+  if (!cloudAccount) return [];
+  const conn = open();
+  const rows = conn.prepare(
+    `SELECT p.id, a.platform, d.deleted_at AS deletedAt,
+            COALESCE(outbox.external_id, ${verifiedDeletionReceipt("a.platform", "p.external_id", "p.external_url")}) AS externalId
+       FROM publish_deletion_push outbox JOIN publish_deletion d ON d.publish_id = outbox.publish_id
+       JOIN publish p ON p.id = d.publish_id JOIN account a ON a.id = p.account_id
+      WHERE outbox.cloud_account = ? AND outbox.accepted_at IS NULL
+        AND p.state IN ('published','published_limited')
+      ORDER BY d.deleted_at, p.id`,
+  ).all(cloudAccount);
+  return rows.filter(({ externalId }) => externalId != null);
+}
+
+export function acceptStatsPushDeletions(cloudAccount, entries, at) {
+  if (!entries.length) return;
+  inTransaction(() => {
+    const update = open().prepare(
+      `UPDATE publish_deletion_push SET accepted_at = ?, external_id = ?
+        WHERE cloud_account = ? AND publish_id = ? AND accepted_at IS NULL`,
+    );
+    for (const { id, externalId } of entries) update.run(at, externalId, cloudAccount, id);
+  }, { immediate: true });
+}
+
 /** 一条作品的 play（没有就用 views），没有数返回 null。 */
 const snapshotPlay = (m) => (Number.isFinite(m?.play) ? m.play : Number.isFinite(m?.views) ? m.views : null);
 const parseJson = (text, fallback = null) => {
@@ -2980,10 +3176,11 @@ export function postDetailView(id, now) {
   const conn = open();
   const row = conn.prepare(
     `SELECT p.id, p.account_id AS accountId, a.platform, p.external_id AS externalId, p.url, p.title,
-            p.published_at AS publishedAt, p.duration_s AS durationS, p.cover_url AS coverUrl, p.publish_id AS publishId,
+            p.published_at AS publishedAt, p.duration_s AS durationS, p.cover_url AS coverUrl, pub.id AS publishId,
             pub.work_id AS workId, pub.cut_id AS cutId, pub.published_at AS sentAt
-       FROM post p JOIN account a ON a.id = p.account_id LEFT JOIN publish pub ON pub.id = p.publish_id
-      WHERE p.id = ?`,
+       FROM post p JOIN account a ON a.id = p.account_id
+       LEFT JOIN publish pub ON pub.id = p.publish_id AND ${publishNotDeleted("pub.id")}
+      WHERE p.id = ? AND ${postNotDeleted()}`,
   ).get(id);
   if (!row) return null;
   const snapshots = conn.prepare(
@@ -3003,7 +3200,7 @@ export function postDetailView(id, now) {
     const pool = conn.prepare(
       `SELECT p.id, p.account_id AS accountId,
               (SELECT metrics_json FROM post_snapshot s WHERE s.post_id = p.id ORDER BY s.captured_at DESC LIMIT 1) AS metrics_json
-         FROM post p WHERE p.account_id = ? AND p.published_at >= ?`,
+         FROM post p WHERE p.account_id = ? AND p.published_at >= ? AND ${postNotDeleted()}`,
     ).all(row.accountId, from).filter((r) => r.metrics_json)
       .map((r) => ({ id: r.id, accountId: r.accountId, values: postValues(parseJson(r.metrics_json, {})) }));
     out.ranks = rankPosts(pool).get(id) ?? {};
@@ -3012,7 +3209,7 @@ export function postDetailView(id, now) {
     out.series = dailyCumulative(row.publishedAt, own.map((s) => ({ capturedAt: s.capturedAt, play: snapshotPlay(s.metrics) })));
     // 平时的范围：同账号、发布满 7 天的其他作品。
     const peers = conn.prepare(
-      "SELECT id, published_at FROM post WHERE account_id = ? AND id != ? AND published_at IS NOT NULL AND published_at <= ?",
+      `SELECT id, published_at FROM post p WHERE account_id = ? AND id != ? AND published_at IS NOT NULL AND published_at <= ? AND ${postNotDeleted()}`,
     ).all(row.accountId, id, now - RANGE_MATURE_DAYS * DAILY_MS);
     const series = peers.map((peer) => dailyCumulative(peer.published_at, snapshots.all(peer.id)
       .map((s) => ({ capturedAt: s.capturedAt, play: snapshotPlay(parseJson(s.metrics_json, {})) })), RANGE_DAYS))
@@ -3046,7 +3243,8 @@ export function postDetailView(id, now) {
       `SELECT p.id, a.platform, p.title, p.url, p.publish_id AS publishId, pub.published_at AS sentAt, a.id AS accountId,
               (SELECT metrics_json FROM post_snapshot s WHERE s.post_id = p.id ORDER BY s.captured_at DESC LIMIT 1) AS metrics_json
          FROM post p JOIN publish pub ON pub.id = p.publish_id JOIN account a ON a.id = p.account_id
-        WHERE pub.work_id = ? AND COALESCE(pub.cut_id, '') = COALESCE(?, '') AND p.id != ? AND a.id != ?`,
+        WHERE pub.work_id = ? AND COALESCE(pub.cut_id, '') = COALESCE(?, '') AND p.id != ? AND a.id != ?
+          AND ${publishNotDeleted("pub.id")} AND ${postNotDeleted()}`,
     ).all(row.workId, row.cutId, id, row.accountId);
     if (siblings.length) {
       const baselines = new Map(withBaselines(siblings.map((r) => ({ publishId: r.publishId, accountId: r.accountId, publishedAt: r.sentAt })))
@@ -3113,7 +3311,7 @@ export function listCalendarPublishes({ from = null, to = null, groupId = null }
           AND (? IS NULL OR a.group_id = ?)
           AND p.state IN (${states.map(() => "?").join(",")})
           AND COALESCE(p.fallback_reason, '') != 'self_publish'
-          AND p.approved_now = 0
+          AND p.approved_now = 0 AND ${NOT_DELETED}
         ORDER BY at, p.id
         LIMIT ?`,
     )
@@ -3173,7 +3371,7 @@ export function listRuns({ state = null, limit = 100, groupId = null } = {}) {
          LEFT JOIN publish p ON r.target_type = 'publish' AND p.id = r.target_id
          LEFT JOIN account a ON a.id = COALESCE(p.account_id, CASE WHEN r.target_type = 'account' THEN r.target_id END)
         WHERE (? IS NULL OR r.state = ?)
-          AND (? IS NULL OR a.group_id = ?)
+          AND (? IS NULL OR a.group_id = ?) AND ${NOT_DELETED}
         ORDER BY r.created_at DESC LIMIT ?`,
     )
     .all(state, state, groupId, groupId, boundedLimit(limit));
@@ -3197,10 +3395,11 @@ export function seriesFor({ publishId }) {
   const conn = open();
   const row = conn.prepare("SELECT id FROM publish WHERE id = ?").get(publishId);
   if (!row) fail(`没有这条发布：${publishId}`);
+  if (isPublishDeleted(publishId)) return [];
   return conn
     .prepare(postStorageReady(conn)
       ? `SELECT s.captured_at, s.source, s.status, COALESCE(s.legacy_metrics_json, s.metrics_json) AS metrics_json
-           FROM post p JOIN post_snapshot s ON s.post_id = p.id WHERE p.publish_id = ? ORDER BY s.captured_at`
+           FROM post p JOIN post_snapshot s ON s.post_id = p.id WHERE p.publish_id = ? AND ${postNotDeleted()} ORDER BY s.captured_at`
       : "SELECT captured_at, source, status, metrics_json FROM snapshot WHERE publish_id = ? AND json_valid(metrics_json) ORDER BY captured_at")
     .all(publishId)
     .map((s) => ({ at: s.captured_at, source: s.source, status: s.status, metrics: JSON.parse(s.metrics_json) }));
@@ -3346,7 +3545,7 @@ const PUBLISH_STATE_COPY = {
 };
 
 export function publishStateMessage(row, { fromRelay = false } = {}) {
-  if (row.state === "canceled" && isPublishDeleted(row.id)) return deletedMessage(row);
+  if (isPublishDeleted(row.id)) return deletedMessage(row);
   const status = fromRelay && row.state === "skipped" ? "已经先不发了" : PUBLISH_STATE_COPY[row.state];
   return `${platformName(row.platform)}这条${status ?? "现在不能继续操作"}`;
 }
@@ -3457,9 +3656,14 @@ export function timeView(row, now = Date.now()) {
 const coded = (code, message, extra = {}) => Object.assign(new Error(message), { code }, extra);
 
 /** groupViolations() 的一条说成人话，改期和确认共用。 */
-export const violationText = (v, { at, rules }, now) => v.code === "E_TIME_PAST" ? `${whenLabel(at, now)} 已经过去了`
-  : v.code === "plan_daily_cap" ? `那天已经排了 ${v.count} 条，每日上限 ${rules.dailyCap} 条`
-  : `和${whenLabel(v.conflictAt, now)}那条隔得太近，最小间隔 ${rules.minGapMinutes} 分钟`;
+export function violationText(v, { at, rules, slots = [] }, now) {
+  if (v.code === "E_TIME_PAST") return `${whenLabel(at, now)} 已经过去了`;
+  const daily = v.code === "plan_daily_cap";
+  const deleted = blockingSlot({ ...v, reason: daily ? "daily_cap" : "min_gap" }, at, slots)?.message;
+  const why = daily ? `那天已经排了 ${v.count} 条，每日上限 ${rules.dailyCap} 条`
+    : `和${whenLabel(v.conflictAt, now)}那条隔得太近，最小间隔 ${rules.minGapMinutes} 分钟`;
+  return deleted ? `${why}。${deleted}` : why;
+}
 
 /** 确认时只检查已占用的时段；建议时间已过时仍按 ACC-v3-time-03 顺延。 */
 function approvalSlot(row, now, immediate, { nextAvailable = false } = {}) {
@@ -3482,7 +3686,8 @@ function approvalSlot(row, now, immediate, { nextAvailable = false } = {}) {
   if (!v) return { schedule };
   const nextAt = nearestAvailable(at, taken, rules, now);
   const by = blockingSlot(v, at, slots);
-  const byInfo = by && { publishId: by.publishId, workId: by.workId, workTitle: by.workTitle, cutId: by.cutId, cutTitle: by.cutTitle, state: by.state, at: by.t, label: `《${clip(by.workTitle)}》的${by.cutTitle ?? "成片"}` };
+  const byInfo = by?.message ? { state: by.state, at: by.t, label: by.message, message: by.message }
+    : by && { publishId: by.publishId, workId: by.workId, workTitle: by.workTitle, cutId: by.cutId, cutTitle: by.cutTitle, state: by.state, at: by.t, label: `《${clip(by.workTitle)}》的${by.cutTitle ?? "成片"}` };
   const name = platformName(row.platform);
   const tail = nextAt != null ? `最早${whenLabel(nextAt, now)}` : "近期没有可用时间";
   const reason =
@@ -3498,6 +3703,7 @@ const clip = (t, n = 20) => { const a = [...String(t ?? "")]; return a.length > 
 function slotText(by, now) {
   const when = whenLabel(by.at, now);
   const what = by.label;
+  if (by.message) return `${when} ${by.message}`;
   if (by.state === "published" || by.state === "published_limited") return `${when} ${now - by.at < 2 * 3600e3 ? "刚发了" : "发了"}${what}`;
   if (by.at <= now) return `${when} 正在发${what}`;
   return `已确认 ${when} 发${what}`;
@@ -3877,7 +4083,7 @@ export function migrateInternationalSubmissions() {
                 AND json_extract(e.payload_json, '$.reason')='manual_retry') AS manual_retry
          FROM publish p JOIN account a ON a.id=p.account_id
         WHERE a.platform IN (SELECT value FROM json_each(?))
-          AND p.state IN ('queued','auto_running','draft_running','failed')`,
+          AND p.state IN ('queued','auto_running','draft_running','failed') AND ${NOT_DELETED}`,
     ).all(JSON.stringify(INTERNATIONAL_SUBMISSION_PLATFORMS));
     const latestRun = conn.prepare(
       `SELECT * FROM run WHERE kind='publish' AND target_type='publish' AND target_id=?
@@ -4011,7 +4217,7 @@ export function migrateShipinhaoDrafts(publishId = null, assertOwnership) {
     const rows = conn.prepare(
       `SELECT p.id, p.state, p.overrides_json FROM publish p JOIN account a ON a.id = p.account_id
         WHERE a.platform = 'shipinhao' AND p.mode = 'draft' AND p.state IN ('queued', 'draft_running')
-          AND (? IS NULL OR p.id = ?)`,
+          AND (? IS NULL OR p.id = ?) AND ${NOT_DELETED}`,
     ).all(publishId, publishId);
     for (const row of rows) {
       if (row.state === "queued") {
@@ -4123,6 +4329,7 @@ export function recordConfirmedPublish(row, { reason, patch, collectAt }) {
 export function requeuePublish(row, patch, { clearSubmission, checked } = {}) {
   return inTransaction(() => {
     const current = getPublish(row.id);
+    if (current) assertPublishNotDeleted(current);
     if (current?.state === "queued") return false;
     if (current?.state !== row.state || current.updated_at !== row.updated_at ||
         current.error_code !== row.error_code) {
@@ -4220,7 +4427,28 @@ export function restorePublish({ publishId }, preflightDraft) {
 // 删除 = 状态转成 canceled，再另记一条删除记录。publish / run / event 的行、成片文件和平台内容都不动。
 // 只删能证明没提交过的：查到任何提交痕迹、或者证据读不出来，都不删。
 
-const NOT_DELETED = "NOT EXISTS (SELECT 1 FROM publish_deletion pd WHERE pd.publish_id = p.id)";
+export const publishNotDeleted = (publishId) => `NOT EXISTS (SELECT 1 FROM publish_deletion pd WHERE pd.publish_id = ${publishId})`;
+export const NOT_DELETED = publishNotDeleted("p.id");
+
+// post.publish_id can come from title matching. Use the confirmed platform ID from the deletion or the original receipt.
+const deletedPostIdentity = (accountId, externalId) => `EXISTS (
+  SELECT 1 FROM publish_deletion pd JOIN publish deleted_publish ON deleted_publish.id = pd.publish_id
+  JOIN account deleted_account ON deleted_account.id = deleted_publish.account_id
+  LEFT JOIN publish_deletion_push outbox ON outbox.publish_id = pd.publish_id
+  WHERE deleted_publish.account_id = ${accountId}
+    AND deleted_publish.state IN ('published','published_limited')
+    AND COALESCE(outbox.external_id,
+      ${verifiedDeletionReceipt("deleted_account.platform", "deleted_publish.external_id", "deleted_publish.external_url")}) = ${externalId}
+)`;
+
+export const postNotDeleted = (alias = "p") => `NOT ${deletedPostIdentity(`${alias}.account_id`, `${alias}.external_id`)}`;
+
+function isDeletedPlatformPost(conn, accountId, externalId) {
+  return Boolean(conn.prepare(`SELECT ${deletedPostIdentity(":account", ":external")} AS deleted`)
+    .get({ account: accountId, external: externalId }).deleted);
+}
+
+export const scheduleDeletedMessage = "这条作品已在 Hifabu 删除，但已发布，仍计入排期规则";
 const DELETE_REASON = "你删除了这条平台稿";
 /** schema.sql 里拦作品更新的触发器报的就是这一句；旧版程序会把它原样记进投递的失败原因。 */
 export const WORK_DELETED_IN_DATABASE = "这个作品已经从发布机删除，没有更新。请先把发布机上的 Hifabu 更新到最新版本";
@@ -4241,7 +4469,9 @@ const windowsPathTail = (source) => /^[a-z]:\\/i.test(source ?? "") ? source.sli
 const legacyRootKey = (workId) => `relay.legacy-root.${workId}`;
 
 export function assertPublishNotDeleted(row) {
-  if (isPublishDeleted(row.id)) throw coded("publish_deleted", `${deletedMessage(row)}，不能再操作`);
+  if (!isPublishDeleted(row.id)) return;
+  const platform = row.platform ?? open().prepare("SELECT a.platform FROM publish p JOIN account a ON a.id = p.account_id WHERE p.id = ?").get(row.id)?.platform;
+  throw coded("publish_deleted", `${deletedMessage({ platform })}，不能再操作`);
 }
 
 export function assertWorkNotDeleted(workId, fromRelay = false) {
@@ -4509,12 +4739,38 @@ const DELETION_GUARD = `CREATE TRIGGER IF NOT EXISTS trg_deleted_publish_rebuild
 WHEN EXISTS (SELECT 1 FROM publish WHERE id = OLD.publish_id)
 BEGIN SELECT RAISE(ABORT, '删除记录不能去掉'); END`;
 
+export const installDeletionRebuildGuard = (conn) => conn.exec(DELETION_GUARD);
+
+/** cloudAccount is the verified publisher account at deletion time, never inferred during a later sync. */
+export function recordPublishDeletion(conn, { publishId, workId, version, now, cloudAccount = null }) {
+  if (!conn.isTransaction) throw new Error("删除记录必须随删除操作在同一事务写入");
+  installDeletionRebuildGuard(conn);
+  conn.prepare("INSERT INTO publish_deletion (publish_id, work_id, list_version, deleted_at) VALUES (?,?,?,?)").run(publishId, workId, version, now);
+  if (cloudAccount !== null) {
+    conn.prepare("UPDATE publish_deletion_push SET cloud_account = ? WHERE publish_id = ?").run(cloudAccount, publishId);
+  }
+  const row = getPublish(publishId);
+  if (PUBLISHED_STATES.has(row.state)) resolveDeletionTitles(conn, row.account_id, row.platform);
+}
+
+export function rememberDeletedPublishReceipt(row, { id, url, state }) {
+  if (!PUBLISHED_STATES.has(row.state) || !PUBLISHED_STATES.has(state)) return;
+  const conn = open();
+  const verify = conn.prepare(`SELECT ${verifiedDeletionReceipt(":platform", ":id", ":url")} AS externalId`);
+  const platform = row.platform;
+  if (verify.get({ platform, id: row.external_id, url: row.external_url }).externalId != null) return;
+  const { externalId } = verify.get({ platform, id, url });
+  if (externalId) {
+    conn.prepare("UPDATE publish_deletion_push SET external_id = ? WHERE publish_id = ? AND external_id IS NULL")
+      .run(externalId, row.id);
+  }
+}
+
 function deletePublishRow(conn, { publishId, workId, version, now }) {
-  conn.exec(DELETION_GUARD);
   const row = getPublish(publishId);
   if (row.state !== "canceled") transitionPublish(publishId, "canceled", { reason: DELETE_REASON });
   cancelQueuedPublishRuns(conn, publishId);
-  conn.prepare("INSERT INTO publish_deletion (publish_id, work_id, list_version, deleted_at) VALUES (?,?,?,?)").run(publishId, workId, version, now);
+  recordPublishDeletion(conn, { publishId, workId, version, now });
   const result = { publishId, workId, version, state: "canceled", deleted: [publishId], message: `${platformName(row.platform)}这条已经从发布机删除` };
   emit({ type: "publish.deleted", publishId, payload: result, dedupeKey: `publish:${publishId}:deleted` });
   return result;
@@ -5122,7 +5378,7 @@ function admitAtChosenTime(rows, { seen, at, missingClock = false, now, shown, f
 
 /** 一批稿里哪些能一起确认，哪些带不上、为什么。 */
 function confirmBatch(all, preflightDraft) {
-  const rows = all.filter((r) => r.removed_at == null && isCutConfirmable(r));
+  const rows = all.filter((r) => r.removed_at == null && isCutConfirmable(r) && !isPublishDeleted(r.id));
   // 账号已移除的不带上，回执里单独列出（不静默跳过）。
   const removed = all
     .filter((r) => r.removed_at != null && isCutConfirmable({ ...r, state: r.removed_from ?? r.state }))
@@ -5275,7 +5531,7 @@ export function skipCut({ cutId }) {
     const all = confirmRows("p.cut_id = ?", cutId);
     return withDeletedDrafts(all, (deleted) => {
       const cut = requireCut(cutId);
-      const rows = all.filter((r) => r.state === "pending_confirm");
+      const rows = all.filter((r) => r.state === "pending_confirm" && !isPublishDeleted(r.id));
       if (!rows.length) {
         if (all.some((r) => r.state === "skipped")) {
           return { cutId, title: cut.title, skipped: [], already: true, message: "这支已经挂起了" };
@@ -5303,7 +5559,7 @@ const BATCH_REFUSAL_CODES = new Set([
 ]);
 
 export function deletedDrafts(rows) {
-  return rows.filter((r) => r.state === "canceled" && isPublishDeleted(r.id))
+  return rows.filter((r) => isPublishDeleted(r.id))
     .map((r) => ({ publishId: r.id, platform: r.platform, handle: r.handle, reason: deletedMessage(r) }));
 }
 
@@ -5594,7 +5850,8 @@ function copyField(field, value, where) {
 function assertEditTime(row, at, now) {
   if (!Number.isInteger(at) || at < 0) fail("时间必须是毫秒时间戳");
   const rules = planRules(row.platform);
-  const taken = takenTimes(row.account_id, row.id);
+  const slots = takenSlots(row.account_id, row.id);
+  const taken = slots.map((slot) => slot.t);
   const past = at <= now;
   const v = past ? null : violationAt(at, taken, rules);
   if (!past && !v) return;
@@ -5604,7 +5861,10 @@ function assertEditTime(row, at, now) {
     : v.reason === "daily_cap"
       ? `${platformName(row.platform)} 那天已经排了 ${v.count} 条，每日上限 ${rules.dailyCap} 条`
       : `和${whenLabel(v.conflictAt, now)}那条隔得太近，最小间隔 ${rules.minGapMinutes} 分钟`;
-  throw coded(past ? "E_TIME_PAST" : v.reason === "daily_cap" ? "plan_daily_cap" : "plan_min_gap", `${why}${nextAt != null ? `；最近能排：${whenLabel(nextAt, now)}` : ""}`, { suggestedAt: nextAt, publishId: row.id });
+  const deleted = v && blockingSlot(v, at, slots)?.message;
+  throw coded(past ? "E_TIME_PAST" : v.reason === "daily_cap" ? "plan_daily_cap" : "plan_min_gap",
+    `${why}${deleted ? `。${deleted}` : ""}${nextAt != null ? `；最近能排：${whenLabel(nextAt, now)}` : ""}`,
+    { suggestedAt: nextAt, publishId: row.id });
 }
 
 /**

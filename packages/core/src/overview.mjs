@@ -10,7 +10,7 @@
 // 一个作品发三端 = 1 个作品 + 3 条平台发布，这两个数不能互相替代。
 
 import { open, MISSED_WHILE_LOGGED_OUT } from "./index.mjs";
-import { accountCollectIssue, getBinding, getFeishuSettings, getFeishuDelivery, currentGroup, listAccounts, listGroups, deriveStatus, statusState, showWork, publishCoverage, duplicatePublishNotes, postStorageReady, publishedEditStatus, resultUnconfirmed, DROPPABLE_PUBLISH_STATES, suggestedSchedule, timeView } from "./store.mjs";
+import { NOT_DELETED, postNotDeleted, accountCollectIssue, getBinding, getFeishuSettings, getFeishuDelivery, currentGroup, listAccounts, listGroups, deriveStatus, statusState, showWork, publishCoverage, duplicatePublishNotes, postStorageReady, publishedEditStatus, resultUnconfirmed, DROPPABLE_PUBLISH_STATES, suggestedSchedule, timeView } from "./store.mjs";
 import { copyLabel, copyPlatformOf } from "./plan-rules.mjs";
 import { withBaselines } from "./baseline.mjs";
 import { LOGIN_TRACKED } from "./scheduler.mjs";
@@ -122,10 +122,10 @@ function latestCollection(conn, accountId, posts) {
         posts
           ? `SELECT p.last_checked_at AS captured_at, s.source, s.status
                FROM post p JOIN post_snapshot s ON s.post_id = p.id
-              WHERE p.account_id = ? ORDER BY p.last_checked_at DESC, s.captured_at DESC LIMIT 1`
+              WHERE p.account_id = ? AND ${postNotDeleted()} ORDER BY p.last_checked_at DESC, s.captured_at DESC LIMIT 1`
           : `SELECT s.captured_at, s.source, s.status
            FROM snapshot s JOIN publish p ON p.id = s.publish_id
-          WHERE p.account_id = ?
+          WHERE p.account_id = ? AND ${NOT_DELETED}
           ORDER BY s.captured_at DESC LIMIT 1`,
       )
       .get(accountId) ?? null
@@ -138,7 +138,7 @@ function latestPublish(accountId) {
       .prepare(
         `SELECT p.id, p.state, p.published_at, p.updated_at, w.title
            FROM publish p JOIN work w ON w.id = p.work_id
-          WHERE p.account_id = ?
+          WHERE p.account_id = ? AND ${NOT_DELETED}
           ORDER BY COALESCE(p.published_at, p.updated_at) DESC LIMIT 1`,
       )
       .get(accountId) ?? null;
@@ -262,8 +262,6 @@ export function freshnessSummary(accounts) {
 // ------------------------------------------------------------------ 计数：作品 vs 平台发布
 
 /** 删掉的平台稿不再计数，也不出现在列表里。 */
-const NOT_DELETED = "NOT EXISTS (SELECT 1 FROM publish_deletion pd WHERE pd.publish_id = p.id)";
-
 function totalCounts(conn) {
   const row = conn
     .prepare(
@@ -442,7 +440,7 @@ export function listWorksInScope(works, groupId) {
   const mine = new Map();
   const mineRows = new Map();
   const everWithPublishes = new Set();
-  const covered = publishCoverage(rows);
+  const covered = publishCoverage(rows.filter((row) => !row.deleted));
   for (const r of rows) {
     everWithPublishes.add(r.workId);
     if (r.groupId !== groupId) continue;
@@ -489,7 +487,7 @@ export function activePublishVerification(publishId, now = Date.now()) {
     `SELECT e.id, e.type, json_extract(e.payload_json, '$.message') AS message,
             json_extract(e.payload_json, '$.expiresAt') AS expiresAt
        FROM event e JOIN publish p ON p.id = e.publish_id
-      WHERE e.publish_id = ? AND p.state IN ('auto_running', 'draft_running')
+      WHERE e.publish_id = ? AND ${NOT_DELETED} AND p.state IN ('auto_running', 'draft_running')
         AND e.type IN ('publish.verification_waiting', 'publish.verification_ended')
       ORDER BY e.rowid DESC LIMIT 1`,
   ).get(publishId);
@@ -579,7 +577,7 @@ function todayRows(conn, groupId) {
          JOIN work w ON w.id = p.work_id
          LEFT JOIN cut c ON c.id = p.cut_id
          LEFT JOIN cut_version v ON v.id = p.version_id
-        WHERE a.removed_at IS NULL AND (? IS NULL OR a.group_id = ?)
+        WHERE a.removed_at IS NULL AND (? IS NULL OR a.group_id = ?) AND ${NOT_DELETED}
         ORDER BY p.created_at, p.id`,
     )
     .all(groupId, groupId);

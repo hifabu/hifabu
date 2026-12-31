@@ -176,7 +176,7 @@ function calendarRows(rows, groupId, keep) {
     `SELECT p.id, p.work_id, p.cut_id, p.account_id, COALESCE(p.published_at, p.scheduled_at) AS at
        FROM publish p JOIN account a ON a.id = p.account_id
       WHERE p.work_id IN (SELECT value FROM json_each(?))
-        AND p.state IN ('pending_confirm', 'queued')
+        AND p.state IN ('pending_confirm', 'queued') AND ${store.NOT_DELETED}
         AND COALESCE(p.published_at, p.scheduled_at) IS NOT NULL
         AND COALESCE(p.fallback_reason, '') != 'self_publish' AND p.approved_now = 0
         AND (? IS NULL OR a.group_id = ?)`,
@@ -392,7 +392,7 @@ async function collectAccountList(run, budget, adapters, { now = Date.now, rando
     }
     if (!pagesCollected && !result.complete) throw new AdapterError("unknown", "这次没有取到作品列表");
     save(result.posts, {
-      complete: !head && result.complete === true, oldestSeenAt: result.oldestSeenAt, followersTotal: result.followersTotal,
+      complete: !head && result.complete === true, since, oldestSeenAt: result.oldestSeenAt, followersTotal: result.followersTotal,
       markCollected: true, collectedAt: now(),
     });
     return { pages: pagesCollected, stopReason };
@@ -461,6 +461,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       }
       // 核对时仍能手动确认或撤回。只处理刚才核对的这一轮发布。
       const current = store.getPublish(publishId);
+      if (current) store.assertPublishNotDeleted(current);
       if (!current || current.state !== row.state || current.error_code !== row.error_code || current.updated_at !== row.updated_at ||
           (row.platform !== "xiaohongshu" && !store.resultUnconfirmed(current))) {
         throw Object.assign(new Error("这条稿的状态已经变了，请刷新后查看"), { code: "publish_changed" });
@@ -2518,6 +2519,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     "publish.release": ({ publishId }) => {
       const row = store.getPublish(publishId);
       if (!row) fail(`没有这条发布：${publishId}`);
+      store.assertPublishNotDeleted(row);
       if (row.state !== "published_limited") fail(`${store.publishStateMessage(row)}，只有待放行的私享稿可以放行公开`);
       transitionPublish(publishId, "published", { reason: "released_by_operator", patch: { visibility: "public" } });
       open().prepare("UPDATE followup SET state='waived', done_at=? WHERE publish_id=? AND kind='set_visibility_public' AND state='open'").run(Date.now(), publishId);
@@ -2527,6 +2529,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
     "publish.confirm": ({ publishId, url }) => {
       const row = store.getPublish(publishId);
       if (!row) fail(`没有这条发布：${publishId}`);
+      store.assertPublishNotDeleted(row);
       if (["published", "published_limited"].includes(row.state)) {
         publishLink(url);
         return { publishId, state: row.state, already: true, message: "这条已经确认发出过了" };
@@ -2566,6 +2569,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       // 时间要先过平台规则（每日上限、最小间隔）。状态不对、过去的时间等错误仍由 store 报，保持原来的措辞。
       if (at != null && Number.isInteger(at) && at > Date.now()) {
         const row = store.getPublish(publishId);
+        if (row) store.assertPublishNotDeleted(row);
         if (row && (store.CONFIRMABLE_STATES.includes(row.state) || (visibility != null && row.platform === "youtube" && row.state === "queued"))) assertPlanSlot(row, at);
       }
       return store.editPublish(args);
@@ -2580,7 +2584,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         : store.listAccounts().filter((account) => !platform || account.platform === platform);
       const canList = store.postStorageReady(conn);
       const latestPublished = conn.prepare(
-        `SELECT id FROM publish WHERE account_id=? AND state IN ('published','published_limited') ORDER BY updated_at DESC LIMIT 1`,
+        `SELECT id FROM publish p WHERE account_id=? AND ${store.NOT_DELETED} AND state IN ('published','published_limited') ORDER BY updated_at DESC LIMIT 1`,
       );
       const targets = [];
       const skipped = [];
@@ -2631,7 +2635,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         `SELECT state, run_after AS runAfter, last_error AS message FROM run WHERE lane=? AND kind='list' AND target_type=?
           ORDER BY created_at DESC, rowid DESC LIMIT 1`,
       );
-      const countRecent = havePosts && conn.prepare("SELECT COUNT(*) AS posts FROM post WHERE account_id=? AND published_at>=? AND gone_at IS NULL");
+      const countRecent = havePosts && conn.prepare(`SELECT COUNT(*) AS posts FROM post p WHERE account_id=? AND published_at>=? AND gone_at IS NULL AND ${store.postNotDeleted()}`);
       const accounts = store.listAccounts({ groupId: scope?.id }).map((account) => {
         const { id, platform, state, paused_until, pause_reason } = account;
         const run = latestBackfill.get(id, LIST_DEEP);
@@ -2659,12 +2663,13 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
       if (!store.postStorageReady(conn)) return { group: scope, rows: [], migrationWarning: store.postMigrationWarning(conn) };
       const rows = conn.prepare(
         `SELECT p.id, p.account_id AS accountId, a.platform, p.external_id AS externalId, p.url, p.title,
-                p.published_at AS publishedAt, p.duration_s AS durationS, p.cover_url AS coverUrl, p.publish_id AS publishId,
+                p.published_at AS publishedAt, p.duration_s AS durationS, p.cover_url AS coverUrl,
+                CASE WHEN ${store.publishNotDeleted("p.publish_id")} THEN p.publish_id END AS publishId,
                 p.last_checked_at AS lastCheckedAt, p.gone_at AS goneAt, a.state AS accountState, a.last_collected_at AS lastCollectedAt,
                 s.captured_at AS capturedAt, s.source, s.status, s.metrics_json
            FROM post p JOIN account a ON a.id=p.account_id
            LEFT JOIN post_snapshot s ON s.id=(SELECT ps.id FROM post_snapshot ps WHERE ps.post_id=p.id ORDER BY ps.captured_at DESC LIMIT 1)
-          WHERE p.published_at>=? AND (? IS NULL OR a.group_id=?) AND (? IS NULL OR p.account_id=?)
+          WHERE p.published_at>=? AND ${store.postNotDeleted()} AND (? IS NULL OR a.group_id=?) AND (? IS NULL OR p.account_id=?)
           ORDER BY p.published_at DESC, p.id`,
       ).all(collectNow() - Math.max(days, RANK_WINDOW_DAYS) * DAILY_MS, scope?.id ?? null, scope?.id ?? null, account, account);
       const parsed = rows.map(({ capturedAt, source, status, metrics_json, ...row }) => ({

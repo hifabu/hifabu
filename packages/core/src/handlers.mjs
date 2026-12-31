@@ -856,7 +856,7 @@ export function createCoreHandlers({ adapters = [], log = () => {}, doctor = nul
         });
         created.push({ publishId: id, cutId, platform: account.platform, handle: account.handle, state });
       }
-      log(`[handlers] 创建 ${created.length} 条发布（待确认）：${created.map((c) => c.platform).join(", ")}`);
+      log(`[handlers] 创建 ${created.length} 条发布（等待确认）：${created.map((c) => c.platform).join(", ")}`);
       // 平台稿先停在待确认（#146）：不经人确认不会发。回执里直接给出确认的下一步。
       const cutId = created[0]?.cutId ?? null;
       return { ...base, ...(extra ?? {}), workId: work.id, cutId, publishes: created, queued: false, next: cutId ? `确认后才会发：vk publish approve --cut ${cutId}（小红书逐条：vk publish approve --publish <id>）` : null };

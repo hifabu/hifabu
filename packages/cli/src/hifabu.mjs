@@ -2157,7 +2157,7 @@ async function cmdRelay() {
         }
         if (it.state !== "downloading" && !seen.has(`${it.id}:end`)) {
           seen.add(`${it.id}:end`);
-          if (it.state === "ingested") say(`已入库 ${tag}：${nameOf(it)}，平台稿 ${it.drafts ?? 0} 条待确认`);
+          if (it.state === "ingested") say(`已入库 ${tag}：${nameOf(it)}，平台稿 ${it.drafts ?? 0} 条等待确认`);
           else if (it.state === "failed") say(`没入库 ${tag}：${nameOf(it)}：${it.reason}`);
           else say(`没下完 ${tag}：${nameOf(it)}：${it.reason}（下一轮接着下）`);
         }

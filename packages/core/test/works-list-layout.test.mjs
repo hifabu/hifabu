@@ -135,7 +135,7 @@ test("ACC-layout-04 列表渲染：缩略图、标题、平台标志、一句还
   assert.match(rows[0], /data-logo="xiaohongshu"/);
   assert.match(rows[0], /class="pf bili dot-wait"/, "等确认的平台带黄点");
   assert.match(rows[0], /class="pf dy dot-wait"/, "要核对的平台带黄点");
-  assert.match(rows[0], /class="say wait"[^>]*><i class="sdot"[^>]*><\/i>1 条要你核对 · 2 条等你确认/);
+  assert.match(rows[0], /class="say wait"[^>]*><i class="sdot"[^>]*><\/i>1 条要你核对 · 2 条等待确认/);
 
   // 都发完的作品：不带颜色、不写这一句
   assert.match(rows[1], /href="\/work\?id=w_done"/);
@@ -154,7 +154,7 @@ test("ACC-layout-04 列表渲染：缩略图、标题、平台标志、一句还
   assert.doesNotMatch(page.listHtml(), /都发完的作品/);
 });
 
-test("ACC-layout-04 B19/B20：无「有 0 条出了问题」，计数与说法和作品页一致", async () => {
+test("ACC-layout-04 B19/B20：列表无「有 0 条出了问题」，作品页页头按 ACC-layout-19 精简", async () => {
   const now = Date.now();
   const cases = [
     {
@@ -173,7 +173,7 @@ test("ACC-layout-04 B19/B20：无「有 0 条出了问题」，计数与说法�
         { id: "p2", publishId: "p2", platform: "bilibili", state: "pending_confirm", cutId: "c1" },
         { id: "p3", publishId: "p3", platform: "tiktok", state: "pending_confirm", cutId: "c1" },
       ],
-      expectSay: "1 条要你核对 · 2 条等你确认",
+      expectSay: "1 条要你核对 · 2 条等待确认",
     },
     {
       name: "失败已被另一支成片覆盖，只剩待确认（B20/B21）",
@@ -183,7 +183,7 @@ test("ACC-layout-04 B19/B20：无「有 0 条出了问题」，计数与说法�
         { id: "p2", publishId: "p2", platform: "bilibili", state: "published", cutId: "c2" },
         { id: "p3", publishId: "p3", platform: "tiktok", state: "pending_confirm", cutId: "c1" },
       ],
-      expectSay: "1 条等你确认",
+      expectSay: "1 条等待确认",
     },
     {
       name: "抖音旧草稿（B20）",
@@ -208,8 +208,10 @@ test("ACC-layout-04 B19/B20：无「有 0 条出了问题」，计数与说法�
       id: "w1", title: c.name, createdAt: now, status: c.status,
       cuts: [{ id: "c1", title: "主成片", versions: [{ id: "v1", language: "zh" }], publishes: c.publishes }],
     });
-    assert.ok(workHeader, `${c.name} 作品页应渲染状态`);
-    assert.ok(workHeader.endsWith(` · ${listSay}`), `${c.name} 列表与作品页说法必须一致：${workHeader}`);
+    const platforms = new Set(c.publishes.map((p) => p.platform)).size;
+    const awaiting = c.publishes.filter((p) => p.state === "pending_confirm").length;
+    const summary = ` · 发布 ${platforms} 个平台` + (awaiting ? ` · ${awaiting} 条等待确认` : "");
+    assert.equal(workHeader?.replace(/^上传于 今天 \d\d:\d\d/, ""), summary, c.name);
   }
 
   // 兜底：即便后端/旧数据给了 status=problem 但 platformList 为空，也不出现「有 0 条出了问题」

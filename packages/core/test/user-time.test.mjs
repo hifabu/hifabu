@@ -355,7 +355,7 @@ for (const ending of ["published", "failed", "notify_pending", "long_upload"]) {
 
 // ================================================================== ACC-user-time-01
 
-test("ACC-user-time-01 三种来源在作品页、今天页、成片面板：系统排的写「还没定时间」，另外两种照旧显示时间和原定", async () => {
+test("ACC-user-time-01 三种来源在作品页、今天页、成片面板：系统排的写「尚未确认发布时间」，另外两种照旧显示时间和原定", async () => {
   const f = three("三种来源");
   const [system, delivery, user] = [0, 1, 2].map((i) => view(f, i));
   assert.deepEqual([system, delivery, user].map((p) => p.timeSource), ["system", "delivery", "user"]);
@@ -367,7 +367,7 @@ test("ACC-user-time-01 三种来源在作品页、今天页、成片面板：系
 
   const work = await openPage("work", f);
   const line = (id) => work.main.innerHTML.match(new RegExp(`data-publish-id="${id}"[\\s\\S]*?(?=<div class="plat-row|<div class="below"|$)`))[0];
-  assert.match(line(f.ids[0]), /还没定时间/);
+  assert.match(line(f.ids[0]), /尚未确认发布时间/);
   assert.doesNotMatch(line(f.ids[0]), /\d\d:\d\d|原定|顺延/);
   assert.match(line(f.ids[1]), /\d\d:\d\d 发（原定.*\d\d:\d\d，已顺延）/);
   assert.match(line(f.ids[2]), new RegExp(`${clock(user.scheduledAt).slice(11)} 发`));
@@ -377,15 +377,15 @@ test("ACC-user-time-01 三种来源在作品页、今天页、成片面板：系
   const shown = h["work.show"]({ workId: f.workId }).work;
   const html = panel.confirmPanel(shown, shown.cuts[0]);
   const prow = (platform) => html.split('<div class="prow').find((x) => x.includes(`data-logo="${platform}"`));
-  assert.match(prow("bilibili"), /class="tm unset">还没定时间/);
+  assert.match(prow("bilibili"), /class="tm unset">尚未确认发布时间/);
   assert.doesNotMatch(prow("bilibili"), /\d\d:\d\d|原定/);
   assert.match(prow("douyin"), /原定.*\d\d:\d\d，已顺延/);
   assert.match(prow("xiaohongshu"), new RegExp(clock(user.scheduledAt).slice(11)));
 
   const today = await openPage("today", f);
-  const chips = today.main.innerHTML.match(/3 条等你确认：[\s\S]*?<\/div>/)[0].split('class="chipx"');
+  const chips = today.main.innerHTML.match(/3 条等待确认：[\s\S]*?<\/div>/)[0].split('class="chipx"');
   const chip = (platform) => chips.find((x) => x.includes(`data-logo="${platform}"`));
-  assert.match(chip("bilibili"), /还没定时间/);
+  assert.match(chip("bilibili"), /尚未确认发布时间/);
   assert.doesNotMatch(chip("bilibili"), /\d\d:\d\d/);
   assert.match(chip("douyin"), /\d\d:\d\d/);
   assert.match(chip("xiaohongshu"), new RegExp(clock(user.scheduledAt).slice(11)));
@@ -569,7 +569,7 @@ test("ACC-user-time-01 系统自动顺延、只改文案都不算人选；改时
 // ================================================================== ACC-user-time-02
 
 for (const file of ["work", "today"]) {
-  test(`ACC-user-time-02 ${file === "work" ? "作品页" : "今天页"}点「按时间发」先出小窗，预填建议时间、写明谁不变；取消什么都不变，确认才排上`, async () => {
+  test(`ACC-user-time-02 ${file === "work" ? "作品页" : "今天页"}点「定时发布」先出小窗，预填建议时间、写明谁不变；取消什么都不变，确认才排上`, async () => {
     const at = later(DAY + 7 * MIN) + 12345, own = later(2 * DAY);
     const f = fixture(`小窗 ${file}`, [
       { platform: "bilibili", source: "system", at },

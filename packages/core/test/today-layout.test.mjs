@@ -86,14 +86,17 @@ test("ACC-layout-11 有要确认的：一个作品一块，按最早要发的时
   assert.ok(html.indexOf("马上要发的作品") < html.indexOf("晚一点的作品"), "按最早要发的时间排");
   assert.equal(count(html, /class="task-wrap"/g), 2);
   assert.equal(count(html, /btn pri/g), 1, "整页只有一个深色主按钮");
-  assert.match(blockOf(html, "w_soon"), /class="btn pri" type="button" data-confirm="w_soon" data-mode="scheduled">确认，按时间发/);
-  assert.match(blockOf(html, "w_late"), /class="btn" type="button" data-confirm="w_late" data-mode="scheduled">确认，按时间发/);
+  assert.match(blockOf(html, "w_soon"), /class="btn pri" type="button" data-confirm="w_soon" data-mode="scheduled">定时发布/);
+  assert.match(blockOf(html, "w_late"), /class="btn" type="button" data-confirm="w_late" data-mode="scheduled">定时发布/);
   const block = blockOf(html, "w_soon");
   assert.match(block, /<img class="cv"|<video class="cv"/);
-  assert.match(block, /2 条等你确认：/);
+  assert.match(block, /2 条等待确认：/);
   assert.match(block, /data-logo="bilibili"[^]*?\d\d:\d\d[^]*?data-logo="youtube"[^]*?\d\d:\d\d/);
   assert.match(block, /TikTok 要单独设置后发[^]*?href="\/work\?id=w_soon&amp;cut=c2">去设置/);
-  assert.match(block, /href="\/work\?id=w_soon">看内容、改标题或时间/);
+  assert.match(block, /class="more-item" href="\/work\?id=w_soon">详细信息/);
+  assert.match(block, /data-mode="now">现在发布这 2 条<\/button>/);
+  assert.match(blockOf(html, "w_late"), /data-mode="now">现在发布<\/button>/);
+  assert.doesNotMatch(html, /看内容、改标题或时间|现在就发|按时间发|先不发|都处理完了|等你确认/);
   assert.doesNotMatch(html, GONE);
   assert.doesNotMatch(html, /新到 1 期|接下来要发|最近发的|今天没有要你处理的/);
 
@@ -102,10 +105,10 @@ test("ACC-layout-11 有要确认的：一个作品一块，按最早要发的时
     ["/api/publishes/approve", { cutId: "c1" }],
     ["/api/publishes/approve", { cutId: "c2" }],
   ]);
-  assert.equal(ui.toasts.at(-1), "已确认，会按时间发");
+  assert.equal(ui.toasts.at(-1), "已确认，到时间自动发布");
 });
 
-test("ACC-layout-11 现在就发、先不发走原有命令；一支没确认上要说清是哪支", async () => {
+test("ACC-layout-11 现在发布、暂时挂起走原有命令；一支没确认上要说清是哪支", async () => {
   const data = () => ({ awaiting: [awaitingWork("w", "两支成片", [
     { cutId: "c1", title: "中文横屏", publishes: [pending("p1", "bilibili", null)] },
     { cutId: "c2", title: "英文竖屏", publishes: [pending("p2", "youtube", null)] },
@@ -121,10 +124,10 @@ test("ACC-layout-11 现在就发、先不发走原有命令；一支没确认上
   });
   await ui.click({ confirm: "w", mode: "now" });
   assert.deepEqual(ui.posts().map((r) => r.args), [{ cutId: "c1", when: "now" }, { cutId: "c2", when: "now" }]);
-  assert.match(ui.toasts.at(-1), /YouTube 现在发不了：今天发满了/);
+  assert.match(ui.toasts.at(-1), /YouTube 现在发布不了：今天发满了/);
   await ui.click({ skipWork: "w" });
   assert.deepEqual(ui.posts().slice(2).map((r) => r.path), ["/api/cuts/c1/skip", "/api/cuts/c2/skip"]);
-  assert.equal(ui.toasts.at(-1), "好，先不发");
+  assert.equal(ui.toasts.at(-1), "已挂起");
 });
 
 test("ACC-layout-11 有一条没发出去：和要核对的各占一行，带能解决它的按钮", async () => {
@@ -162,7 +165,7 @@ test("ACC-layout-11 不能直接确认的稿：原因和一个按钮各占一行
   }));
   const html = ui.main.innerHTML;
   assert.equal(count(html, /btn pri/g), 0);
-  assert.doesNotMatch(html, /确认，按时间发|0 条等你确认/);
+  assert.doesNotMatch(html, /定时发布|0 条等待确认/);
   assert.match(html, /抖音的标题太长。[^]*?href="\/work\?id=w&amp;cut=c">去改/);
   assert.match(html, /data-miss="a" data-cut="c">补上/);
   assert.match(html, /data-egress-todo[^]*?国内平台先停发[^]*?是我换了地方[^]*?视频号要重新扫码[^]*?去扫码[^]*?data-notify-note[^]*?去看通知[^]*?data-task="w"/);
@@ -176,7 +179,7 @@ test("ACC-layout-11 同一个平台会发两条：一个平台只说一句，能
   ])] }));
   const html = ui.main.innerHTML;
   assert.equal(count(html, /会发两条同一个作品/g), 1);
-  assert.match(html, /会发两条同一个作品：长片、短片[^]*?data-skip-pub="p1">不发「长片」这条[^]*?data-skip-pub="p2">不发「短片」这条/);
+  assert.match(html, /会发两条同一个作品：长片、短片[^]*?data-skip-pub="p1">暂时挂起「长片」这条[^]*?data-skip-pub="p2">暂时挂起「短片」这条/);
   assert.match(html, /data-logo="bilibili"[^]*?<small>长片<\/small>[^]*?<small>短片<\/small>/);
 });
 

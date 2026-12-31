@@ -1024,7 +1024,7 @@ test("ACC-user-time-03 系统排的稿放在建议时间上，写「建议 <时�
   assert.deepEqual(f.ids.map((id) => row(id).time_source), ["user", "user"]);
   assert.doesNotMatch(page.card("还没定的").html, /建议|还没定</);
   await page.go();
-  assert.match(page.toast(), /已撤销，时间还没定/);
+  assert.match(page.toast(), /已撤销，尚未确认发布时间/);
   assert.deepEqual(times(f.ids), ["2031-03-04 20:25", "2031-03-04 21:25"]);
   assert.deepEqual(f.ids.map((id) => row(id).time_source), ["system", "system"]);
   assert.match(page.card("还没定的").html.replace(/<[^>]+>/g, ""), /建议 20:25/);
@@ -1037,7 +1037,7 @@ test("ACC-user-time-03 小窗里时间不改直接保存也算选过；定过时
   suggested([id]);
   const page = await openPage(g, weekHash(wall(2031, 3, 4)));
   await page.openTime(page.card("原样保存"));
-  assert.match(page.pop().innerHTML, /还没定时间，这是建议的时间/);
+  assert.match(page.pop().innerHTML, /尚未确认发布时间，这是建议的时间/);
   await page.save();
   assert.equal(page.net.sent.length, 1);
   assert.deepEqual([row(id).time_source, row(id).state, clock(row(id).scheduled_at)], ["user", "pending_confirm", "2031-03-04 20:25"]);

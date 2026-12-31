@@ -60,6 +60,19 @@ test("ACC-words-04 其他请求错误用人话，保留页面需要的结构化�
   }
 });
 
+test("ACC-words-05 网页发布报错用新词，保留错误码和确认明细", async () => {
+  const error = {
+    message: "B站还没定时间，按时间发前请确认；现在发不了",
+    code: "time_not_chosen",
+    choice: { at: 123, seen: [{ publishId: "p1" }] },
+  };
+  const { api } = loadApi(async () => Response.json({ ok: false, error }, { status: 409 }));
+  await assert.rejects(api.approveCut("c1"), {
+    message: "B站尚未确认发布时间，定时发布前请确认；现在发布不了",
+    code: error.code, choice: error.choice,
+  });
+});
+
 test("ACC-words-04 请求恢复后，ACC-live-03 继续读取数据", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
   let reads = 0;

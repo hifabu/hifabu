@@ -67,6 +67,22 @@ async function openWorkPage(work, commands = {}) {
   return { main, click, edClick, edInput, toasts };
 }
 
+test("ACC-layout-19 TikTok 定时发布显示时间，到点才提示马上上传", async () => {
+  const now = Date.now();
+  const { main } = await openWorkPage({ id: "w", title: "TikTok 作品", createdAt: now, cuts: [{
+    id: "cut", publishes: [
+      { id: "future", platform: "tiktok-api", state: "queued", scheduledAt: now + 3600e3 },
+      { id: "due", platform: "tiktok-api", state: "queued", scheduledAt: now - 1000 },
+    ],
+  }] });
+  const status = (id) => main.innerHTML.match(new RegExp(`data-tk="${id}"[^]*?<b>([^<]+)</b>`))?.[1];
+  const expected = new Date(now + 3600e3);
+  const time = [expected.getHours(), expected.getMinutes()].map((part) => String(part).padStart(2, "0")).join(":");
+  assert.match(status("future"), new RegExp(`^已确认 · (今天|明天) ${time} 发布$`));
+  assert.match(status("due"), /马上开始上传/);
+  assert.match(main.innerHTML, /class="wh-sum">上传于 今天 \d\d:\d\d · 发布 1 个平台<\/div>/);
+});
+
 test("ACC-limit-04 作品页的待确认稿和未到点的已确认 TikTok 稿仍能换帧", async () => {
   const scheduledAt = Date.now() + 3600e3;
   const publish = (id, state, time, coverFrameEditable) => ({
@@ -255,8 +271,13 @@ test("ACC-layout-03 标题只出现一次，一行一个平台并按要核对→
   const idxBar = html.indexOf("data-confirm-bar");
   const idxList = html.indexOf("data-platform-list");
   assert.ok(idxH1 < idxCuts && idxCuts < idxBar && idxBar < idxList, "顺序应为：标题 → 成片和封面 → 确认条 → 平台列表");
-  assert.match(html, /data-ed="confirm" data-arg="now"[^>]*>现在发这 3 条/);
-  assert.match(html, /data-ed="confirm" data-arg="scheduled"[^>]*>按时间发/);
+  assert.match(html, /class="wh-sum">上传于 [^<]+ · 发布 5 个平台 · 3 条等待确认<\/div>/);
+  assert.match(html, /<b>3 条等待确认<\/b><div class="cbar-note">B站、TikTok、YouTube · 「现在发布」立刻发布，「定时发布」到时间自动发布<\/div>/);
+  assert.match(html, /data-ed="confirm" data-arg="now"[^>]*>现在发布这 3 条/);
+  assert.match(html, /data-ed="confirm" data-arg="scheduled"[^>]*>定时发布/);
+  assert.match(html, /data-skip="c_zh_h" data-skip-all="1">暂时挂起/);
+  assert.match(html, /aria-expanded="false">详细信息<\/button>/);
+  assert.doesNotMatch(html, /现在发(?!布)|按时间发|先不发|都处理完了|等你确认|看正文和话题/);
 
   // 3. 平台行顺序：要核对（抖音） → 等确认（B站、TikTok、YouTube） → 已发布（小红书、B站）
   const rowIds = [...html.matchAll(/data-publish-id="([^"]+)"/g)].map((m) => m[1]);
@@ -621,13 +642,13 @@ test("ACC-work-time-01 已确认还没发的平台行写「已确认 · 时间 �
   assert.equal(await rowStatus(pub, true), `已确认 · ${dayText(at)} 发 · 暂停中`);
 });
 
-test("ACC-work-time-01 没人定过时间的写「还没定时间」，系统建议不当成设定时间", async () => {
+test("ACC-work-time-01 没人定过时间的写「尚未确认发布时间」，系统建议不当成设定时间", async () => {
   const suggested = { state: "pending_confirm", timeSource: "system", scheduledAt: Date.now() + 3 * DAY };
-  assert.equal(await rowStatus(suggested, false), "还没定时间");
-  assert.equal(await rowStatus(suggested, true), "还没定时间 · 暂停中");
+  assert.equal(await rowStatus(suggested, false), "尚未确认发布时间");
+  assert.equal(await rowStatus(suggested, true), "尚未确认发布时间 · 暂停中");
   const queued = { state: "queued", scheduledAt: null };
-  assert.equal(await rowStatus(queued, false), "还没定时间");
-  assert.equal(await rowStatus(queued, true), "还没定时间 · 暂停中");
+  assert.equal(await rowStatus(queued, false), "尚未确认发布时间");
+  assert.equal(await rowStatus(queued, true), "尚未确认发布时间 · 暂停中");
 });
 
 test("ACC-work-time-01 原定时间已过仍暂停的写「原定 时间 · 暂停中」，不暂停的沿用原写法", async () => {

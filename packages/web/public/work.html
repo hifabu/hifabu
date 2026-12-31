@@ -212,7 +212,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   const {
     esc, BLANK, pfBadge, pfName, when, fmt, ratioText, ratioCls,
     ORDER, orderOf, PER_ITEM, pending, batchOf, blockedBatchOf, soloOf, cutHasPending,
-    draftsOf, draftText, directPublicPlatform, legacyDirectDraft, legacyDraftNote,
+    directPublicPlatform, legacyDirectDraft, legacyDraftNote,
     resultUnconfirmed, reviewTitle, reviewReason, reviewActions, reviewText,
     fallback, confirmButtons, editHtml, tkHtml, mediaBox, chosenVersion, coverRow,
     blocked, blockerHtml, isCopyBlocker, loginAdvisory, loginAccountId, pendingLoginHtml, reconfirmReason,
@@ -259,51 +259,12 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     render();
   }
 
-  /** 一句还差什么：计数与说法和作品列表 works.html 逐字一致（ACC-layout-04 / B19 / B20）。 */
-  function stateText(work) {
-    const ps = allPubs(work);
-    const drafts = draftsOf(work);
-    const review = reviewText(ps.filter(resultUnconfirmed).length);
-    const problems = ps.filter((p) => !resultUnconfirmed(p) && needsAttention(p)).length;
-    if (review) {
-      const confirms = ps.filter((p) => ["pending_confirm", "notify_pending"].includes(p.state) && !resultUnconfirmed(p)).length;
-      return [review, problems && `有 ${problems} 条出了问题`, confirms && `${confirms} 条等你确认`, draftText(drafts)].filter(Boolean).join(" · ");
-    }
-    switch (work.status?.key) {
-      case "problem":
-        return problems ? `有 ${problems} 条出了问题` : "出了问题";
-      case "awaiting_confirm": {
-        const confirms = ps.filter((p) => ["pending_confirm", "notify_pending"].includes(p.state)).length;
-        return [confirms && `${confirms} 条等你确认`, draftText(drafts, !!confirms)].filter(Boolean).join(" · ") ||
-          work.status.label || "等你确认";
-      }
-      case "scheduled": {
-        const sched = ps.filter((p) => ["queued", "auto_running", "draft_running"].includes(p.state)).length;
-        return sched ? `${sched} 条已确认，等时间` : "已确认，等时间";
-      }
-      case "done": {
-        const forced = ps.filter((p) => forcedPrivate(p) && needsAttention(p)).length;
-        return forced ? `${forced} 条被锁成了私享` : "都发完了";
-      }
-      case "covered":
-        return "";
-      case "canceled":
-        return "不发了";
-      default:
-        return work.status?.label ?? "";
-    }
-  }
-
-  /** 页头一句小结：不标 0 条，都发完时不带状态标签（ACC-layout-03）。 */
   function workSummary(work) {
     const ps = allPubs(work);
     const platforms = new Set(ps.map((p) => pfName(p.platform)));
-    const head = `${when(work.createdAt).text} 送到`;
-    if (!ps.length) return `${head} · ${work.cuts.length} 支成片 · 还没有平台稿`;
-    const pubN = ps.filter((p) => PUBLISHED.has(p.state) && !(forcedPrivate(p) && p.ackedAt == null)).length;
-    const status = stateText(work);
-    return [head, `发 ${platforms.size} 个平台`, pubN && status !== "都发完了" && `已发 ${pubN} 条`, status]
-      .filter(Boolean).join(" · ");
+    const awaiting = ps.filter((p) => p.state === "pending_confirm").length;
+    return [`上传于 ${when(work.createdAt).text}`, `发布 ${platforms.size} 个平台`,
+      awaiting && `${awaiting} 条等待确认`].filter(Boolean).join(" · ");
   }
 
   /** 判断某条封面图的横竖倾向，给成片卡片选择 9:16 或 16:9 占位比例。 */
@@ -470,7 +431,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
             const st = (canDrop(p) && !p.coveredBy) || (p.state === "pending_confirm" && blocked(p)) ? "err"
               : PUBLISHED.has(p.state) ? "" : "off";
             const tip = PUBLISHED.has(p.state) ? "已发布" : resultUnconfirmed(p) ? "要你核对"
-              : p.state === "pending_confirm" ? "等你确认" : p.state === "queued" ? "已确认" : "";
+              : p.state === "pending_confirm" ? "等待确认" : p.state === "queued" ? "已确认" : "";
             return pfBadge(p.platform, st, tip);
           }).join("")}</span>`
         : `<span class="faint">未生成平台稿</span>`;
@@ -514,15 +475,16 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       const skipAttrs = pendingCuts.length > 1
         ? `data-skip="${esc(pendingCuts[0].id)}" data-skip-all="1"`
         : `data-skip="${esc(pendingCuts[0]?.id ?? cuts[0]?.id ?? "")}"`;
-      const lead = batch.length ? `${batch.length} 条等你确认` : `${blockedBatch.length} 条需要先改再确认`;
+      const lead = `${batch.length + blockedBatch.length} 条等待确认`;
       return `<div class="cbar" data-confirm-bar>${errHtml}<div class="grow"><b>${lead}</b>` +
-        `<div class="cbar-note">${esc(stopNote || `${platNames} · 「现在发」立刻开始，「按时间发」到时间自动发`)}</div>` +
+        `<div class="cbar-note">${esc(platNames)} · 「现在发布」立刻发布，「定时发布」到时间自动发布</div>` +
         (work.ai_generated === false ? "" : '<div class="cbar-note">AI 生成的内容，每个平台都会按要求标注。</div>') +
+        (stopNote ? `<div class="cbar-note">${esc(stopNote)}</div>` : "") +
         `${heldNote}${repeats}</div>` +
         `<div class="cbar-acts">${confirmButtons({ count: batch.length, disabled: !batch.length, skipAttrs, scheduledClass: "btn lg" })}</div></div>`;
     }
     if (allSkipped) {
-      return `<div class="cbar" data-confirm-bar>${errHtml}<div class="grow"><div class="done-note">先不发。以后可以在作品里再确认。</div></div></div>`;
+      return `<div class="cbar" data-confirm-bar>${errHtml}<div class="grow"><div class="done-note">已挂起。以后可以在作品里再确认。</div></div></div>`;
     }
     if (confirmed && !allPending.length) {
       const confirmedPaused = pausedOf(ps.filter((p) => p.state === "queued" && !p.waitingForLogin)).length;
@@ -530,7 +492,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
         waitingForLogin ? `${waitingForLogin} 条等重新登录后发` : "",
         confirmedPaused ? `${confirmedPaused} 条等位置处理完再发` : "",
       ].filter(Boolean).join("，");
-      return `<div class="cbar" data-confirm-bar>${errHtml}<div class="grow"><div class="done-note">${confirmed} 条已确认，${confirmedNote ? `其中 ${confirmedNote}` : confirmedAt ? "会按时间发" : "正在发"}。</div></div></div>`;
+      return `<div class="cbar" data-confirm-bar>${errHtml}<div class="grow"><div class="done-note">${confirmed} 条已确认，${confirmedNote ? `其中 ${confirmedNote}` : confirmedAt ? "到时间自动发布" : "正在发"}。</div></div></div>`;
     }
     if (errHtml || repeats) {
       return `<div class="cbar" data-confirm-bar>${errHtml}<div class="grow">${repeats}</div></div>`;
@@ -695,7 +657,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   function rowTime(p, stopped, prefix = "") {
     const at = planAt(p);
     const tail = stopped ? " · 暂停中" : "";
-    if (at == null) return `还没定时间${tail}`;
+    if (at == null) return `尚未确认发布时间${tail}`;
     // 过点的待确认稿读出来时已经顺延，原定时间在 originalAt。
     const past = stopped ? [p.originalAt, at].find((t) => t != null && t <= Date.now()) : null;
     return past != null ? `原定 ${esc(when(past).text)}${tail}` : `${prefix}${esc(when(at).text)} 发${tail}`;
@@ -731,8 +693,8 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       // 状态文案：正常/已发布不带颜色和状态标签；等确认/要核对带黄点；出问题带红字。
       let statusHtml = "";
       let actsHtml = "";
-      const editBtn = `<button class="btn sm" type="button" data-ed="start" data-arg="${esc(p.id)}" aria-label="改${esc(name)}的内容${p.platform === "youtube" ? "、时间或可见范围" : "或时间"}">改</button>`;
-      const openDetItem = `<button class="more-item" type="button" data-more="${esc(p.id)}" aria-expanded="${state.opened.has(p.id)}">${state.opened.has(p.id) ? "收起正文和话题" : "看正文和话题"}</button>`;
+      const editBtn = `<button class="btn sm" type="button" data-ed="start" data-arg="${esc(p.id)}" aria-label="修改${esc(name)}的内容${p.platform === "youtube" ? "、时间或可见范围" : "或时间"}">修改</button>`;
+      const openDetItem = `<button class="more-item" type="button" data-more="${esc(p.id)}" aria-expanded="${state.opened.has(p.id)}">${state.opened.has(p.id) ? "收起正文和话题" : "详细信息"}</button>`;
 
       if (resultUnconfirmed(p)) {
         statusHtml = `<span class="say wait"><i class="dot wait"></i>${reviewTitle(p)}</span>`;
@@ -746,18 +708,18 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       } else if (probs) {
         statusHtml = `<span class="say bad pbk" role="alert">${blockerHtml(p)}</span>`;
         actsHtml = (p.platform === "youtube" ? editBtn : "") +
-          menu([openDetItem, `<button class="more-item" type="button" data-skip-pub="${esc(p.id)}">不发</button>`]);
+          menu([openDetItem, `<button class="more-item" type="button" data-skip-pub="${esc(p.id)}">暂时挂起</button>`]);
       } else if (nowBlocked(p)) {
         statusHtml = `<span class="say bad pbk" role="alert">${nowBlockHtml(p)}</span>`;
         actsHtml = editBtn +
-          menu([openDetItem, `<button class="more-item" type="button" data-skip-pub="${esc(p.id)}">不发</button>`]);
+          menu([openDetItem, `<button class="more-item" type="button" data-skip-pub="${esc(p.id)}">暂时挂起</button>`]);
       } else if (p.state === "pending_confirm") {
         // 暂停中原定时间已过时，时间格本身就是原定时间，不再带顺延说明。
         const late = p.shifted && !missed && !(stopped && p.originalAt <= Date.now()) ? `（原定${esc(when(p.originalAt).text)}，已顺延）` : "";
         const vis = directPublicPlatform(p) ? " · 公开发布" : "";
         statusHtml = `<span class="say wait"><i class="dot wait"></i>${rowTime(p, stopped)}${late}${vis}</span>`;
         actsHtml = editBtn +
-          menu([openDetItem, `<button class="more-item" type="button" data-skip-pub="${esc(p.id)}">不发</button>`]);
+          menu([openDetItem, `<button class="more-item" type="button" data-skip-pub="${esc(p.id)}">暂时挂起</button>`]);
       } else if (p.state === "queued") {
         const tm = !stopped && sendingNow(p) ? "正在发" : rowTime(p, stopped, "已确认 · ");
         statusHtml = `<span class="say">${tm}</span>`;
@@ -854,7 +816,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     for (const { p } of allEntries(work)) {
       const name = pfName(p.platform);
       if (PUBLISHED.has(p.state) && p.publishedAt != null) ev.push([p.publishedAt, `${name} 已发布`, false]);
-      else if (p.state === "queued" && p.scheduledAt != null) ev.push([p.scheduledAt, p.scheduledAt <= Date.now() ? `${name} 已确认，正在发` : `${name} 已确认，到时间发`, false]);
+      else if (p.state === "queued" && p.scheduledAt != null) ev.push([p.scheduledAt, p.scheduledAt <= Date.now() ? `${name} 已确认，正在发` : `${name} 已确认，到时间自动发布`, false]);
       else if (resultUnconfirmed(p)) {
         const history = p.unconfirmedHistory;
         const reason = String(history?.message ?? p.error?.message ?? "").split(/\r?\n/)
@@ -965,9 +927,10 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     const aiChange = aiGenerated ? "改为不是 AI 生成" : "改为 AI 生成";
     const aiButton = `<button class="link" type="button" data-ai-generated="${!aiGenerated}" title="${aiChange}" aria-label="${aiLabel}，点击${aiChange}">${aiLabel}</button>`;
     const title = `<div class="wh-title"><h1>${esc(work.title)}</h1>${moreMenu([panel.settleWorkButton(work.id)], "作品更多操作", `/api/works/${encodeURIComponent(work.id)}/delete`, "删除作品")}</div>`;
+    const summary = `<div class="wh-sum">${esc(workSummary(work))}</div>`;
     document.title = `${work.title} · 作品详情 · Hifabu`;
     if (!(work.cuts ?? []).length) {
-      main.innerHTML = `<a class="crumb" href="/works">← 作品</a><div class="wh"><div class="wh-body">${title}${aiButton}</div></div>` +
+      main.innerHTML = `<a class="crumb" href="/works">← 作品</a><div class="wh"><div class="wh-body">${title}${summary}${aiButton}</div></div>` +
         `<div class="panel empty">这个作品还没有成片。</div>`;
       return;
     }
@@ -975,7 +938,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     const { html: copyHtml, enTitle } = commonCopySection(work);
     const header = `<a class="crumb" href="/works">← 作品</a>` +
       `<div class="wh"><div class="wh-th">${workThumbHtml(work)}</div>` +
-      `<div class="wh-body">${title}${aiButton}<div class="wh-sum">${esc(workSummary(work))}</div>` +
+      `<div class="wh-body">${title}${summary}${aiButton}` +
       (work.latestDirectDelivery?.fromMaker ? `<div class="wh-sum">上一期直接从${esc(work.latestDirectDelivery.fromMaker)}收到</div>` : "") +
       `${copyHtml}</div></div>`;
 
@@ -986,6 +949,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     }
 
     const ps = allPubs(work);
+    const review = reviewText(ps.filter(resultUnconfirmed).length);
     const issues = ps.filter((p) => canDrop(p) || (p.state === "notify_pending" && !resultUnconfirmed(p)) || forcedPrivate(p));
     const edits = ps.filter(hasEdit);
     const historyHtml = `<details class="panel hist" id="history"${state.historyOpen ? " open" : ""}>` +
@@ -1000,6 +964,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       header +
       cutsSection(work) +
       confirmBar(work) +
+      (review ? `<p class="sub">${esc(review)}</p>` : "") +
       platformRowsSection(work, enTitle) +
       `<div class="below">` +
       issues.map(problemNote).join("") +
@@ -1032,7 +997,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     }
   }
 
-  /** 作品级批量确认：按时间发的几支一起提交，要么全确认要么都不确认；现在发按成片依次调用 approveCut，部分失败时在页面上如实写出哪支没确认上，不静默。 */
+  /** 作品级批量确认：定时发布的几支一起提交，要么全确认要么都不确认；现在发布按成片依次调用 approveCut，部分失败时在页面上如实写出哪支没确认上，不静默。 */
   function confirmAll(mode, anchor) {
     const work = state.work;
     if (!work) return;
@@ -1062,7 +1027,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
           approvedCount += res.approved?.length ?? 0;
           waitN += pausedOf(batchOf(cut)).length;
           for (const h of res.held ?? []) {
-            heldLines.push(`${pfName(h.platform)} ${mode === "now" ? "现在发不了" : "不能按这个时间发"}：${h.reason}`);
+            heldLines.push(`${pfName(h.platform)} ${mode === "now" ? "现在发布不了" : "不能按这个时间发"}：${h.reason}`);
           }
           const skippedBlocked = res.blocked ?? [];
           if (skippedBlocked.length) {
@@ -1090,15 +1055,15 @@ details.hist[open] summary::before{transform:rotate(90deg)}
         } else if (waitN) {
           window.VKShell?.toast(`已确认，其中 ${waitN} 条等位置处理完再发`);
         } else if (mode === "now") {
-          window.VKShell?.toast("已确认，现在开始发");
+          window.VKShell?.toast("已确认，正在发");
         } else {
-          window.VKShell?.toast("已确认，会按时间发");
+          window.VKShell?.toast("已确认，到时间自动发布");
         }
       }
     }, null, { advance: true });
   }
 
-  /** 作品级先不发：单成片直接调 skipCut；多成片逐个调用，部分失败如实写出。 */
+  /** 作品级暂时挂起：单成片直接调 skipCut；多成片逐个调用，部分失败如实写出。 */
   function skipAllPending() {
     const work = state.work;
     const cuts = (work?.cuts ?? []).filter((c) => pending(c).length > 0);
@@ -1115,11 +1080,11 @@ details.hist[open] summary::before{transform:rotate(90deg)}
         }
       }
       if (failures.length) {
-        state.confirmError = `以下成片没能标为先不发：${failures.join("；")}`;
+        state.confirmError = `以下成片没能挂起：${failures.join("；")}`;
         window.VKShell?.toast(`${done ? `已处理 ${done} 支；` : ""}${state.confirmError}`);
       } else {
         state.confirmError = "";
-        window.VKShell?.toast("好，先不发");
+        window.VKShell?.toast("已挂起");
       }
     }, null, { advance: true });
   }
@@ -1165,7 +1130,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     if (d.ver) { const [cutId, versionId] = d.ver.split(":"); state.ver.set(cutId, versionId); render(); return; }
     if (d.skip) {
       if (d.skipAll) skipAllPending();
-      else act(() => VK.skipCut(d.skip), "好，先不发", { advance: true });
+      else act(() => VK.skipCut(d.skip), "已挂起", { advance: true });
       return;
     }
     if (d.ack) {

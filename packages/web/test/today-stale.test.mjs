@@ -83,14 +83,14 @@ async function render({ awaiting, problems = [], staleWorkIds = [] }) {
   return { main, calls, toasts, dialog, clickWorkAction };
 }
 
-test("ACC-today-stale-02 旧作品把现在就发放进菜单，先核对发往平台并提醒重复", async () => {
+test("ACC-today-stale-02 旧作品把现在发布放进菜单，先核对发往平台并提醒重复", async () => {
   const { main, calls, dialog, clickWorkAction } = await render({
     awaiting: [old], problems: [problem], staleWorkIds: ["old"],
   });
   assert.match(main.innerHTML, /这个已经发过了吗？/);
-  assert.match(main.innerHTML, /<button class="btn" type="button" data-settle-work="old">都处理完了/);
-  assert.match(main.innerHTML, /<summary class="more"[^>]*>⋯<\/summary><div class="more-pop"><button class="more-item"[^>]+data-confirm="old" data-mode="now">现在就发/);
-  assert.doesNotMatch(main.innerHTML, /确认，按时间发/);
+  assert.match(main.innerHTML, /<button class="btn" type="button" data-settle-work="old">处理完毕/);
+  assert.match(main.innerHTML, /<summary class="more"[^>]*>⋯<\/summary><div class="more-pop"><button class="more-item"[^>]+data-confirm="old" data-mode="now">现在发布这 2 条/);
+  assert.doesNotMatch(main.innerHTML, /定时发布/);
   assert.match(main.innerHTML, /去设置/);
   assert.match(main.innerHTML, /再试一次/);
 
@@ -116,13 +116,22 @@ test("ACC-today-stale-02 旧作品把现在就发放进菜单，先核对发往�
   assert.deepEqual(calls, [["now", "old-douyin"], ["now", "old-bilibili"]]);
 });
 
-test("ACC-today-stale-02 都处理完了直接执行现有作品操作", async () => {
+test("ACC-today-stale-02 处理完毕直接执行现有作品操作", async () => {
   const { main, calls, dialog, toasts, clickWorkAction } = await render({ awaiting: [old], staleWorkIds: ["old"] });
   await clickWorkAction({ settleWork: "old" });
   assert.deepEqual(calls, [["settle", "old"]]);
   assert.equal(dialog.open, false);
   assert.deepEqual(toasts, ["已收起 2 条，作品页里可以逐条恢复"]);
   assert.doesNotMatch(main.innerHTML, /早就过期的作品/);
+});
+
+test("ACC-layout-19 旧作品没有可立即发布的稿时，仍能从菜单看详细信息", async () => {
+  const { main } = await render({ problems: [problem], staleWorkIds: ["old"] });
+  const menu = main.innerHTML.match(/aria-label="作品更多操作"[^]*?<\/details>/)?.[0];
+  assert.match(menu, /class="more-item" href="\/work\?id=old(?:&amp;[^"]+)?">详细信息<\/a>/);
+  assert.doesNotMatch(menu, /data-confirm=/);
+  assert.match(main.innerHTML, /data-settle-work="old">处理完毕/);
+  assert.doesNotMatch(main.innerHTML, /看内容、改标题或时间/);
 });
 
 test("ACC-today-stale-03 只有旧作品时，上面是空态，旧作品默认收起并排在最后", async () => {
@@ -141,5 +150,5 @@ test("ACC-today-stale-03 当期待办和旧作品各在一处且只有一个深�
 test("ACC-today-stale-03 没有旧作品时不显示折叠段", async () => {
   const { main } = await render({ awaiting: [current] });
   assert.doesNotMatch(main.innerHTML, /早就过期的作品/);
-  assert.match(main.innerHTML, /确认，按时间发/);
+  assert.match(main.innerHTML, /定时发布/);
 });

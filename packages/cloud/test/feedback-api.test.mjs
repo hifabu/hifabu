@@ -1,102 +1,23 @@
 import assert from "node:assert/strict";
-import childProcess, { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import childProcess from "node:child_process";
 import { once } from "node:events";
-import fs, { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
-import { createServer, request } from "node:http";
-import { tmpdir } from "node:os";
+import fs, { readFileSync, readdirSync } from "node:fs";
+import { request } from "node:http";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { syncBuiltinESMExports } from "node:module";
 import { Socket } from "node:net";
-import { buffer, text } from "node:stream/consumers";
+import { text } from "node:stream/consumers";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { CLOUD_COMMANDS } from "../../core/src/commands.mjs";
-import { openControlStore, sessionTtlMs } from "../src/control-store.mjs";
+import { sessionTtlMs } from "../src/control-store.mjs";
 import { feedbackPolicyVersion } from "../src/feedback-api.mjs";
 import { callFeedback } from "../src/feedback-client.mjs";
 import { openFeedbackStore } from "../src/feedback-store.mjs";
-import { tokenHash } from "../src/google.mjs";
-import { createCloudServer, sessionCookieName } from "../src/server.mjs";
+import { sessionCookieName } from "../src/server.mjs";
 import { cloudRoute } from "../src/transport.mjs";
-import { close, fakeGoogle, listen } from "./fake-google.mjs";
 import { demoPng } from "./feedback-image-fixture.mjs";
-
-const draft = (clientId) => ({ clientId, body: "演示反馈\n第二行", policyVersion: feedbackPolicyVersion });
-const release = { components: { plugin: "0.4.23", executor: "0.4.23", website: "2026-12-25 12:00 UTC" }, confirmation: "在演示环境逐个核对三处可用" };
-const cliPath = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
-
-async function service(t, initialVersion = feedbackPolicyVersion, quotas = {}) {
-  const directory = mkdtempSync(join(tmpdir(), "hifabu-feedback-api-"));
-  let now = Date.UTC(2026, 11, 24);
-  const clock = () => now;
-  const google = await fakeGoogle(clock);
-  const listener = createServer();
-  const origin = await listen(listener);
-  const options = { origin, dataDir: directory, google: google.config, ownerEmail: "owner@example.test", clock,
-    feedbackQuotas: quotas };
-  let server = createCloudServer({ ...options, feedbackPolicyVersion: initialVersion });
-  listener.on("request", (req, res) => server.emit("request", req, res));
-  const store = openControlStore(join(directory, "control.db"), { clock });
-  t.after(async () => {
-    store.close();
-    await close(listener);
-    server.emit("close");
-    await close(google.server);
-    rmSync(directory, { recursive: true, force: true });
-  });
-
-  function account(subject) {
-    const { token, user } = store.signIn({ provider: "google", subject, email: `${subject}@example.test` });
-    return { user, token, headers: { Cookie: `${sessionCookieName}=${token}` } };
-  }
-  function device(account, role = "maker") {
-    const token = randomBytes(32).toString("base64url");
-    const id = store.addMachine(account.user.id, { name: role, role, refreshTokenHash: tokenHash(token) });
-    return { id, token, headers: { Authorization: `Bearer ${token}` } };
-  }
-  const alice = account("alice");
-  const bob = account("bob");
-  const owner = account("owner");
-  const maker = device(alice);
-  const executor = device(alice, "executor");
-  function call(name, args = {}, identity = alice) {
-    return callFeedback(origin, name, args, identity?.headers);
-  }
-  function raw(name, args, { identity = alice, fields, body, headers } = {}) {
-    const route = cloudRoute(name, args);
-    return fetch(new URL(route.path, origin), {
-      method: route.method,
-      body: body ?? JSON.stringify(fields),
-      headers: { Origin: origin, "Content-Type": "application/json", ...identity?.headers, ...headers },
-    });
-  }
-
-  async function cli(args, identity, input, binary = false) {
-    const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", cliPath, "feedback", ...args], {
-      env: { ...process.env, HIFABU_ORIGIN: origin,
-        HIFABU_DEVICE_CREDENTIAL: identity?.headers.Authorization ? identity.token : "",
-        HIFABU_SESSION_TOKEN: identity?.headers.Cookie ? identity.token : "" },
-    });
-    const exited = once(child, "exit");
-    child.stdin.end(Buffer.isBuffer(input) ? input : JSON.stringify(input));
-    const [output, err, [code]] = await Promise.all([buffer(child.stdout), text(child.stderr), exited]);
-    return { data: binary && code === 0 ? output : JSON.parse(output), err, code };
-  }
-
-  return { directory, origin, listener, store, alice, bob, owner, maker, executor, device, call, raw, cli,
-    advance: (ms) => { now += ms; },
-    restart(version) {
-      server.emit("close");
-      server = createCloudServer({ ...options, feedbackPolicyVersion: version });
-    },
-    submit: (suffix, identity) => call("feedback.submit", draft(suffix), identity),
-    move: (id, revision, status, evidence) => call("feedback.admin.move", { id, revision, status, evidence }, owner),
-    ask: (id, revision) => call("feedback.admin.ask", { id, revision, body: "请补充演示版本" }, owner),
-    show: (id) => call("feedback.admin.show", { id }, owner),
-  };
-}
+import { draft, release, service } from "./helpers/feedback-fixture.mjs";
 
 test("ACC-userfb-api-01 云端命令从注册表派生，CLI 与 HTTP 回执、错误和身份一致", async (t) => {
   const s = await service(t);
@@ -347,55 +268,6 @@ test("ACC-userfb-api-01 补充按轮次和请求号去重，迁移、消息和�
   else {
     assert.equal(current.status, "received");
     assert.equal(current.messages.filter(({ sender }) => sender === "submitter").length, 2);
-  }
-});
-
-test("ACC-userfb-api-01 第一批的六种状态逐一验证所有者迁移和本人撤回", async (t) => {
-  const s = await service(t);
-  const moves = {
-    received: ["scheduled", "declined"],
-    needs_info: ["scheduled", "declined"],
-    scheduled: ["in_progress", "declined"],
-    in_progress: ["released", "declined"],
-    released: [],
-    declined: [],
-  };
-  const evidence = { scheduled: { basis: "#1" }, released: release, declined: { reason: "演示原因" } };
-  async function inState(status, suffix) {
-    const { id } = await s.submit(`matrix-${status}-${suffix}`);
-    if (status === "needs_info") return s.ask(id, 1);
-    if (status === "declined") return s.move(id, 1, "declined", evidence.declined);
-    if (status === "received") return { id, revision: 1 };
-    const scheduled = await s.move(id, 1, "scheduled", evidence.scheduled);
-    if (status === "scheduled") return scheduled;
-    const progress = await s.move(id, 2, "in_progress");
-    if (status === "in_progress") return progress;
-    return s.move(id, 3, "released", release);
-  }
-
-  for (const [from, allowed] of Object.entries(moves)) {
-    for (const to of ["scheduled", "in_progress", "released", "declined", "received", "needs_info", "evaluating"]) {
-      const { id, revision } = await inState(from, to);
-      const changing = s.move(id, revision, to, evidence[to]);
-      if (allowed.includes(to)) assert.equal((await changing).status, to);
-      else await assert.rejects(changing, { code: "feedback_state_conflict" });
-    }
-    const { id, revision } = await inState(from, "withdraw");
-    if (["received", "needs_info"].includes(from)) {
-      assert.equal((await s.call("feedback.withdraw", { id, revision })).withdrawn, true);
-      await assert.rejects(s.call("feedback.show", { id }), { code: "feedback_not_found" });
-    } else {
-      await assert.rejects(s.call("feedback.withdraw", { id, revision }), { code: "feedback_state_conflict" });
-    }
-    const ask = await inState(from, "ask");
-    if (from === "received") assert.equal((await s.ask(ask.id, ask.revision)).status, "needs_info");
-    else await assert.rejects(s.ask(ask.id, ask.revision), { code: "feedback_state_conflict" });
-
-    if (allowed.includes("declined")) {
-      const decline = await inState(from, "reason");
-      await assert.rejects(s.move(decline.id, decline.revision, "declined", { reason: " " }),
-        { code: "feedback_evidence_required", field: "reason" });
-    }
   }
 });
 

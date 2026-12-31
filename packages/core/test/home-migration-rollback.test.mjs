@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import fs, { existsSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { migrateHome } from "../src/home-migration.mjs";
@@ -76,4 +77,38 @@ test("系统退回已记为完成后再次断电，重跑会恢复旧服务", as
   assertRolledBack(f, before, await migrateHome(options(f.root)));
   assert.deepEqual(snapshot(f.makerRoot), makerBefore);
   assert.equal(existsSync(join(recoveryDir(f.root), "journal.json")), false);
+});
+
+test("断电重启后磁盘设备号变了，仍能退回或做完收尾", async (t) => {
+  function changeDeviceNumber(t) {
+    const { lstatSync } = fs;
+    fs.lstatSync = (...args) => {
+      const info = lstatSync(...args);
+      if (info) info.dev += typeof info.dev === "bigint" ? 1n : 1;
+      return info;
+    };
+    syncBuiltinESMExports();
+    t.after(() => {
+      fs.lstatSync = lstatSync;
+      syncBuiltinESMExports();
+    });
+  }
+
+  await t.test("退回", async (t) => {
+    const f = fixture(t);
+    const before = f.snapshots();
+    await crash(t, f.root, "selfCheck", "recorded");
+    changeDeviceNumber(t);
+    assertRolledBack(f, before, await migrateHome(options(f.root)));
+  });
+
+  await t.test("收尾", async (t) => {
+    const f = fixture(t);
+    await crash(t, f.root, "cleanup", "intent");
+    changeDeviceNumber(t);
+    const result = await migrateHome(options(f.root));
+    assert.equal(result.status, "complete", JSON.stringify(result));
+    assert.equal(result.cleanupPending, undefined);
+    assert.equal(existsSync(f.legacy.db), false);
+  });
 });

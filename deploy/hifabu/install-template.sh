@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Hifabu 正式版安装器。发布脚本把版本、地址和 SHA-256 嵌入这一行。
 HIFABU_RELEASE_MANIFEST=@HIFABU_RELEASE_MANIFEST@
+INSTALL_PATH_DEFAULTS='@HIFABU_INSTALL_PATHS@'
 
 # 整个脚本包在 main 里、最后一行才调用：下载被截断时不会执行半截脚本；
 # 也避免子命令读 stdin 把管道里后面的脚本吃掉。
@@ -28,18 +29,19 @@ main() {
   legacy_env HIFABU_UPDATE VERSEKIT_UPDATE
 
   # 下面这些是全局变量（不加 local）：EXIT trap 在 main 返回之后才触发，那时 local 已经没了。
-  PREFIX="${HIFABU_PREFIX:-$HOME/.versekit}"
-  PREFIX="${PREFIX%/}"
+  PREFIX=""
   local WANT_PORT LEGACY=0
   local UPDATING=0; [ "${HIFABU_UPDATE:-}" = 1 ] && UPDATING=1
-  if [ "${HIFABU_RELEASE_MANIFEST:0:1}" = @ ]; then LEGACY=1; fi
+  if [ "${HIFABU_RELEASE_MANIFEST:0:1}" = @ ]; then
+    LEGACY=1
+  fi
   STEP="准备"
-  TMP="$(mktemp -d "${TMPDIR:-/tmp}/versekit-install.XXXXXX")"
+  TMP="$(mktemp -d "${TMPDIR:-/tmp}/hifabu-install.XXXXXX")"
   BIN_FILES=(hifabu vk) LOCK=""
   APP_BACKED_UP=0 APP_REPLACED=0 PREV_BACKED_UP=0 NODE_REPLACED=0 BIN_TOUCHED=0 STAGE=""
   HAD_APP=0 SERVICE_STOPPED=0 SERVICE_TOUCHED=0 SERVICE_INSTALLED=0 DONE=0
   OLD_PORT="" OLD_SERVICE_LABEL="" OLD_MANAGER="" OLD_OFFLINE="" FAIL_REASON=""
-  META="${HIFABU_HOME:-$HOME}/.local/state/versekit/service.json"
+  META=""
   INSTALL_MARKER=""
 
   # ------------------------------------------------------------ 输出与失败处理
@@ -190,6 +192,87 @@ main() {
     local c="${2:-}"
     if [ -n "$c" ]; then printf '%s+%s' "${1:-未知}" "$(printf '%s' "$c" | cut -c1-7)"; else printf '%s+未知提交' "${1:-未知}"; fi
   }
+  STEP="解析安装目录"
+  local LOGF BUILD LEGACY_BUILD
+  if [ "$LEGACY" = 1 ]; then
+    # A source update already has its private Node. Use the core resolver directly.
+    local path_module="$(dirname "${BASH_SOURCE[0]}")/../../packages/core/src/home-paths.mjs"
+    local bootstrap_prefix="${HIFABU_PREFIX:-}" bootstrap_node
+    if [ -z "$bootstrap_prefix" ]; then
+      local program_home legacy_program current_program
+      program_home="$(CDPATH= cd -P . && CDPATH= cd -L -- "$HOME" && pwd -L)"
+      legacy_program="$(sed -n 's/^const legacyProgram = "\([^"]*\)";$/\1/p' "$path_module")"
+      current_program="$(sed -n 's/^const currentProgram = "\([^"]*\)";$/\1/p' "$path_module")"
+      [ -n "$legacy_program" ] && [ -n "$current_program" ] ||
+        die "旧更新程序的源码包缺少路径定义" "请使用正式版安装命令"
+      bootstrap_prefix="$program_home/$legacy_program"
+      [ -d "$bootstrap_prefix" ] || bootstrap_prefix="$program_home/$current_program"
+    fi
+    if ! bootstrap_node="$(CDPATH= cd -P . && CDPATH= cd -L -- "$bootstrap_prefix" && printf '%s/node/bin/node' "$PWD")" ||
+      [ ! -x "$bootstrap_node" ]; then
+      die "找不到旧安装的私有 Node" "请使用正式版安装命令"
+    fi
+    "$bootstrap_node" --no-warnings --input-type=module -e '
+      import { basename } from "node:path";
+      import { pathToFileURL } from "node:url";
+      const { buildPaths, homePaths, programPaths } = await import(pathToFileURL(process.argv[1]));
+      const { prefix, app } = programPaths(process.env, { runningApp: null });
+      const { serviceMeta, log } = homePaths();
+      for (const path of [prefix, serviceMeta, log, ...buildPaths(app).map((file) => basename(file))]) {
+        process.stdout.write(path + "\0");
+      }
+    ' "$path_module" >"$TMP/home-paths" || die "无法读取安装目录" "检查目录权限和程序包"
+  else
+    # Use the core module's relative paths before the installer has a Node runtime.
+    if ! printf '%s' "$INSTALL_PATH_DEFAULTS" | perl -MJSON::PP -MCwd=getcwd -MErrno=EACCES,ENOENT,EPERM -e '
+      my ($home, $data_home, $explicit) = @ARGV;
+      my $paths = decode_json(do { local $/; <STDIN> });
+      sub absolute {
+        my ($path) = @_;
+        # Match node:path.resolve: collapse .. before probing any symlink on disk.
+        if ($path !~ m{^/}) { $path = getcwd() . "/" . $path; }
+        my @resolved;
+        for my $part (split m{/+}, $path) {
+          next if $part eq "" || $part eq ".";
+          if ($part eq "..") { pop @resolved; }
+          else { push @resolved, $part; }
+        }
+        return "/" . join("/", @resolved);
+      }
+      sub populated {
+        my ($dir) = @_;
+        if (!opendir(my $entries, $dir)) {
+          return 0 if $! == ENOENT;
+          return 1 if $! == EACCES || $! == EPERM;
+          die "Cannot read $dir: $!\n";
+        } else {
+          return scalar grep { $_ ne "." && $_ ne ".." } readdir($entries);
+        }
+      }
+      sub under { absolute(join("/", @_)) }
+      $home = absolute($home);
+      $data_home = absolute($data_home);
+      my $legacy = $paths->{legacy};
+      my $data = populated(under($data_home, $legacy->{config})) ||
+        populated(under($data_home, $legacy->{state})) ? $legacy : $paths->{current};
+      my $existing = under($home, $paths->{legacyProgram});
+      my $prefix = length($explicit) ? absolute($explicit) :
+        -d $existing ? $existing : under($home, $paths->{program});
+      print join("\0", $prefix, under($data_home, $data->{serviceMeta}),
+        under($data_home, $data->{log}), $paths->{build}, $paths->{legacyBuild}), "\0";
+    ' "$HOME" "${HIFABU_HOME-$HOME}" "${HIFABU_PREFIX:-}" >"$TMP/home-paths"; then
+      die "无法读取安装目录" "检查目录权限并重新下载安装脚本"
+    fi
+  fi
+  {
+    IFS= read -r -d '' PREFIX
+    IFS= read -r -d '' META
+    IFS= read -r -d '' LOGF
+    IFS= read -r -d '' BUILD
+    IFS= read -r -d '' LEGACY_BUILD
+  } <"$TMP/home-paths"
+  export HIFABU_PREFIX="$PREFIX"
+
   STEP="锁定安装目录"
   mkdir -p "$(dirname "$PREFIX")"
   if mkdir "$PREFIX.install.lock" 2>/dev/null; then
@@ -197,12 +280,14 @@ main() {
   else
     die "无法锁定安装目录：$PREFIX.install.lock" "等其他安装完成，或检查安装目录的写权限"
   fi
-  local OLD_VERSION="" OLD_COMMIT="" OLD_RELEASE=""
+  local OLD_VERSION="" OLD_COMMIT="" OLD_RELEASE="" OLD_BUILD
   if [ -f "$PREFIX/app/package.json" ]; then
     HAD_APP=1
     OLD_VERSION="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$PREFIX/app/package.json" | head -1)"
-    OLD_RELEASE="$(sed -n 's/.*"release": *"\([^"]*\)".*/\1/p' "$PREFIX/app/.versekit-build.json" 2>/dev/null | head -1 || true)"
-    OLD_COMMIT="$(sed -n 's/.*"commit": *"\([0-9a-f]\{40\}\)".*/\1/p' "$PREFIX/app/.versekit-build.json" 2>/dev/null | head -1 || true)"
+    OLD_BUILD="$PREFIX/app/$BUILD"
+    [ -f "$OLD_BUILD" ] || OLD_BUILD="$PREFIX/app/$LEGACY_BUILD"
+    OLD_RELEASE="$(sed -n 's/.*"release": *"\([^"]*\)".*/\1/p' "$OLD_BUILD" 2>/dev/null | head -1 || true)"
+    OLD_COMMIT="$(sed -n 's/.*"commit": *"\([0-9a-f]\{40\}\)".*/\1/p' "$OLD_BUILD" 2>/dev/null | head -1 || true)"
   fi
   if [ -f "$META" ]; then
     cp -p "$META" "$TMP/service.prev"
@@ -338,7 +423,8 @@ main() {
     printf '%s\n' "$HIFABU_RELEASE_MANIFEST" >"$TMP/app-x/release-manifest.json"
   fi
   printf '{\n  "commit": "%s",\n  "version": "%s",\n  "release": "%s",\n  "installed_at": "%s"\n}\n' \
-    "$APP_COMMIT" "$NEW_VERSION" "$RELEASE" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$TMP/app-x/.versekit-build.json"
+    "$APP_COMMIT" "$NEW_VERSION" "$RELEASE" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$TMP/app-x/$BUILD"
+  cp -p "$TMP/app-x/$BUILD" "$TMP/app-x/$LEGACY_BUILD"
 
   # ------------------------------------------------------------ 换上新程序
   STEP="安装程序文件"
@@ -449,7 +535,6 @@ EOF
   SERVICE_TOUCHED=1
   local SVC_OUT
   if ! SVC_OUT="$("$HIFABU" service install --port "$PORT" ${extra[@]+"${extra[@]}"} --human 2>&1)"; then
-    local LOGF="${HIFABU_HOME:-$HOME}/.local/state/versekit/vk.log"
     printf '%s\n' "$SVC_OUT" >&2
     [ -f "$LOGF" ] && { printf '  日志最后几行（%s）：\n' "$LOGF" >&2; tail -n 8 "$LOGF" >&2 || true; }
     local CAUSE
@@ -467,17 +552,17 @@ EOF
     [ "$code" = 200 ] && break
     i=$((i + 1)); sleep 0.5
   done
-  [ "$code" = 200 ] || die "控制台 http://127.0.0.1:$PORT/today 没有返回 200（拿到 ${code:-无响应}）" "运行 hifabu service status 与查看 vk.log 排查；修好后重新运行安装命令"
+  [ "$code" = 200 ] || die "控制台 http://127.0.0.1:$PORT/today 没有返回 200（拿到 ${code:-无响应}）" "运行 hifabu service status 与查看 $LOGF 排查；修好后重新运行安装命令"
 
   # ------------------------------------------------------------ 5. PATH 与收尾
   STEP="配置 PATH"
   add_path_block() { # add_path_block <rc 文件>
     local rc="$1"
     mkdir -p "$(dirname "$rc")"
-    if [ -f "$rc" ] && grep -qF '# >>> versekit >>>' "$rc"; then return 0; fi
+    if [ -f "$rc" ] && grep -qF -e '# >>> hifabu >>>' -e '# >>> versekit >>>' "$rc"; then return 0; fi
     {
       [ -s "$rc" ] && printf '\n'
-      printf '# >>> versekit >>>\n# 由 Hifabu 安装脚本添加；hifabu service uninstall 会删掉这一段\nexport PATH="%s/bin:$PATH"\n# <<< versekit <<<\n' "$PREFIX"
+      printf '# >>> hifabu >>>\n# 由 Hifabu 安装脚本添加；hifabu service uninstall 会删掉这一段\nexport PATH="%s/bin:$PATH"\n# <<< hifabu <<<\n' "$PREFIX"
     } >>"$rc"
   }
   local SHELL_NAME; SHELL_NAME="$(basename "${SHELL:-}")"
@@ -487,8 +572,8 @@ EOF
     bash) if [ "$OS" = darwin ]; then RC_FILE="$HOME/.bash_profile"; else RC_FILE="$HOME/.bashrc"; fi ;;
     fish)
       RC_FILE=""
-      [ "$UPDATING" = 1 ] || { mkdir -p "$HOME/.config/fish/conf.d"
-      printf '# 由 Hifabu 安装脚本添加；hifabu service uninstall 会删掉这个文件\nfish_add_path "%s/bin"\n' "$PREFIX" >"$HOME/.config/fish/conf.d/versekit.fish"; }
+      [ "$UPDATING" = 1 ] || [ -f "$HOME/.config/fish/conf.d/versekit.fish" ] || { mkdir -p "$HOME/.config/fish/conf.d"
+      printf '# 由 Hifabu 安装脚本添加；hifabu service uninstall 会删掉这个文件\nfish_add_path "%s/bin"\n' "$PREFIX" >"$HOME/.config/fish/conf.d/hifabu.fish"; }
       ;;
     *) RC_FILE="$HOME/.profile" ;;
   esac

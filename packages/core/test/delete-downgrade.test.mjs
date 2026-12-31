@@ -12,7 +12,17 @@ import { extractOldRelease, runOld, useLegacyPublishTable } from "./old-release.
 
 process.env.HIFABU_OFFLINE = "1";
 const ROOT = mkdtempSync(join(tmpdir(), "vk-dd-"));
-process.env.HIFABU_HOME = join(ROOT, "first");
+
+function legacyHome(name) {
+  const home = join(ROOT, name);
+  // Each downgrade starts from an existing legacy installation, so both binaries open the same database.
+  const state = join(home, ".local", "state", "versekit");
+  mkdirSync(state, { recursive: true });
+  writeFileSync(join(state, "vk.db"), "", { flag: "a" });
+  return home;
+}
+
+process.env.HIFABU_HOME = legacyHome("first");
 const core = await import("../src/index.mjs");
 const store = await import("../src/store.mjs");
 const { createCoreHandlers } = await import("../src/handlers.mjs");
@@ -34,9 +44,11 @@ const old = (home, body, args) => {
 };
 function useHome(name) {
   core.close();
-  process.env.HIFABU_HOME = join(ROOT, name);
+  const home = legacyHome(name);
+  process.env.HIFABU_HOME = home;
+  assert.equal(core.paths().db, join(home, ".local", "state", "versekit", "vk.db"));
   core.migrate();
-  return process.env.HIFABU_HOME;
+  return home;
 }
 function usePreDeliveryOrderPublishTable(conn) {
   // Only the historical fixture has this unique constraint. It predates the

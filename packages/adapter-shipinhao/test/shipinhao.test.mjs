@@ -263,7 +263,7 @@ for (const failure of ["无", "截图", "摘要"]) {
       assert.match(note, /可见按钮：.*〈其他〉.*发表/);
     }
     for (const secret of [title, description, accountName, "secret=private"]) assert.ok(!note.includes(secret));
-    const dir = join(tmp, ".local", "state", "versekit", "evidence", accountId);
+    const dir = join(tmp, ".local", "state", "hifabu", "evidence", accountId);
     const files = readdirSync(dir).filter((name) => name.startsWith("shipinhao-cover-failed-"));
     assert.equal(files.length, failure === "截图" ? 0 : 1);
     if (files.length) {

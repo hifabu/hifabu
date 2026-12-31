@@ -5,7 +5,7 @@
 // 落到可执行的检查上是三件事：
 //   · import 了 core 的数据库入口（core/src/index.mjs）——绕开命令接口与状态机
 //   · import 了 node:sqlite / sqlite3 / better-sqlite3——自带一份表结构
-//   · 代码里出现凭证目录或 vk.db 的路径字面量——知道路径，写只是时间问题
+//   · 代码里出现凭证目录或数据库的路径字面量——知道路径，写只是时间问题
 //
 // 为什么不用 eslint：
 //   零依赖是硬约束（连 eslint/prettier 都不进 devDependencies），而这条规则只回答上面三个
@@ -47,12 +47,13 @@ const RULES = {
   },
   "no-backdoor.credentials": {
     why: "代码里出现凭证目录或数据库文件路径",
-    fix: "凭证路径与 vk.db 只能由 core 拼装；web/channel 通过 core 的接口拿数据，不要在本地拼 ~/.config/versekit 或 credentials",
+    fix: "凭证和数据库路径只能由 core 拼装；web/channel 通过 core 的接口拿数据",
   },
 };
 
 // 只认带引号的路径字面量：注释、UI 文案里的英文单词不误伤。
-const CRED_PATH_MARKERS = ["credentials", ".config/versekit", ".local/state/versekit", "vk.db"];
+const CRED_PATH_MARKERS = ["credentials", ".config/versekit", ".local/state/versekit", "vk.db",
+  ".config/hifabu", ".local/state/hifabu", "hifabu.db"];
 const QUOTE = /["'`]/;
 
 // import ... from "x" / import "x" / import("x") / require("x") / export ... from "x"

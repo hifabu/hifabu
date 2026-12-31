@@ -175,8 +175,14 @@
                 Set-InstallEnv $name $legacy
             }
         }
-        $userHome = if ($env:HIFABU_HOME) { $env:HIFABU_HOME } else { $env:USERPROFILE }
-        $prefix = if ($env:HIFABU_PREFIX) { $env:HIFABU_PREFIX } else { Join-Path $env:USERPROFILE '.versekit' }
+        $defaults = '@HIFABU_INSTALL_PATHS@' | ConvertFrom-Json
+        $userHome = [Environment]::GetEnvironmentVariable('HIFABU_HOME', 'Process')
+        if ($null -eq $userHome) { $userHome = $env:USERPROFILE }
+        if (!$userHome) { $userHome = (Get-Location).Path }
+        $legacyPrefix = Join-Path $env:USERPROFILE $defaults.legacyProgram
+        $prefix = if ($env:HIFABU_PREFIX) { $env:HIFABU_PREFIX }
+            elseif (Test-Path -LiteralPath $legacyPrefix -PathType Container) { $legacyPrefix }
+            else { Join-Path $env:USERPROFILE $defaults.program }
         $prefix = [IO.Path]::GetFullPath($prefix).TrimEnd('\', '/')
         if (!$prefix -or $prefix -eq [IO.Path]::GetPathRoot($prefix).TrimEnd('\', '/')) {
             throw '安装目录不能是磁盘根目录'
@@ -188,9 +194,23 @@
         $previous = Join-Path $prefix 'app.prev'
         $nodeDir = Join-Path $prefix 'node'
         $node = Join-Path $nodeDir 'node.exe'
-        $state = Join-Path $env:HIFABU_HOME '.local/state/versekit'
-        $metaFile = Join-Path $state 'service.json'
-        $buildFile = Join-Path $app '.versekit-build.json'
+        $data = $defaults.current
+        foreach ($directory in $defaults.legacy.config, $defaults.legacy.state) {
+            $candidate = Join-Path $env:HIFABU_HOME $directory
+            if (!(Test-Path -LiteralPath $candidate)) { continue }
+            if (!(Test-Path -LiteralPath $candidate -PathType Container)) { throw "无法读取数据目录 $candidate" }
+            try { $occupied = [bool](Get-ChildItem -LiteralPath $candidate -Force | Select-Object -First 1) }
+            catch [System.UnauthorizedAccessException] { $occupied = $true }
+            if ($occupied) {
+                $data = $defaults.legacy
+                break
+            }
+        }
+        $state = Join-Path $env:HIFABU_HOME $data.state
+        $metaFile = Join-Path $env:HIFABU_HOME $data.serviceMeta
+        $logFile = Join-Path $env:HIFABU_HOME $data.log
+        $buildFile = Join-Path $app $defaults.build
+        if (!(Test-Path -LiteralPath $buildFile)) { $buildFile = Join-Path $app $defaults.legacyBuild }
         $stageName = [Guid]::NewGuid().ToString('N')
         $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $prefix))
         $hasher = [Security.Cryptography.SHA256]::Create()
@@ -283,7 +303,10 @@
         [IO.File]::WriteAllText((Join-Path $appStage 'release-manifest.json'), $manifestText + "`n", $utf8)
         $build = @{ commit = $manifest.commit; version = $manifest.version; release = $manifest.version
                     installed_at = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ') }
-        [IO.File]::WriteAllText((Join-Path $appStage '.versekit-build.json'), ($build | ConvertTo-Json) + "`n", $utf8)
+        $buildText = ($build | ConvertTo-Json) + "`n"
+        foreach ($name in $defaults.build, $defaults.legacyBuild) {
+            [IO.File]::WriteAllText((Join-Path $appStage $name), $buildText, $utf8)
+        }
 
         if ($oldService) {
             $step = '停止旧服务'
@@ -354,10 +377,10 @@ exit /b %ERRORLEVEL%
         $address = "http://127.0.0.1:$port"
 
         $step = '注册后台服务'
-        $remedy = "请查看 $state\vk.log 和 Windows 任务计划程序后重试"
+        $remedy = "请查看 $logFile 和 Windows 任务计划程序后重试"
         $label = if ($env:HIFABU_SERVICE_LABEL) { $env:HIFABU_SERVICE_LABEL } else { 'com.hifabu.daemon' }
         Say "正在注册并启动后台服务 $label（端口 $port），用于运行控制台、处理排期和采集发布数据"
-        Say "服务日志 $state\vk.log"
+        Say "服务日志 $logFile"
         $null = [IO.Directory]::CreateDirectory($state)
         $installMarker = Join-Path $state 'install.in-progress'
         [IO.File]::WriteAllText($installMarker, [string]$PID, $utf8)

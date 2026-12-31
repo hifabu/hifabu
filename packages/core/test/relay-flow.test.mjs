@@ -90,7 +90,7 @@ test("ACC-relay-03 发布机 connect 后 pull：下载、核对、入库，平�
   assert.equal(pubs.find((p) => p.platform === "bilibili").title, "B站标题", "文案跟着清单走");
   // 文件落在发布机本地、哈希一致
   const asset = w.cuts[0].versions[0].asset;
-  assert.ok(asset.startsWith(join(PUBLISHER, ".local", "state", "versekit", "relay-inbox")));
+  assert.ok(asset.startsWith(join(PUBLISHER, ".local", "state", "hifabu", "relay-inbox")));
   assert.equal(sha(readFileSync(asset)), sha(Buffer.from("aaaa")));
   // 回报了「已入库」
   assert.equal(JSON.parse(readFileSync(join(CLOUD, "deliveries", `${deliveryId}.json`))).state, "ingested");

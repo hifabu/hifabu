@@ -9,12 +9,13 @@ import { atomicWriteSync, isWindowsFileBusy, readStateFileSync, retryFile } from
 //
 // 所有路径、服务名、端口都能用环境变量覆盖，开发机上用测试服务名 + 临时 HOME 就不会碰真实环境。
 
+import { homePaths, programPaths } from "../../core/src/home-paths.mjs";
 import { readEnv } from "../../core/src/env.mjs";
 import { spawnSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, openSync, closeSync, readdirSync, rmdirSync, mkdtempSync, renameSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync, rmSync, openSync, closeSync, readdirSync, rmdirSync, mkdtempSync, renameSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, delimiter, dirname, join, sep } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { request } from "node:http";
 import { paths, emit } from "../../core/src/index.mjs";
 import * as updates from "../../core/src/update.mjs";
@@ -24,8 +25,10 @@ import { APP_ROOT, cliEntry } from "./entry.mjs";
 export const DEFAULT_LABEL = "com.hifabu.daemon";
 const LEGACY_LABEL = "com.versekit.daemon";
 export const DEFAULT_PORT = 8787;
-export const RC_BEGIN = "# >>> versekit >>>";
-export const RC_END = "# <<< versekit <<<";
+export const RC_BEGIN = "# >>> hifabu >>>";
+export const RC_END = "# <<< hifabu <<<";
+const RC_MARKERS = [[RC_BEGIN, RC_END], ["# >>> versekit >>>", "# <<< versekit <<<"]];
+const FISH_FILES = ["hifabu.fish", "versekit.fish"];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const run = (cmd, args, opts = {}) => spawnSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...opts });
@@ -48,16 +51,7 @@ export function recordReleaseTransition() {
  * 卸载就绝不会去删仓库。
  */
 export function installLayout(env = process.env) {
-  const prefix = readEnv("HIFABU_PREFIX", env);
-  const fromApp = basename(APP_ROOT) === "app" ? dirname(APP_ROOT) : null;
-  const root = prefix || fromApp || join(homedir(), ".versekit");
-  return {
-    prefix: root,
-    app: join(root, "app"),
-    node: join(root, "node"),
-    bin: join(root, "bin"),
-    installed: basename(APP_ROOT) === "app" && join(root, "app") === APP_ROOT,
-  };
+  return programPaths(env, { runningApp: APP_ROOT });
 }
 
 export function detectManager(env = process.env) {
@@ -75,7 +69,7 @@ export function detectManager(env = process.env) {
   return "detach";
 }
 
-const metaFile = () => join(paths().state, "service.json");
+const metaFile = () => homePaths().serviceMeta;
 const pidFile = () => join(paths().state, "service.pid");
 
 function readMeta() {
@@ -855,25 +849,30 @@ export async function restart() {
 
 /** 从 rc 文件里摘掉带标记的那一段；只动我们自己写的块。 */
 export function stripRcBlock(text) {
-  const begin = text.indexOf(RC_BEGIN);
-  const end = text.indexOf(RC_END);
-  if (begin === -1 || end === -1 || end < begin) return text;
-  const after = text.slice(end + RC_END.length).replace(/^\n/, "");
-  return (text.slice(0, begin).replace(/\n+$/, "\n") + after).replace(/^\n+$/, "");
+  for (const [start, finish] of RC_MARKERS) {
+    const begin = text.indexOf(start);
+    const end = text.indexOf(finish, begin + start.length);
+    if (begin === -1 || end === -1) continue;
+    const after = text.slice(end + finish.length).replace(/^\n/, "");
+    text = (text.slice(0, begin).replace(/\n+$/, "\n") + after).replace(/^\n+$/, "");
+  }
+  return text;
 }
 
 function cleanRc(home) {
   const files = [".zshrc", ".bashrc", ".bash_profile", ".profile"].map((f) => join(home, f));
-  files.push(join(home, ".config", "fish", "conf.d", "versekit.fish"));
+  files.push(...FISH_FILES.map((file) => join(home, ".config", "fish", "conf.d", file)));
   const touched = [];
   for (const f of files) {
     if (!existsSync(f)) continue;
     const text = readFileSync(f, "utf8");
-    if (basename(f) === "versekit.fish") {
+    if (FISH_FILES.includes(basename(f))) {
       rmSync(f, { force: true });
       touched.push(f);
-    } else if (text.includes(RC_BEGIN)) {
-      writeFileSync(f, stripRcBlock(text));
+    } else {
+      const cleaned = stripRcBlock(text);
+      if (cleaned === text) continue;
+      writeFileSync(f, cleaned);
       touched.push(f);
     }
   }
@@ -883,6 +882,52 @@ function cleanRc(home) {
 export function dataDirs() {
   const p = paths();
   return [p.config, p.state];
+}
+
+function linkedPublisherData({ state, db, socket, log, browserProfile, serviceMeta, daemonReady }) {
+  // A user-created link can share its target with other software. Only remove Hifabu's entries there.
+  const sqliteFiles = (file) => [file, `${file}-journal`, `${file}-shm`, `${file}-wal`];
+  return [
+    ...sqliteFiles(db), ...sqliteFiles(`${socket}.lock`), `${socket}.pid`, socket, log, browserProfile, serviceMeta, daemonReady,
+    ...["assets", "evidence", "geo", "inbox-files", "inbox-relay", "inbox-publisher.json", "inbox.json",
+      "install.in-progress", "relay", "relay-inbox", "route-salt", "service.pid", "tasks", "update.lock"]
+      .map((name) => join(state, name)),
+  ];
+}
+
+function purgePublisherData(log) {
+  const paths = homePaths();
+  const { config, state, makerState } = paths;
+  const entry = lstatSync(state, { throwIfNoEntry: false });
+  const dirs = [config];
+
+  if (entry?.isDirectory()) {
+    const maker = basename(makerState).toLowerCase();
+    dirs.push(...readdirSync(state).filter((name) => name.toLowerCase() !== maker).map((name) => join(state, name)));
+  } else if (entry?.isSymbolicLink()) {
+    dirs.push(...linkedPublisherData(paths));
+  } else if (entry) {
+    dirs.push(state);
+  }
+
+  log(`--purge：将删除以下发布机数据（库、配置、凭证、浏览器登录）：\n${dirs.map((dir) => `  ${dir}`).join("\n")}`);
+  const purged = [];
+  for (const dir of dirs) {
+    if (lstatSync(dir, { throwIfNoEntry: false })) {
+      rmSync(dir, { recursive: dir !== state, force: true });
+      purged.push(dir);
+    }
+  }
+  if (entry?.isDirectory()) {
+    try {
+      // The maker can create its directory during uninstall, so never recursively remove the state root.
+      rmdirSync(state);
+      return [...purged.filter((dir) => dirname(dir) !== state), state];
+    } catch (err) {
+      if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(err.code)) throw err;
+    }
+  }
+  return purged;
 }
 
 /**
@@ -959,17 +1004,7 @@ export async function uninstall({ purge = false, serviceOnly = false, log = () =
     }
   }
 
-  const purged = [];
-  if (purge && !serviceOnly) {
-    const dirs = dataDirs();
-    log(`--purge：将删除以下数据目录（库、配置、凭证、浏览器登录）：\n${dirs.map((d) => `  ${d}`).join("\n")}`);
-    for (const d of dirs) {
-      if (existsSync(d)) {
-        rmSync(d, { recursive: true, force: true });
-        purged.push(d);
-      }
-    }
-  }
+  const purged = purge && !serviceOnly ? purgePublisherData(log) : [];
   return { ok: true, manager, label, removed, purged, kept_data: !purge && !serviceOnly ? dataDirs() : [], ...(warning && { warning }) };
 }
 
@@ -1140,7 +1175,7 @@ export async function applyUpdate({ log = () => {}, env = process.env, requestId
     }
 
     rmSync(join(layout.prefix, "app.prev"), { recursive: true, force: true });
-    const now = updates.buildInfo({ root: layout.app + sep });
+    const now = updates.buildInfo({ root: layout.app });
     updates.patchState({
       last_update: { at: Date.now(), from: current.commit, from_version: updates.displayVersion(current), to: now.commit ?? check.latest, version: now.version, display: updates.displayVersion(now), commits: check.commits, notes: check.notes },
       last_failure: null,

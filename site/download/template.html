@@ -133,30 +133,30 @@
           <td>Node.js runtime {{NODE_VERSION}} (official)<span class="sub-zh" lang="zh-CN">Node.js 运行时 {{NODE_VERSION}}（官方原版）</span></td>
           <td data-label="Size · 多大">{{NODE_SIZE_EN}}<span class="sub-zh" lang="zh-CN">{{NODE_SIZE_ZH}}</span></td>
           <td data-label="Source · 从哪来">{{NODE_SOURCE_EN}}<span class="sub-zh" lang="zh-CN">{{NODE_SOURCE_ZH}}</span></td>
-          <td data-label="Location · 放在哪"><code>~/.versekit/node</code></td>
+          <td data-label="Location · 放在哪"><code>~/.hifabu/node</code></td>
         </tr>
         <tr>
           <td>Hifabu app {{VERSION}}<span class="sub-zh" lang="zh-CN">Hifabu 程序 {{VERSION}}</span></td>
           <td data-label="Size · 多大">{{APP_SIZE_EN}}<span class="sub-zh" lang="zh-CN">{{APP_SIZE_ZH}}</span></td>
           <td data-label="Source · 从哪来">{{APP_SOURCE_HOST}}</td>
-          <td data-label="Location · 放在哪"><code>~/.versekit/app</code></td>
+          <td data-label="Location · 放在哪"><code>~/.hifabu/app</code></td>
         </tr>
         <tr>
           <td>Bilibili uploader <code>biliup</code> {{BILIUP_VERSION}} <span class="opt">on demand</span><span class="sub-zh" lang="zh-CN">B 站上传组件 biliup（用到才装）</span></td>
           <td data-label="Size · 多大">{{BILIUP_SIZE_EN}}<span class="sub-zh" lang="zh-CN">{{BILIUP_SIZE_ZH}}</span></td>
           <td data-label="Source · 从哪来">{{BILIUP_SOURCE_EN}}<span class="sub-zh" lang="zh-CN">{{BILIUP_SOURCE_ZH}}</span></td>
-          <td data-label="Location · 放在哪"><code>~/.versekit/bin</code></td>
+          <td data-label="Location · 放在哪"><code>~/.hifabu/bin</code></td>
         </tr>
         <tr>
           <td>Feishu component <code>lark-cli</code> {{LARK_VERSION}} <span class="opt">on demand</span><span class="sub-zh" lang="zh-CN">飞书组件 lark-cli（用到才装）</span></td>
           <td data-label="Size · 多大">{{LARK_SIZE_EN}}<span class="sub-zh" lang="zh-CN">{{LARK_SIZE_ZH}}</span></td>
           <td data-label="Source · 从哪来">{{LARK_SOURCE_EN}}<span class="sub-zh" lang="zh-CN">{{LARK_SOURCE_ZH}}</span></td>
-          <td data-label="Location · 放在哪"><code>~/.versekit/bin</code></td>
+          <td data-label="Location · 放在哪"><code>~/.hifabu/bin</code></td>
         </tr>
       </tbody>
     </table>
   </div>
-  <p class="zh" lang="zh-CN">核心安装只装私有 Node 和 Hifabu 程序；不用 B 站和飞书的话，电脑上不会出现 biliup 和 lark-cli。目录名 <code>~/.versekit</code>（Windows 在用户主目录 <code>%USERPROFILE%\.versekit</code> 下）为旧名，之后会改，这次不搬动本机数据目录。</p>
+  <p class="zh" lang="zh-CN">核心安装只装私有 Node 和 Hifabu 程序；不用 B 站和飞书的话，电脑上不会出现 biliup 和 lark-cli。全新安装使用 <code>~/.hifabu</code>（Windows 为 <code>%USERPROFILE%\.hifabu</code>）。已有安装继续使用原来的目录。</p>
 </section>
 
 <section id="background-service">
@@ -168,8 +168,8 @@
     <li>Publishes <strong>only the posts you have confirmed</strong> when their scheduled time arrives.</li>
     <li>Checks every 6 hours for a new official release and updates while idle (you can turn auto-update off on the System page).</li>
   </ul>
-  <p>Service logs are written inside <code>~/.local/state/versekit/</code> (legacy folder name, will be renamed later). Beyond this single service, Hifabu does not change system settings, does not install browser extensions, and never asks for your administrator password.</p>
-  <p class="zh" lang="zh-CN">后台只常驻 <strong>1 个</strong>用户服务 <code>com.hifabu.daemon</code>（macOS 为 LaunchAgent，Windows 为当前用户的任务计划程序任务），登录自动启动、崩溃自动拉起，负责：在本机 127.0.0.1 提供控制台；每 5 分钟取一次新作品；到点发布你确认过的作品；每 6 小时检查一次正式版本并在空闲时自动更新（可在系统页关掉）。日志放在 <code>~/.local/state/versekit/</code>（旧名，之后会改）。除此之外，不改系统设置，不装浏览器插件，不要管理员密码。</p>
+  <p>Service logs are written inside <code>~/.local/state/hifabu/</code> on fresh installations. Beyond this single service, Hifabu does not change system settings, does not install browser extensions, and never asks for your administrator password.</p>
+  <p class="zh" lang="zh-CN">后台只常驻 <strong>1 个</strong>用户服务 <code>com.hifabu.daemon</code>（macOS 为 LaunchAgent，Windows 为当前用户的任务计划程序任务），登录自动启动、崩溃自动拉起，负责：在本机 127.0.0.1 提供控制台；每 5 分钟取一次新作品；到点发布你确认过的作品；每 6 小时检查一次正式版本并在空闲时自动更新（可在系统页关掉）。日志放在 <code>~/.local/state/hifabu/</code>（全新安装）。除此之外，不改系统设置，不装浏览器插件，不要管理员密码。</p>
 </section>
 
 <section id="release">
@@ -206,15 +206,15 @@
 
 <section id="uninstall">
   <h2>How to uninstall</h2>
-  <p>After installation, you can check status on the publishing computer's <strong>System</strong> page. To uninstall, open Terminal on that computer and run <code>hifabu service uninstall --human</code>. This removes the background service and app files and keeps your platform logins, videos, and schedule. Add <code>--purge</code> to remove your local data too.</p>
-  <p>If you want to remove local files manually, Hifabu stores files in these folders (legacy folder names, will be renamed later):</p>
+  <p>After installation, you can check status on the publishing computer's <strong>System</strong> page. To uninstall, open Terminal on that computer and run <code>hifabu service uninstall --human</code>. This removes the background service and app files and keeps your platform logins, videos, and schedule. Add <code>--purge</code> to remove local publishing data too. This preserves the maker queue and login.</p>
+  <p>Hifabu stores files in these folders on fresh installations. Existing installations keep their original directories.</p>
   <ul>
-    <li>Program &amp; private runtime: <code>~/.versekit</code></li>
-    <li>Config &amp; credentials: <code>~/.config/versekit</code></li>
-    <li>Database, browser logins &amp; logs: <code>~/.local/state/versekit</code></li>
+    <li>Program &amp; private runtime: <code>~/.hifabu</code></li>
+    <li>Config &amp; credentials: <code>~/.config/hifabu</code></li>
+    <li>Database, browser logins &amp; logs: <code>~/.local/state/hifabu</code></li>
   </ul>
   <p>Uninstalling also signs this device out of Hifabu if it can connect. If the uninstaller says the device is still listed, you can remove it from <a href="../account">My Hifabu</a>.</p>
-  <p class="zh" lang="zh-CN">装好后在发布机的「系统」页查看状态。要卸载，在这台电脑的终端运行 <code>hifabu service uninstall --human</code>。默认保留平台登录、作品和排期，加 <code>--purge</code> 可一起删除本机数据。手动清理可删除上面三个目录（旧名，之后会改）。卸载时会尝试注销这台设备，若提示设备还在列表里，可以到<a href="../account">「我的 Hifabu」</a>移除。</p>
+  <p class="zh" lang="zh-CN">装好后在发布机的「系统」页查看状态。要卸载，在这台电脑的终端运行 <code>hifabu service uninstall --human</code>。默认保留平台登录、作品和排期，加 <code>--purge</code> 可一起删除本机发布机数据，并保留制作机队列和登录。卸载时会尝试注销这台设备，若提示设备还在列表里，可以到<a href="../account">「我的 Hifabu」</a>移除。</p>
 </section>
 
 <section id="versions">

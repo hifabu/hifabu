@@ -52,7 +52,7 @@ test("ACC-win-04 / ACC-win-09 Windows PowerShell 5.1 installs, upgrades and roll
   const cliDir = join(app, "packages", "cli", "src");
   const installedCli = () => join(cliDir, existsSync(join(cliDir, "hifabu.mjs")) ? "hifabu.mjs" : "vk.mjs");
   const launcher = join(prefix, "bin", "hifabu.cmd");
-  const db = join(home, ".local", "state", "versekit", "vk.db");
+  const db = join(home, ".local", "state", "hifabu", "hifabu.db");
   const queryTask = async (name) => {
     try {
       await exec("schtasks.exe", ["/Query", "/TN", name], { windowsHide: true });
@@ -213,8 +213,12 @@ test("ACC-win-04 / ACC-win-09 Windows PowerShell 5.1 installs, upgrades and roll
     assert.equal((await entries()).length, 1);
     const group = await command("group", "add", "Windows 升级验证");
     assert.ok(group.id);
-    const build = () => JSON.parse(readFileSync(join(prefix, "app", ".versekit-build.json"), "utf8"));
-    for (const directory of [dirname(db), join(home, ".config", "versekit"), join(home, ".config", "versekit", "credentials"),
+    const build = () => {
+      const current = readFileSync(join(app, ".hifabu-build.json"), "utf8");
+      assert.equal(current, readFileSync(join(app, ".versekit-build.json"), "utf8"));
+      return JSON.parse(current);
+    };
+    for (const directory of [dirname(db), join(home, ".config", "hifabu"), join(home, ".config", "hifabu", "credentials"),
       join(dirname(db), "browser")]) {
       mkdirSync(directory, { recursive: true });
       writeFileSync(join(directory, "keep.txt"), directory);
@@ -285,7 +289,7 @@ test("ACC-win-04 / ACC-win-09 Windows PowerShell 5.1 installs, upgrades and roll
     assert.equal(featureChecks.stdout, "");
     assert.equal((await entries()).length, 1);
     assert.ok(existsSync(db));
-    for (const directory of [dirname(db), join(home, ".config", "versekit"), join(home, ".config", "versekit", "credentials"),
+    for (const directory of [dirname(db), join(home, ".config", "hifabu"), join(home, ".config", "hifabu", "credentials"),
       join(dirname(db), "browser")]) {
       assert.equal(readFileSync(join(directory, "keep.txt"), "utf8"), directory);
     }

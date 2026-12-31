@@ -6,7 +6,7 @@
 //   在账号自己的 Chrome profile 里打开 B站登录页，让人用 B站 App 扫码；页面把登录后的 cookie
 //   读出来，写成 biliup 能直接使用的 cookies 文件。发布/探测仍然只用 `biliup -u <cookies> …`。
 //
-// 凭证只落本机：文件写到 ~/.config/versekit/credentials/，目录 0700、文件 0600，不上传。
+// 凭证只落本机：文件写到 core 选定的 credentials 目录，目录 0700、文件 0600，不上传。
 
 import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";

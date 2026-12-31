@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { homedir } from "node:os";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -65,10 +66,12 @@ test("ACC-brand-05 new values, including empty values, take precedence without w
   assert.equal(stderr, "");
 });
 
-test("ACC-brand-05 defaults retain the existing configuration and state directories", () => {
-  const { data, stderr } = inspect({});
-  assert.equal(data.paths.config, join(homedir(), ".config", "versekit"));
-  assert.equal(data.paths.state, join(homedir(), ".local", "state", "versekit"));
+test("ACC-brand-12 on a fresh home with default configuration and service label", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "hifabu-env-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const { data, stderr } = inspect({ HOME: home, USERPROFILE: home });
+  assert.equal(data.paths.config, join(home, ".config", "hifabu"));
+  assert.equal(data.paths.state, join(home, ".local", "state", "hifabu"));
   assert.equal(data.label, "com.hifabu.daemon");
   assert.match(data.plist, /<key>Label<\/key><string>com\.hifabu\.daemon<\/string>/);
   assert.equal(stderr, "");

@@ -178,7 +178,7 @@ test("ACC-acct-iso-03：logoutAccount 关掉浏览器、只删这个账号自己
   const pidB = markerOf("acc_lo_b").pid;
   writeFileSync(join(d.accountProfile("acc_lo_a"), "Cookies"), "a-cookie");
   writeFileSync(join(d.accountProfile("acc_lo_b"), "Cookies"), "b-cookie");
-  const credDir = join(HOME, ".local", "state", "versekit", "credentials");
+  const credDir = join(HOME, ".local", "state", "hifabu", "credentials");
   mkdirSync(credDir, { recursive: true });
   writeFileSync(join(credDir, "bili.json"), "{}");
   await ta.close();

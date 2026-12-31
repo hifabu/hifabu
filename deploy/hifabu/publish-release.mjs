@@ -10,6 +10,9 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { gzipSync } from "node:zlib";
+// The SSH receiver also runs this source from stdin on a host without the repository.
+const receiving = process.argv[1] === "-" && process.argv[2] === "--receive-release";
+const pathDefaults = receiving ? null : await import("../../packages/core/src/home-paths.mjs");
 
 const publicUrl = "https://hifabu.com/download/";
 const publicDirectory = "/var/www/hifabu/download";
@@ -156,6 +159,11 @@ function appArchive({ version, commit }) {
     chunks.push(tarHeader(`hifabu-app-${version}/${path}`, mode === "100755" ? 0o755 : 0o644, size));
     chunks.push(blobs.subarray(offset, offset + size), Buffer.alloc((512 - size % 512) % 512));
     offset += size + 1;
+  }
+  const build = Buffer.from(json({ commit, version, release: version }));
+  for (const path of pathDefaults.buildPaths(".")) {
+    chunks.push(tarHeader(`hifabu-app-${version}/${basename(path)}`, 0o644, build.length));
+    chunks.push(build, Buffer.alloc((512 - build.length % 512) % 512));
   }
   const clientId = process.env.HIFABU_YOUTUBE_CLIENT_ID;
   const clientSecret = process.env.HIFABU_YOUTUBE_CLIENT_SECRET;
@@ -305,8 +313,12 @@ function stageDependencies(root, input, secondBiliup, online) {
   return manifests;
 }
 
+const installerPathsMarker = "@HIFABU_INSTALL_PATHS@";
+export const renderInstallerPaths = (source) =>
+  source.replace(installerPathsMarker, () => JSON.stringify(pathDefaults.installerPathDefaults()));
+
 function renderInstaller(path, manifest) {
-  const template = localFile(path).toString();
+  const template = renderInstallerPaths(localFile(path).toString());
   const [before, after, extra] = template.split(manifestMarker);
   if (after === undefined || extra !== undefined || !template.startsWith("#!")) {
     fail("release_installer", `安装模板必须以 shebang 开头，只含一个 ${manifestMarker}。`);
@@ -332,10 +344,11 @@ export function renderWindowsInstaller(installer, manifest) {
     fail("release_installer", "PowerShell 安装脚本须使用 UTF-8 或带 BOM 的 UTF-16。");
   }
   if (!source.trim()) fail("release_installer", "请提供非空的 PowerShell 安装脚本。");
-  const [before, after, extra] = source.split(manifestMarker);
+  const withPaths = renderInstallerPaths(source);
+  const [before, after, extra] = withPaths.split(manifestMarker);
   if (extra !== undefined) fail("release_installer", `PowerShell 模板只可含一个 ${manifestMarker}。`);
-  if (after === undefined && installer.every((byte) => byte < 0x80)) return installer;
-  const script = after === undefined ? source : before + json(manifest).trimEnd() + after;
+  if (after === undefined && withPaths === source && installer.every((byte) => byte < 0x80)) return installer;
+  const script = after === undefined ? withPaths : before + json(manifest).trimEnd() + after;
   // Windows PowerShell 5.1 can decode both HTTP and local files using legacy code pages.
   // Encode the UTF-8 source (including release notes) in an ASCII-only entry point.
   const payload = Buffer.from(script, "utf8").toString("base64").match(/.{1,76}/g).join("\n");
@@ -809,7 +822,7 @@ async function main() {
 }
 
 try {
-  if (process.argv[1] === "-" && process.argv[2] === "--receive-release") receiveRelease(JSON.parse(process.argv[3]));
+  if (receiving) receiveRelease(JSON.parse(process.argv[3]));
   else if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();
 } catch (error) {
   console.error(`[${error.code ?? "release_failed"}] 发版失败：${error.message}`);

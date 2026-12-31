@@ -1,10 +1,9 @@
 import { execFile } from "node:child_process";
 import { constants, accessSync, readFileSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, rename, rm, unlink, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { basename, delimiter, dirname, extname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { basename, delimiter, extname, join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { APP_ROOT, programPaths } from "./home-paths.mjs";
 import { readEnv } from "./env.mjs";
 import { downloadReleaseFile, ReleaseIntegrityError } from "./update.mjs";
 
@@ -15,12 +14,10 @@ const components = new Map([
 ]);
 const MAX_BYTES = 64 * 1024 ** 2;
 const VERSION = /^v?\d+\.\d+\.\d+$/;
-const app = fileURLToPath(new URL("../../..", import.meta.url));
 const installedVersions = new Map();
 
 const failure = (code, message) => Object.assign(new Error(message), { code });
-const prefix = () => resolve(readEnv("HIFABU_PREFIX") || (basename(app) === "app" ? dirname(app) : join(homedir(), ".versekit")));
-const binDir = () => join(prefix(), "bin");
+const binDir = () => programPaths().bin;
 
 function componentOf(name) {
   const component = components.get(name);
@@ -73,7 +70,7 @@ function approvedUrl(raw, local = false) {
 }
 
 function readManifest() {
-  const path = readEnv("HIFABU_RELEASE_MANIFEST") || join(app, "release-manifest.json");
+  const path = readEnv("HIFABU_RELEASE_MANIFEST") || join(APP_ROOT, "release-manifest.json");
   try {
     const manifest = JSON.parse(readFileSync(path, "utf8"));
     if (manifest?.schema !== "hifabu.release/1" || !Object.keys(manifest.components ?? {}).length) throw new Error("invalid manifest");

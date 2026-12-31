@@ -178,7 +178,7 @@ test("ACC-win-02 real Windows task lifecycle, Chrome shutdown and verified Power
   const app = join(prefix, "app");
   const privateNode = join(prefix, "node", "node.exe");
   const cli = join(app, "packages", "cli", "src", "hifabu.mjs");
-  const state = join(home, ".local", "state", "versekit");
+  const state = join(home, ".local", "state", "hifabu");
   const marker = join(home, "installer-ran.txt");
   const cdpLog = join(home, "chrome-cdp.log");
   const browserPidFile = join(home, "chrome-pid.txt");
@@ -318,15 +318,15 @@ if ($broken -eq $source) { exit 13 }
     assert.equal((await entries()).length, 0);
     assert.equal(await userPath(), oldUserPath);
     await until(() => !existsSync(prefix), "private Windows Node and program files were not deleted", 20000);
-    assert.ok(existsSync(join(state, "vk.db")));
-    t.diagnostic(`/today returned 200 on port ${port}; stop closed Chrome and daemon PID ${started.pid}; update rolled back and then installed ${version}; uninstall removed the task, PATH entry and program files and kept vk.db`);
+    assert.ok(existsSync(join(state, "hifabu.db")));
+    t.diagnostic(`/today returned 200 on port ${port}; stop closed Chrome and daemon PID ${started.pid}; update rolled back and then installed ${version}; uninstall removed the task, PATH entry and program files and kept hifabu.db`);
   } catch (err) {
     if (err.stdout) t.diagnostic(err.stdout);
     if (err.stderr) t.diagnostic(err.stderr);
     const task = scheduler("/Query", "/V", "/FO", "LIST");
     if (task.status === 0) t.diagnostic(task.stdout);
     if (existsSync(prefix)) t.diagnostic(`Installation files: ${readdirSync(prefix).join(", ")}`);
-    const log = join(state, "vk.log");
+    const log = join(state, "hifabu.log");
     if (existsSync(log)) t.diagnostic(readFileSync(log, "utf8").slice(-8000));
     throw err;
   } finally {

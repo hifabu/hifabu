@@ -1031,7 +1031,7 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
     const publisherEnv = { ...env, HIFABU_HOME: executorHome, HIFABU_RELAY_START_DELAY_MS: "300000" };
     const runPublisher = (...args) => exec(process.execPath, [full, ...args], { env: publisherEnv, timeout: 20_000 });
     await runPublisher("init");
-    const credentials = join(executorHome, ".config", "versekit", "credentials");
+    const credentials = join(executorHome, ".config", "hifabu", "credentials");
     mkdirSync(credentials, { recursive: true, mode: 0o700 });
     writeFileSync(join(credentials, "hifabu-machine.json"), JSON.stringify({ ...executor, checkedAt: Date.now(), origin }), { mode: 0o600 });
     const makerMachine = await callCloud(origin, "device.refresh", {}, bearer(saved.refreshToken));
@@ -1086,7 +1086,7 @@ test("ACC-maker-01/02/04/05: offline CLI parity, queued retry and credential rev
   await decide(fullLink.url);
   const fullDevice = await callCloud(origin, "device.link.poll", {}, bearer(fullLink.pollToken));
   await runFull("init");
-  const configDir = join(home, ".config", "versekit");
+  const configDir = join(home, ".config", "hifabu");
   const configFile = join(configDir, "config.json");
   const config = JSON.parse(readFileSync(configFile, "utf8"));
   const group = "离线测试组";

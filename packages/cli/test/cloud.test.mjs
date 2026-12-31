@@ -186,7 +186,7 @@ test("CLI 等待本地 IPC 就绪，慢 HTTP 响应也不会触发重复启动",
 test("ACC-cloud-03 / 07: CLI 和本机 HTTP 共用接入状态，自动保存传片连接并在断网时保留登录", {
   skip: process.platform === "win32" && "uses a POSIX shell executable as the browser opener",
 }, async (t) => {
-  const home = mkdtempSync(join(tmpdir(), "vk-cl-"));
+  const home = mkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "vk-cl-"));
   let cloud;
   let google;
   let daemon;
@@ -233,7 +233,7 @@ test("ACC-cloud-03 / 07: CLI 和本机 HTTP 共用接入状态，自动保存传
     return res.json();
   };
   const status = () => request("/api/cloud/status");
-  const socketPath = join(home, ".local", "state", "versekit", "vk.sock");
+  const socketPath = join(home, ".local", "state", "hifabu", "hifabu.sock");
   async function startDaemon() {
     daemon = spawn(process.execPath, [vk, "serve", "--offline", "--port", String(port)], { env, stdio: "ignore" });
     daemonExit = once(daemon, "exit");
@@ -269,7 +269,7 @@ test("ACC-cloud-03 / 07: CLI 和本机 HTTP 共用接入状态，自动保存传
   assert.equal(data.loggedIn, true);
   assert.ok(completed.stderr.includes(pending.code));
   assert.deepEqual(JSON.parse((await cli(["cloud", "status"])).stdout), await status());
-  const credentialFile = join(home, ".config", "versekit", "credentials", "hifabu-machine.json");
+  const credentialFile = join(home, ".config", "hifabu", "credentials", "hifabu-machine.json");
   const saved = JSON.parse(readFileSync(credentialFile, "utf8"));
   assert.equal(statSync(credentialFile).mode & 0o777, 0o600);
   assert.ok(saved.machineToken && saved.refreshToken);
@@ -409,7 +409,7 @@ test("ACC-cloud-08: 关掉固定令牌后，制作机队列与发布机后台拉
     const linked = await callCloud(origin, "device.link.poll", {}, { Authorization: `Bearer ${challenge.pollToken}` });
     assert.equal(linked.state, "linked");
     await cli(name, "init");
-    const configDir = join(home, name, ".config", "versekit");
+    const configDir = join(home, name, ".config", "hifabu");
     const configFile = join(configDir, "config.json");
     const config = JSON.parse(readFileSync(configFile, "utf8"));
     // 首轮仍由 serve 的启动延迟触发，下一轮须排在测试超时之后，避免与手动拉取撞轮。

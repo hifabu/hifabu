@@ -1,3 +1,4 @@
+import { renderInstallerPaths } from "../../../deploy/hifabu/publish-release.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -201,6 +202,7 @@ test("ACC-release-01 同一临时 tag 的离线预览可复现，解包后 CLI�
   const names = execFileSync("tar", ["-tzf", app], { encoding: "utf8" }).trimEnd().split("\n");
   const expected = f.git("ls-files", "--", "bin/**", "packages/*/src/**", "packages/*/package.json", "packages/web/public/**",
     "package.json", "scripts/demo-seed.mjs", "LICENSE", "THIRD_PARTY_NOTICES.md").trimEnd().split("\n");
+  expected.push(".hifabu-build.json", ".versekit-build.json");
   assert.deepEqual(names.map((name) => name.slice(`hifabu-app-${version}/`.length)).sort(), expected.sort());
   const extract = join(f.root, "unpacked");
   mkdirSync(extract);
@@ -327,6 +329,10 @@ test("ACC-ytapp-01 发版预览只在应用包内生成 YouTube 凭证文件", {
     const archive = join(output, version, archiveFile);
     const list = execFileSync("tar", ["-tzf", archive], { encoding: "utf8" }).trimEnd().split("\n");
     assert.equal(list.includes(builtinEntry), hasBuiltin);
+    const stamps = [".hifabu-build.json", ".versekit-build.json"].map((name) =>
+      execFileSync("tar", ["-xOzf", archive, `hifabu-app-${version}/${name}`], { encoding: "utf8" }));
+    assert.equal(stamps[0], stamps[1]);
+    assert.equal(JSON.parse(stamps[0]).version, version);
     assert.ok(!(stdout + result.stderr).includes(credentials.clientSecret));
     for (const file of ["manifest.json", "install.sh", "CHANGELOG.md", "SHA256SUMS"]) {
       assert.ok(!readFileSync(join(output, version, file), "utf8").includes(credentials.clientSecret), file);
@@ -380,7 +386,7 @@ test("ACC-release-02 发布脚本将完整锁定清单嵌入实际安装模板",
   assert.deepEqual(entry, readFileSync(join(repository, "install.ps1")));
   const [, payload] = /\$payload = @'\r?\n([\s\S]+?)\r?\n'@/.exec(installer.toString("ascii"));
   const source = Buffer.from(payload, "base64").toString("utf8");
-  assert.equal(source, readFileSync(templates.get(f.windowsInstaller), "utf8")
+  assert.equal(source, renderInstallerPaths(readFileSync(templates.get(f.windowsInstaller), "utf8"))
     .replace("@HIFABU_RELEASE_MANIFEST@", () => JSON.stringify(manifest, null, 2)));
   assert.equal(manifest.notes, notes);
   assert.ok(readFileSync(join(output, version, "SHA256SUMS"), "utf8")

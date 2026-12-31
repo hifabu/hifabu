@@ -303,7 +303,7 @@ test("ACC-firstframe-04/07: real direct inbox receives the same validated varian
   const client = await loopback(t, dir);
   const { accountId } = read(client.credentialPath);
   const deviceId = "01ARZ3NDEKTSV4RRFFQ69G5FAX";
-  const stateDir = join(dir, ".local", "state", "versekit");
+  const stateDir = join(dir, ".local", "state", "hifabu");
   mkdirSync(stateDir, { recursive: true });
   const inbox = createPublisherInbox({ stateDir, identity: () => ({ accountId, deviceId, refreshAt: Infinity }),
     snapshot: () => ({ device: { id: deviceId, name: "测试发布机" }, reportedAt: Date.now(), groups: [{ name: group, accounts }] }),

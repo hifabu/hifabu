@@ -46,7 +46,7 @@ test("ACC-win-01: Windows serves /today and runs doctor with native executables"
     closed = once(serve, "close");
     serve.stderr.setEncoding("utf8");
     serve.stderr.on("data", (chunk) => { log += chunk; });
-    const readyPath = join(home, ".local", "state", "versekit", "daemon.json");
+    const readyPath = join(home, ".local", "state", "hifabu", "daemon.json");
     let port;
     const deadline = Date.now() + 20_000;
     while (!port && Date.now() < deadline && serve.exitCode === null) {

@@ -9,6 +9,7 @@ import { atomicWrite, atomicWriteSync, readStateFileSync } from "./atomic-file.m
 // The HTTP layer is deliberately thin: route → validate args → call a handler → audit. Anything
 // that looks like business logic belongs in handlers.mjs, not here.
 
+import { daemonReadyPath, programPaths } from "./home-paths.mjs";
 import { readEnv } from "./env.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
@@ -785,10 +786,6 @@ export function daemonSocketAddress(socketPath = paths().socket) {
   return `\\\\.\\pipe\\hifabu-${suffix}`;
 }
 
-function readyFile(socketPath) {
-  return basename(socketPath) === "vk.sock" ? join(dirname(socketPath), "daemon.json") : `${socketPath}.json`;
-}
-
 function readDaemonFile(file) {
   try {
     return JSON.parse(readStateFileSync(file));
@@ -819,7 +816,7 @@ function hasPid(pid) {
 }
 
 export function readDaemonReady(socketPath = paths().socket) {
-  const info = readDaemonFile(readyFile(socketPath));
+  const info = readDaemonFile(daemonReadyPath(socketPath));
   return info?.socket === socketPath && hasPid(info.pid) ? info : null;
 }
 
@@ -874,7 +871,7 @@ async function claimDaemon(socketPath) {
     if ((starter && starter !== process.pid) || await probeDaemonSocket(socketPath) !== "absent") {
       throw new Error("守护进程已经在启动或运行");
     }
-    removeDaemonFile(readyFile(socketPath));
+    removeDaemonFile(daemonReadyPath(socketPath));
     if (existsSync(socketPath)) {
       if (!lstatSync(socketPath).isSocket()) throw new Error(`守护进程的 socket 路径被其他文件占用：${socketPath}`);
       removeDaemonFile(socketPath);
@@ -1056,8 +1053,8 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
     handlers = offlineHandlers(handlers);
   }
   const startedAt = Date.now();
-  const app = fileURLToPath(new URL("../../../", import.meta.url));
-  const prefix = readEnv("HIFABU_PREFIX") || (basename(app) === "app" ? dirname(app.replace(/[\\/]$/, "")) : null);
+  const layout = programPaths();
+  const prefix = layout.installed || readEnv("HIFABU_PREFIX") ? layout.prefix : null;
   if (runQueue) migrateInternationalSubmissions();
   const stats = runQueue && statsAccess ? createStatsPusher({ access: statsAccess, log, canReadPosts: () => !runner.collecting }) : null;
   const runner = createRunner({
@@ -1098,7 +1095,7 @@ async function runDaemon({ handlers = {}, log = () => {}, port = 8787, host = "1
     server.closeAllConnections?.();
     return new Promise((resolve) => server.close(() => resolve()));
   }));
-  const infoFile = readyFile(socketPath);
+  const infoFile = daemonReadyPath(socketPath);
   let boundPort;
   try {
     await listen(httpServer, { host, port });

@@ -260,3 +260,38 @@ test("ACC-v2-sys-12 渲染后：没装适配器 / 还有可接的", () => {
 });
 
 after(() => {});
+
+test("ACC-brand-12 系统页有无账号组都显示目录冲突提示", async () => {
+  const html = readFileSync(new URL("../../web/public/system.html", import.meta.url), "utf8");
+  const source = html.match(/function versionRow\(\) \{[\s\S]*?\n  \}/)?.[0];
+  assert.ok(source);
+  const load = html.match(/async function loadSections\(group\) \{[\s\S]*?\n  \}/)?.[0];
+  assert.ok(load);
+  const render = new Function("ui", "VK", `
+    const loadComponents = async () => {};
+    const loadFeishu = async () => {};
+    const autoCheckUpdate = () => {};
+    const pubRow = (label, message) => message;
+    const waitingForPublisherUpdate = () => false;
+    const updateAvailable = () => false;
+    const updateBusy = () => false;
+    const latestCheckError = () => false;
+    const releaseCheck = () => false;
+    const checkInVersionRow = () => false;
+    const notesBody = () => null;
+    const esc = String;
+    const versionOf = (update) => update.version;
+    ${source}
+    ${load}
+    return async (group) => {
+      await loadSections(group);
+      return versionRow();
+    };
+  `);
+  for (const group of [null, { id: "g1" }]) {
+    const update = { version: "0.4.46" };
+    const withUpdate = (data) => render({}, { request: async (url) => url === "/api/update" ? data : null })(group);
+    assert.match(await withUpdate({ ...update, homePathConflict: true }), /新旧目录里都有发布机数据。.*继续使用旧目录/);
+    assert.doesNotMatch(await withUpdate(update), /新旧目录/);
+  }
+});

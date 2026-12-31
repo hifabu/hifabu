@@ -2523,9 +2523,22 @@ function deletionTitleWindow(platform, row) {
   return { from: (submittedAt ?? row.published_at) - DELETION_TITLE_GRACE_MS, to: row.published_at + DELETION_TITLE_GRACE_MS };
 }
 
+function deletionTitleCoverage(accountId, scan) {
+  const key = `collect.deletion_title_coverage:${accountId}`;
+  const rounds = readMeta(key) ?? [];
+  const covers = (outer, inner) => outer.from <= inner.from && outer.to >= inner.to;
+  if (!scan || rounds.some((round) => covers(round, scan))) return rounds;
+  // A recent shallow round cannot replace older evidence from a wider round.
+  const updated = [...rounds.filter((round) => !covers(scan, round)), scan];
+  putMeta(key, updated);
+  return updated;
+}
+
 /** Title links use a wider rule. For a deletion, both directions must be unique in the submission window. */
-function resolveDeletionTitles(conn, accountId, platform) {
+function resolveDeletionTitles(conn, accountId, platform, scan = null) {
   if (!TITLE_MATCH_PLATFORMS.includes(copyPlatformOf(platform)) || !postStorageReady(conn)) return false;
+  const coverage = deletionTitleCoverage(accountId, scan);
+  if (!coverage.length) return false;
   const hasPending = conn.prepare(
     `SELECT 1 FROM publish_deletion_push d JOIN publish p ON p.id = d.publish_id
       WHERE p.account_id = :account AND p.state IN ('published','published_limited')
@@ -2553,18 +2566,19 @@ function resolveDeletionTitles(conn, accountId, platform) {
     if (!window) continue;
     const title = titleMatchKey(platform, row, resolvePublishCopy(row.id));
     if (!title) continue;
-    const pending = row.deleted && row.resolved_id == null;
+    const covered = coverage.filter(({ from, to }) => from <= window.from && to >= window.to);
+    const pending = row.deleted && row.resolved_id == null && covered.length > 0;
     if (pending) {
       from = Math.min(from, window.from);
       to = Math.max(to, window.to);
     }
     if (!draftsByTitle.has(title)) draftsByTitle.set(title, []);
-    draftsByTitle.get(title).push({ id: row.id, ...window, pending, candidates: [] });
+    draftsByTitle.get(title).push({ id: row.id, ...window, pending, covered, candidates: [] });
   }
   if (from > to) return false;
 
   const posts = conn.prepare(
-    `SELECT post.external_id AS externalId, post.title, post.published_at AS publishedAt,
+    `SELECT post.external_id AS externalId, post.title, post.published_at AS publishedAt, post.last_seen_at AS lastSeenAt,
             CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$') END AS matchKey
        FROM post LEFT JOIN meta m ON m.key = ? || post.id
       WHERE post.account_id = ? AND post.published_at BETWEEN ? AND ?`,
@@ -2574,7 +2588,7 @@ function resolveDeletionTitles(conn, accountId, platform) {
     const title = post.matchKey ?? titleMatchKey(platform, post);
     for (const draft of draftsByTitle.get(title) ?? []) {
       if (post.publishedAt < draft.from || post.publishedAt > draft.to) continue;
-      draft.candidates.push(post.externalId);
+      draft.candidates.push(post);
       owners.set(post.externalId, (owners.get(post.externalId) ?? 0) + 1);
     }
   }
@@ -2582,9 +2596,10 @@ function resolveDeletionTitles(conn, accountId, platform) {
   const save = conn.prepare("UPDATE publish_deletion_push SET external_id = ? WHERE publish_id = ? AND external_id IS NULL");
   let saved = false;
   for (const drafts of draftsByTitle.values()) {
-    for (const { id, pending, candidates } of drafts) {
-      const [externalId] = candidates;
-      if (pending && candidates.length === 1 && owners.get(externalId) === 1 && !known.has(externalId)) {
+    for (const { id, pending, covered, candidates } of drafts) {
+      if (!pending || candidates.length !== 1) continue;
+      const [{ externalId, lastSeenAt }] = candidates;
+      if (owners.get(externalId) === 1 && !known.has(externalId) && covered.some(({ to }) => to === lastSeenAt)) {
         save.run(externalId, id);
         saved = true;
       }
@@ -2660,8 +2675,12 @@ export function recordListPage(accountId, posts, { capturedAt = Date.now(), comp
       if (post.last_seen_at === capturedAt) rememberListTitleKey(conn, account.platform, item, post);
       return [item];
     });
-    // Intermediate pages are saved promptly. Decide uniqueness with all observed pages at the end of the round.
-    const resolved = markCollected && resolveDeletionTitles(conn, accountId, account.platform);
+    const completeRound = complete === true && !INCOMPLETE_LIST_STOPS.has(stopReason);
+    const hasOldest = Number.isSafeInteger(oldestSeenAt) && oldestSeenAt >= 0 && oldestSeenAt <= capturedAt;
+    // The collection timestamp also advances for capped runs. Only a completed list establishes coverage.
+    const coverageFrom = stopReason == null ? 0 : stopReason === "since" && hasOldest ? oldestSeenAt : null;
+    const resolved = markCollected && completeRound && coverageFrom != null &&
+      resolveDeletionTitles(conn, accountId, account.platform, { from: coverageFrom, to: capturedAt });
     const visible = candidates.flatMap((item) =>
       resolved && deleted.get({ account: accountId, external: item.externalId }).deleted ? [] : [{ item, publishIds: matches(item) }]);
     const postsByPublish = new Map();
@@ -2691,9 +2710,7 @@ export function recordListPage(accountId, posts, { capturedAt = Date.now(), comp
     if (markCollected) bumpCollection(conn, accountId, collectedAt, true);
     const completeKey = `collect.list_complete:${accountId}`;
     const previous = conn.prepare("SELECT value FROM meta WHERE key = ?").get(completeKey);
-    if (complete === true && !INCOMPLETE_LIST_STOPS.has(stopReason)
-        && Number.isSafeInteger(oldestSeenAt) && oldestSeenAt >= 0 && oldestSeenAt <= capturedAt
-        && (!previous || Number(previous.value) < capturedAt)) {
+    if (completeRound && hasOldest && (!previous || Number(previous.value) < capturedAt)) {
       conn.prepare(
         `UPDATE post AS p SET missing_rounds = missing_rounds + 1,
                          gone_at = CASE WHEN missing_rounds = 1 THEN ? ELSE NULL END

@@ -103,7 +103,8 @@
 .more-menu summary.more{list-style:none;width:32px;height:32px;min-width:32px;min-height:32px;border-radius:7px;color:var(--ink2);font-size:18px;line-height:1;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;user-select:none}
 .more-menu summary.more::-webkit-details-marker{display:none}
 .more-menu summary.more:hover,.more-menu[open] summary.more{background:var(--hover);color:var(--ink)}
-.more-pop{position:absolute;right:0;top:calc(100% + 4px);min-width:136px;background:var(--paper);border:1px solid var(--ctl);border-radius:9px;padding:4px;z-index:10;display:grid;gap:2px;box-shadow:0 4px 12px rgba(0,0,0,.08)}
+.more-pop{position:absolute;right:0;top:calc(100% + 4px);background:var(--paper);border:1px solid var(--ctl);border-radius:9px;padding:4px;z-index:10;display:grid;gap:2px;box-shadow:0 4px 12px rgba(0,0,0,.08)}
+.more-pop:not(.delete-menu){min-width:136px}
 .more-item{border:0;background:none;border-radius:6px;min-height:36px;padding:0 10px;text-align:left;font-size:13px;color:var(--ink);white-space:nowrap;display:flex;align-items:center}
 .more-item:hover{background:var(--hover)}
 
@@ -164,8 +165,6 @@ details.hist[open] summary::before{transform:rotate(90deg)}
 .solo-delete>.more-menu{position:absolute;top:8px;right:12px}
 .solo-delete .sh{padding-right:42px}
 .solo-delete .more-pop{left:auto;right:0}
-[data-delete-slot]:empty{display:none}
-.delete-menu-note{display:block;padding:6px 8px;max-width:min(260px,70vw);white-space:normal;overflow-wrap:anywhere;font-size:13px;color:var(--ink2)}
 </style>
 </head>
 <body data-page="works">
@@ -231,8 +230,9 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     blocked, blockerHtml, isCopyBlocker, loginAdvisory, loginAccountId, pendingLoginHtml, reconfirmReason,
     nowBlocked, nowBlockHtml, sendingNow, isEditable, editableOf, skippedRow, canceledRow, duplicateNotes, duplicateHint, pausedOf,
     canDrop, forcedPrivate, needsAttention, dropMessage, openPublished, publishedLinkLabel, studioLabel, studioHome, studioVideo, markPublic,
-    detHtml, reloginText, reloginLink, planAt, needsTime, seenOf, approveTogether, chooseTime,
+    detHtml, reloginText, reloginLink, planAt, needsTime, seenOf, approveTogether, chooseTime, fitDeleteMenus,
   } = panel;
+  fitDeleteMenus(document.getElementById("main"));
 
   const PUBLISHED = new Set(["published", "published_limited"]);
   const hasEdit = (p) => PUBLISHED.has(p.state) && Boolean(p.pendingEdit);
@@ -548,7 +548,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     if (!clean.length && !deletePath) return "";
     const check = deletePath ? ` data-delete-menu="${esc(deletePath)}" data-delete-label="${esc(deleteLabel)}"${clean.length ? "" : " data-delete-empty"}` : "";
     return `<details class="more-menu"><summary${check} class="more" aria-label="${esc(label)}">⋯</summary>` +
-      `<div class="more-pop">${clean.join("")}${deletePath ? '<div data-delete-slot aria-live="polite"></div>' : ""}</div></details>`;
+      `<div class="more-pop${deletePath ? " delete-menu" : ""}">${clean.join("")}${deletePath ? '<div data-delete-slot aria-live="polite"></div>' : ""}</div></details>`;
   }
 
   const deletionChecks = new WeakMap();

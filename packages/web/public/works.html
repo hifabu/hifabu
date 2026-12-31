@@ -43,7 +43,9 @@
 .wrow .cv{width:96px;height:54px;border-radius:8px;object-fit:cover;background:#e3e3df;flex:none}
 .wrow .grow{flex:1;min-width:0}
 .wrow .t{font-weight:600;font-size:14px;line-height:1.4;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.wrow .faint{font-size:12px;color:var(--ink2);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.work-dates{display:flex;flex-wrap:wrap;gap:0 10px;margin-top:2px;font-size:12px;overflow-wrap:anywhere}
+.work-dates .faint{color:var(--ink2)}
+.work-dates .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 .wrow .pfs{display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap;flex:none}
 .wrow .pf{width:22px;height:22px;border-radius:6px;position:relative}
 .wrow .pf::before{width:14px;height:14px}
@@ -203,8 +205,6 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
 .delete-dialog .acts{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
 .delete-dialog .btn{min-height:44px}
 .delete-dialog [data-delete-confirm],.more-item[data-delete-path]{color:var(--bad)}
-[data-delete-slot]:empty{display:none}
-.delete-menu-note{display:block;padding:6px 8px;max-width:min(260px,70vw);white-space:normal;overflow-wrap:anywhere;font-size:13px;color:var(--ink2)}
 </style>
 </head>
 <body data-page="works">
@@ -273,8 +273,9 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
   const {
     esc, cover, ORDER, pfBadge, pfName, when,
     canDrop, forcedPrivate, resultUnconfirmed, needsAttention, reviewText, draftText, timeSet, timePopup,
-    PER_ITEM, batchOf, hardBlockers, loginAdvisory, needsTime, suggestedConfirmAt, seenOf, reviewMessage,
+    PER_ITEM, batchOf, hardBlockers, loginAdvisory, needsTime, suggestedConfirmAt, seenOf, reviewMessage, fitDeleteMenus,
   } = window.VKPanel({ editing: new Set(), ver: new Map() });
+  fitDeleteMenus(document.getElementById("list"));
 
   const PUBLISHED = new Set(["published", "published_limited"]);
   const SCHEDULED = new Set(["queued", "auto_running", "draft_running"]);
@@ -308,6 +309,35 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
 
   const isPublished = (p) => PUBLISHED.has(p.state) && !(forcedPrivate(p) && p.ackedAt == null);
   const isCovered = (p, xs) => Boolean(p.coveredBy) || (canDrop(p) && xs.some(isPublished));
+
+  function publishDateHtml(ps, now) {
+    const active = ps.filter((p) => p.state !== "skipped" && p.state !== "canceled" && !p.coveredBy);
+    const sent = active.filter((p) => PUBLISHED.has(p.state));
+    const remaining = active.filter((p) => !PUBLISHED.has(p.state));
+    if (remaining.length) {
+      const times = remaining.map((p) => {
+        const set = timeSet(p);
+        const at = set && p.originalAt != null && p.originalAt <= now ? p.originalAt : p.scheduledAt;
+        return { at, set };
+      }).filter(({ at }) => at != null).sort((a, b) => a.at - b.at);
+      if (!times.length) return "";
+      const first = times[0];
+      const time = when(first.at).text;
+      const sentCount = new Set(sent.map((p) => p.platform)).size;
+      const plan = !first.set ? `建议 ${time} 发布`
+        : first.at <= now ? `原定 ${time}`
+        : `计划 ${time} ${times.some(({ at }) => at !== first.at) ? "起发布" : "发布"}`;
+      return `<span class="publish-date">${sentCount ? `已发 ${sentCount} 个 · 其余` : ""}${esc(plan)}</span>`;
+    }
+    const recorded = sent.filter((p) => p.publishedAt != null).sort((a, b) => a.publishedAt - b.publishedAt);
+    if (!recorded.length) return "";
+    const first = recorded[0].publishedAt;
+    const text = `发布于 ${when(first).text}`;
+    const minute = (at) => Math.floor(at / 60e3);
+    if (minute(recorded.at(-1).publishedAt) === minute(first)) return `<span class="publish-date">${esc(text)}</span>`;
+    const details = recorded.map((p) => `${pfName(p.platform)} ${when(p.publishedAt).text}`).join("、");
+    return `<span class="publish-date" title="${esc(details)}" aria-hidden="true">${esc(text)}</span><span class="sr">${esc(text)}，${esc(details)}</span>`;
+  }
 
   /** 一句还差什么：都发完的不写、不带颜色。 */
   function stateText(w) {
@@ -778,16 +808,20 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
       const c = k === "all" ? state.works.length : state.works.filter((w) => keyOf(w) === k).length;
       return `<button type="button" data-f="${k}" aria-pressed="${k === state.filter}">${name}${c && k !== "all" ? " " + c : ""}</button>`;
     }).join("");
+    const now = Date.now();
     document.getElementById("list").innerHTML = rows.length
       ? `<div class="panel works-list">${rows.map((w) => {
           const [cls, txt] = stateText(w);
           const uploaded = w.createdAt != null ? `上传于 ${when(w.createdAt).text}` : "";
+          const published = publishDateHtml(w.platformList ?? [], now);
+          const dates = published || uploaded
+            ? `<div class="work-dates">${published}${uploaded ? `<div class="faint">${esc(uploaded)}</div>` : ""}</div>` : "";
           const badges = chips(w);
           return `<div class="work-line"><label class="work-check"><input type="checkbox" data-select-work="${esc(w.id)}" aria-label="选择 ${esc(w.title)}" data-no-dirty${state.selectedWorks.has(w.id) ? " checked" : ""}${batch ? " disabled" : ""}></label>` +
             `<a class="wrow" href="/work?id=${encodeURIComponent(w.id)}">${cover(w.coverVersionId, 96, 54)}` +
-            `<div class="grow"><div class="t">${esc(w.title)}</div>${uploaded ? `<div class="faint">${esc(uploaded)}</div>` : ""}</div>` +
+            `<div class="grow"><div class="t">${esc(w.title)}</div>${dates}</div>` +
             `${badges ? `<div class="pfs">${badges}</div>` : ""}${sayHtml(cls, txt)}</a>` +
-            `<details class="work-more"><summary data-delete-menu="/api/works/${encodeURIComponent(w.id)}/delete" data-delete-label="删除作品" data-delete-empty class="btn" aria-label="${esc(w.title)}的更多操作">⋯</summary><div><div data-delete-slot aria-live="polite"></div></div></details></div>`;
+            `<details class="work-more"><summary data-delete-menu="/api/works/${encodeURIComponent(w.id)}/delete" data-delete-label="删除作品" data-delete-empty class="btn" aria-label="${esc(w.title)}的更多操作">⋯</summary><div class="delete-menu"><div data-delete-slot aria-live="polite"></div></div></details></div>`;
         }).join("")}</div>`
       : `<div class="panel empty">${
           !state.works.length ? "这个账号组里还没有作品。新作品送到后会出现在这里。"

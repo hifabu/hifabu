@@ -160,6 +160,31 @@ window.VKPanel = function createPanel(state) {
   const timeSet = (p) => !(p.timeSource === "system" && ["pending_confirm", "skipped"].includes(p.state));
   const planAt = (p) => (timeSet(p) ? p.scheduledAt ?? null : null);
 
+  function fitDeleteMenu(slot) {
+    const popup = slot.parentElement;
+    if (!popup.parentElement.open) return;
+    popup.style.translate = "";
+    const box = popup.getBoundingClientRect();
+    const { clientWidth, clientHeight } = document.documentElement;
+    const left = Math.max(8, Math.min(box.left, clientWidth - box.width - 8));
+    const above = popup.previousElementSibling.getBoundingClientRect().top - box.height - 4;
+    const top = box.bottom <= clientHeight - 8 ? box.top
+      : above >= 8 ? above : Math.max(8, clientHeight - box.height - 8);
+    popup.style.translate = `${left - box.left}px ${top - box.top}px`;
+  }
+
+  function fitDeleteMenus(root) {
+    const slot = "[data-delete-slot]";
+    new MutationObserver((records) => {
+      for (const { target } of records) {
+        if (target.matches?.(slot)) fitDeleteMenu(target);
+      }
+    }).observe(root, { childList: true, subtree: true });
+    window.addEventListener("resize", () => {
+      for (const item of root.querySelectorAll(`details[open] ${slot}`)) fitDeleteMenu(item);
+    });
+  }
+
   /**
    * 选时间的小窗：日历改时间和确认前选时间共用（ACC-cal-edit-05、ACC-user-time-02）。
    * onSubmit 收到钟面原样（夏令时里不存在的钟点由发布机判断），或没动过的预填时刻 at。
@@ -2050,6 +2075,6 @@ window.VKPanel = function createPanel(state) {
     blocked, blockerHtml, isCopyBlocker, hardBlockers, loginAdvisory, loginAccountId, pendingLoginHtml, reconfirmReason,
     nowBlocked, nowBlockHtml, sendingNow, isEditable, editableOf, withdraw, skipButton, skippedRow, canceledRow, duplicateNotes, duplicateHint,
     canDrop, forcedPrivate, needsAttention, dropMessage, openPublished, publishedLinkLabel, studioLabel, studioHome, studioVideo, markPublic, coverRatioNote, coverRow, detHtml,
-    reloginText, reloginLink, settleWorkButton, settleWork,
+    reloginText, reloginLink, settleWorkButton, settleWork, fitDeleteMenus,
   };
 };

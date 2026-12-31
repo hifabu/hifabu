@@ -67,6 +67,20 @@ async function openWorkPage(work, commands = {}) {
   return { main, click, edClick, edInput, toasts, change: (target) => pageEvents.change({ target }) };
 }
 
+test("ACC-works-menu-01 作品和可删除平台稿的更多菜单使用同一说明面板", async () => {
+  const { main } = await openWorkPage({ id: "w", title: "带菜单的作品", cuts: [{
+    id: "cut", publishes: [
+      { id: "draft", platform: "bilibili", state: "pending_confirm" },
+      { id: "sent", platform: "douyin", state: "published" },
+    ],
+  }] });
+  const menu = (label) => main.innerHTML.match(new RegExp(`<summary[^>]*aria-label="${label}"[^>]*>⋯</summary>(.*?)</details>`))?.[1];
+  for (const label of ["作品更多操作", "更多：B站"]) {
+    assert.match(menu(label) ?? "", /^<div class="more-pop delete-menu">.*<div data-delete-slot aria-live="polite"><\/div>/);
+  }
+  assert.match(menu("更多：抖音") ?? "", /^<div class="more-pop">/);
+});
+
 test("ACC-layout-19 TikTok 定时发布显示时间，到点才提示马上上传", async () => {
   const now = Date.now();
   const { main } = await openWorkPage({ id: "w", title: "TikTok 作品", createdAt: now, cuts: [{

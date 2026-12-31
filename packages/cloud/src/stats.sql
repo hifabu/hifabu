@@ -81,3 +81,13 @@ CREATE TABLE stat_usage (
   records INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX stat_usage_device ON stat_usage(device_id, kind, at);
+
+-- Additive tables
+-- User deletions outlive the retention window for collected data.
+CREATE TABLE IF NOT EXISTS stat_deletion (
+  user_id TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  external_id TEXT NOT NULL,
+  deleted_at INTEGER NOT NULL CHECK (deleted_at >= 0),
+  PRIMARY KEY (user_id, platform, external_id)
+) STRICT;

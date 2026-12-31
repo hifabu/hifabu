@@ -1661,7 +1661,7 @@ export const CLOUD_COMMANDS = [
     summary: "发布机上传账号作品数据",
     permission: "machine",
     roles: ["executor"],
-    args: { accounts: "array?", posts: "array?", details: "array?", comments: "array?" },
+    args: { accounts: "array?", posts: "array?", details: "array?", comments: "array?", deletions: "array?" },
     http: { method: "POST", path: "/api/stats/push" },
     cli: { usage: "vk-cloud stats push（从 stdin 读取 JSON）", bodyFromStdin: true },
   },

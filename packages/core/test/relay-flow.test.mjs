@@ -167,7 +167,7 @@ test("ACC-outdated-04 发布机显示被挡期数，同一批只通知一次，�
 test("ACC-deliver-04 制作机读到入库摘要与来取时间，同一待确认事件供今天和飞书复用", async () => {
   as(PUBLISHER);
   const work = store.listWorks()[0];
-  const expected = `新到 1 期：${work.title}，2 条等你确认`;
+  const expected = `新到 1 期：${work.title}，2 条等待确认`;
   assert.deepEqual(publisher.today({}).arrivals, [{ workId: work.id, count: 2, message: expected }]);
   const cards = [];
   const channel = { channel: "feishu", async send({ card }) {

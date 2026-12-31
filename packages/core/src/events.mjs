@@ -122,7 +122,7 @@ export const XHS_VERIFICATION_MESSAGE = "小红书要你扫码验证：在发布
 export const XHS_VERIFICATION_TIMEOUT = "小红书要扫码验证，等了 10 分钟没有完成";
 
 export const EVENT_TYPES = Object.keys(EVENTS);
-export const relayArrivalMessage = (title, count) => `新到 1 期：${title}，${count} 条等你确认`;
+export const relayArrivalMessage = (title, count) => `新到 1 期：${title}，${count} 条等待确认`;
 
 export const isKnownEvent = (type) => type in EVENTS;
 

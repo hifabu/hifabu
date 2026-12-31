@@ -118,6 +118,7 @@ export function createStatsApi({ store, stats, isDeleting }) {
   const handlers = {
     "stats.push"(machine, args) {
       const batch = checkBatch(args, (details) => { throw new StatsError("stats_record_invalid", 400, details); });
+      // Every record, including a deletion, counts toward the existing batch size limit.
       // A batch that can never fit in a day is a size error, so the publisher splits it.
       const size = Object.values(batch).reduce((sum, entries) => sum + entries.length, 0);
       if (size > limits.push.recordsPerDay) throw tooLarge();

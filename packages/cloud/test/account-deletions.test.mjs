@@ -116,6 +116,9 @@ for (const mode of ["absent", "connection refused", "timeout", "5xx", "409", "co
       details: [{ ...record, retention: { s1: 1 } }],
       comments: [{ ...record, comments: [{ text: "示例评论" }] }],
     }, publisher);
+    await cmd("stats.push", {
+      deletions: [{ platform: "bilibili", externalId: "已删作品", deletedAt: now }],
+    }, publisher);
     await cmd("samples.push", {
       id: "sample-1", platform: "bilibili", capturedAt: now,
       responses: [{ request: { method: "GET", host: "api.bilibili.com", path: "/fixture" }, response: { data: { views: 12 } } }],
@@ -167,7 +170,7 @@ for (const mode of ["absent", "connection refused", "timeout", "5xx", "409", "co
     }
     const before = counts();
     for (const table of ["user", "identity", "session", "device", "relay_grant", "device_inbox", "sample",
-      "stat_account", "stat_post", "stat_detail", "stat_comment", "stat_version", "stat_usage"]) {
+      "stat_account", "stat_post", "stat_detail", "stat_comment", "stat_deletion", "stat_version", "stat_usage"]) {
       assert.ok(before[table] > 0, table);
     }
     const args = { accountId, confirmEmail: creator.user.email };

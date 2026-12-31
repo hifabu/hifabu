@@ -4,7 +4,7 @@ import { reservePrivateFile, transaction } from "./control-store.mjs";
 
 // Stats live apart from the control database so bulk writes never hold the lock that login and
 // device.refresh wait on (docs/design/ACCOUNT-DATA-2026-12-05.md §5.4).
-const schema = readFileSync(new URL("./stats.sql", import.meta.url), "utf8");
+const [schema, additiveTables] = readFileSync(new URL("./stats.sql", import.meta.url), "utf8").split(/^-- Additive tables$/m);
 export const statsApplicationId = 0x48495354; // HIST
 const schemaVersion = 1;
 const hourMs = 3_600_000;
@@ -69,17 +69,27 @@ export function openStatsStore(filename, { clock = Date.now, onCleanupError = ()
         if (!db.prepare("PRAGMA table_info(stat_account)").all().some(({ name }) => name === "collect_issue")) {
           db.exec("ALTER TABLE stat_account ADD COLUMN collect_issue TEXT");
         }
-        return;
+      } else {
+        const hasObjects = db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get();
+        if (id !== 0 || version !== 0 || hasObjects) throw new Error("文件不是受支持的 Hifabu 数据库。");
+        db.exec(`${schema}\nPRAGMA application_id = ${statsApplicationId}; PRAGMA user_version = ${schemaVersion};`);
       }
-      const hasObjects = db.prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 1").get();
-      if (id !== 0 || version !== 0 || hasObjects) throw new Error("文件不是受支持的 Hifabu 数据库。");
-      db.exec(`${schema}\nPRAGMA application_id = ${statsApplicationId}; PRAGMA user_version = ${schemaVersion};`);
+      db.exec(additiveTables);
     });
     db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
 
+    const postTables = ["stat_post", "stat_detail", "stat_comment"];
+    const postKey = "user_id = ? AND platform = ? AND external_id = ?";
+    const findDeletion = db.prepare(`SELECT 1 FROM stat_deletion WHERE ${postKey}`);
+    const saveDeletion = db.prepare(`
+      INSERT INTO stat_deletion (user_id, platform, external_id, deleted_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT (user_id, platform, external_id) DO NOTHING
+    `);
+    const deletePostData = postTables.map((table) => db.prepare(`DELETE FROM ${table} WHERE ${postKey}`));
+
     // One upsert per sub-record kind. A newer or equal `at` applies; an identical replay writes nothing.
     function subRecord(table, columns, build) {
-      const find = db.prepare(`SELECT * FROM ${table} WHERE user_id = ? AND platform = ? AND external_id = ?`);
+      const find = db.prepare(`SELECT * FROM ${table} WHERE ${postKey}`);
       const all = [...columns, "at", "device_id"];
       const save = db.prepare(`
         INSERT INTO ${table} (user_id, platform, external_id, ${all.join(", ")})
@@ -88,6 +98,7 @@ export function openStatsStore(filename, { clock = Date.now, onCleanupError = ()
       `);
       return ({ userId, deviceId }, next) => {
         const key = [userId, next.platform, next.externalId];
+        if (findDeletion.get(...key)) return { result: "accepted", changed: false };
         const old = find.get(...key);
         if (old && next.at < old.at) return { result: "stale", changed: false };
         const row = build(next, old);
@@ -144,6 +155,8 @@ export function openStatsStore(filename, { clock = Date.now, onCleanupError = ()
     const findPosts = db.prepare(`
       SELECT * FROM stat_post p
       WHERE user_id = $userId AND coalesce(published_at, at) >= $since
+        AND NOT EXISTS (SELECT 1 FROM stat_deletion d
+          WHERE d.user_id = p.user_id AND d.platform = p.platform AND d.external_id = p.external_id)
         AND ($workKeys IS NULL OR work_key IN (SELECT value FROM json_each($workKeys)))
         AND ($group IS NULL OR account_key IN
           (SELECT account_key FROM stat_account WHERE user_id = $userId AND group_name = $group))
@@ -153,7 +166,7 @@ export function openStatsStore(filename, { clock = Date.now, onCleanupError = ()
     const findDetail = db.prepare("SELECT * FROM stat_detail WHERE user_id = ? AND platform = ? AND external_id = ?");
     const findComment = db.prepare("SELECT * FROM stat_comment WHERE user_id = ? AND platform = ? AND external_id = ? AND at >= ?");
 
-    const userTables = ["stat_account", "stat_post", "stat_detail", "stat_comment", "stat_version", "stat_login", "stat_usage"];
+    const userTables = ["stat_account", ...postTables, "stat_deletion", "stat_version", "stat_login", "stat_usage"];
 
     const expiredPost = (alias) => `coalesce(${alias}.published_at, ${alias}.at) < $cutoff`;
     // Detail and comment rows follow their post; rows that never had one age by their own `at`.
@@ -253,6 +266,18 @@ export function openStatsStore(filename, { clock = Date.now, onCleanupError = ()
             if (clearIssue.run(userId, key, owner ?? null).changes) changed = true;
           }
           const results = {};
+          // Apply deletions first so they also suppress records in this batch.
+          // Any active publisher for the user may report them, regardless of collectFor.
+          if (batch.deletions) {
+            results.deletions = batch.deletions.map(({ platform, externalId, deletedAt }) => {
+              const key = [userId, platform, externalId];
+              if (saveDeletion.run(...key, deletedAt).changes) changed = true;
+              for (const drop of deletePostData) {
+                if (drop.run(...key).changes) changed = true;
+              }
+              return "accepted";
+            });
+          }
           if (batch.accounts) {
             results.accounts = batch.accounts.map((next) => {
               const old = findAccount.get(userId, next.accountKey);

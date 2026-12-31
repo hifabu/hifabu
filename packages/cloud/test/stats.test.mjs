@@ -156,6 +156,7 @@ test("ACC-data-06: bounded gzip body and field whitelist", { skip: posixKeyFile 
   const before = (await s.query(maker)).version;
   const comment = { platform: "bilibili", externalId: "BV1", at, comments: [{ text: "好看", likes: 2, at }] };
   const detail = { platform: "bilibili", externalId: "BV1", at };
+  const deletion = { platform: "bilibili", externalId: "BV1", deletedAt: at };
   for (const [kind, record, field] of [
     ["posts", post(at, { metrics: { play: 1, coin: 2 } }), "metrics.coin"],
     ["posts", post(at, { metrics: { play: "1" } }), "metrics.play"],
@@ -170,14 +171,22 @@ test("ACC-data-06: bounded gzip body and field whitelist", { skip: posixKeyFile 
     ["comments", { ...comment, comments: Array(21).fill({ text: "好" }) }, "comments"],
     ["comments", { ...comment, comments: [{ text: "长".repeat(501) }] }, "comments[0].text"],
     ["comments", { ...comment, comments: [{ text: "好", author: "someone" }] }, "comments[0].author"],
+    ["deletions", { ...deletion, userId: "someone" }, "userId"],
+    ["deletions", { ...deletion, accountKey: main }, "accountKey"],
+    ["deletions", { ...deletion, gone: true }, "gone"],
+    ["deletions", { ...deletion, deletedAt: -1 }, "deletedAt"],
+    ["deletions", { ...deletion, deletedAt: null }, "deletedAt"],
+    ["deletions", { ...deletion, externalId: "" }, "externalId"],
+    ["deletions", { ...deletion, platform: "a/b" }, "platform"],
   ]) {
-    const valid = kind === "posts" ? post(at, { externalId: "BV-new" }) : null;
+    const valid = kind === "posts" ? post(at, { externalId: "BV-new" }) : kind === "deletions" ? deletion : null;
     const response = await s.send("stats.push", JSON.stringify({ [kind]: valid ? [valid, record] : [record] }), publisher.headers);
     assert.equal(response.status, 400, field);
     const data = await response.json();
     assert.deepEqual([data.error_code, data.record, data.field], ["stats_record_invalid", { kind, index: valid ? 1 : 0 }, field]);
   }
   assert.equal((await s.query(maker)).version, before, "a rejected request writes nothing");
+  assert.equal(s.count("stat_deletion", alice.user.id), 0);
   await s.push(publisher, { comments: [{ ...comment, comments: Array(20).fill({ text: "长".repeat(500) }) }] });
   for (const args of [{ days: 401 }, { days: 0 }, { include: ["all"] }, { cursor: "???" }, { workKeys: [1] }]) {
     await assert.rejects(s.query(maker, args), { status: 400, code: "stats_request_invalid" });
@@ -266,6 +275,124 @@ test("ACC-data-06: collectFor picks the earliest online publisher and reassigns 
   assert.deepEqual(await collectFor(second, {}), [main, side].sort(), "a signed-out publisher is removed at once");
 });
 
+test("ACC-delete-18: any active publisher can delete its user's post and invalidate the maker's cached query", { skip: posixKeyFile }, async (t) => {
+  const s = await service(t);
+  const alice = s.signIn("alice");
+  const bob = s.signIn("bob");
+  const publisher = s.add(alice, "采集机", "executor");
+  const second = s.add(alice, "另一台发布机", "executor");
+  const maker = s.add(alice, "制作机", "maker");
+  const bobPublisher = s.add(bob, "隔壁发布机", "executor");
+  const bobMaker = s.add(bob, "隔壁制作机", "maker");
+  const at = s.now();
+  const key = { platform: "bilibili", externalId: "BV1" };
+  const otherPlatform = { platform: "youtube", accountKey: keyOf("youtube"), title: "另一平台的作品" };
+  const accountBatch = { accounts: [account(main, { groupName: "示例" })] };
+  const delivery = { scope: "project", workKey: "p1/ep1" };
+  const records = (at) => ({
+    posts: [post(at, { title: "原作品", delivery })],
+    details: [{ ...key, at, retention: { s1: 0.9 } }],
+    comments: [{ ...key, at, comments: [{ text: "示例评论" }] }],
+  });
+  await s.push(publisher, { ...accountBatch, ...records(at) });
+  assert.deepEqual((await s.push(second, accountBatch)).collectFor, []);
+  await s.push(publisher, { posts: [post(at, otherPlatform)] });
+  await s.push(bobPublisher, { ...accountBatch, ...records(at) });
+  const args = { group: "示例", workKeys: [delivery.workKey], include: ["detail", "comments"] };
+  const before = await s.query(maker, args);
+  const bobBefore = await s.query(bobMaker, args);
+  assert.equal(before.posts[0].title, "原作品");
+  assert.deepEqual(await s.query(maker, { ...args, ifVersion: before.version }), { notModified: true });
+
+  const deletion = { ...key, deletedAt: at + 1 };
+  const deletions = { deletions: [deletion] };
+  await assert.rejects(s.push(maker, deletions), { status: 403, code: "device_role_required" });
+  const removed = await s.cli(["stats", "push"], second, deletions);
+  assert.deepEqual(removed, { version: before.version + 1, results: { deletions: ["accepted"] }, collectFor: [] });
+  assert.deepEqual(await s.query(maker, { ...args, ifVersion: before.version }), {
+    version: removed.version, posts: [], accounts: before.accounts, cursor: null,
+  });
+  assert.deepEqual(await s.query(bobMaker, args), bobBefore);
+  assert.deepEqual((await s.query(maker)).posts.map(({ title }) => title), [otherPlatform.title]);
+
+  assert.deepEqual(await s.push(second, deletions), removed);
+  assert.deepEqual(await s.push(second, { deletions: [{ ...deletion, deletedAt: at }] }), removed);
+  assert.deepEqual(s.stats.prepare("SELECT * FROM stat_deletion").all().map((row) => ({ ...row })), [{
+    user_id: alice.user.id, platform: key.platform, external_id: key.externalId, deleted_at: deletion.deletedAt,
+  }]);
+  const replay = await s.push(publisher, records(at + 2));
+  assert.deepEqual(replay.results, { posts: ["accepted"], details: ["accepted"], comments: ["accepted"] });
+  assert.equal(replay.version, removed.version);
+  assert.deepEqual(await s.query(maker, { ...args, ifVersion: removed.version }), { notModified: true });
+  assert.equal(s.count("stat_post", alice.user.id), 1, "only the work on the other platform remains");
+  assert.equal(s.count("stat_detail", alice.user.id), 0);
+  assert.equal(s.count("stat_comment", alice.user.id), 0);
+  await s.command("device.revoke.self", {}, second.headers);
+  await assert.rejects(s.push(second, deletions), { status: 401, code: "device_inactive" });
+});
+
+test("ACC-delete-18: deletion wins before collection, within a batch, and after expiry cleanup", { skip: posixKeyFile }, async (t) => {
+  const s = await service(t);
+  const user = s.signIn("demo");
+  const publisher = s.add(user, "发布机", "executor");
+  const maker = s.add(user, "制作机", "maker");
+  const at = s.now();
+  const key = (externalId) => ({ platform: "bilibili", externalId });
+  const deletion = (externalId) => ({ ...key(externalId), deletedAt: at });
+  const records = (externalId) => ({
+    posts: [post(s.now(), { externalId })],
+    details: [{ ...key(externalId), at: s.now(), retention: { s1: 0.9 } }],
+    comments: [{ ...key(externalId), at: s.now(), comments: [{ text: "示例评论" }] }],
+  });
+  const first = await s.push(publisher, { deletions: [deletion("first")] });
+  assert.deepEqual(first.results, { deletions: ["accepted"] });
+  assert.equal(first.version, 1);
+  const accepted = { posts: ["accepted"], details: ["accepted"], comments: ["accepted"] };
+  const replay = await s.push(publisher, records("first"));
+  assert.deepEqual(replay.results, accepted);
+  assert.equal(replay.version, first.version);
+  const mixed = await s.push(publisher, { ...records("mixed"), deletions: [deletion("mixed"), deletion("mixed")] });
+  assert.deepEqual(mixed.results, { ...accepted, deletions: ["accepted", "accepted"] });
+  assert.equal(mixed.version, first.version + 1);
+
+  await s.push(publisher, records("expires"));
+  assert.deepEqual((await s.query(maker)).posts.map(({ externalId }) => externalId), ["expires"]);
+  s.advance(401 * day);
+  await s.restart();
+  assert.equal(s.count("stat_deletion", user.user.id), 2);
+  for (const table of ["stat_post", "stat_detail", "stat_comment"]) assert.equal(s.count(table, user.user.id), 0);
+  const afterCleanup = await s.query(maker, { days: 400 });
+  assert.deepEqual(afterCleanup.posts, []);
+  for (const id of ["first", "mixed"]) {
+    const late = await s.push(publisher, records(id));
+    assert.deepEqual(late.results, accepted);
+    assert.equal(late.version, afterCleanup.version);
+  }
+  assert.deepEqual((await s.query(maker)).posts, []);
+  for (const table of ["stat_post", "stat_detail", "stat_comment"]) assert.equal(s.count(table, user.user.id), 0);
+});
+
+test("ACC-delete-18: opening the old stats schema preserves records and adds deletion support", { skip: posixKeyFile }, async (t) => {
+  const s = await service(t);
+  const user = s.signIn("demo");
+  const publisher = s.add(user, "发布机", "executor");
+  const maker = s.add(user, "制作机", "maker");
+  const at = s.now();
+  await s.push(publisher, { accounts: [account(main)], posts: [post(at, { gone: true })] });
+  const before = await s.query(maker);
+  assert.equal(before.posts[0].gone, true, "a platform disappearance is still ordinary stats data");
+  s.stats.exec("DROP TABLE stat_deletion");
+  const oldObjects = () => s.stats.prepare("SELECT * FROM sqlite_schema WHERE tbl_name != 'stat_deletion' ORDER BY name").all();
+  const oldSchema = oldObjects();
+  await s.restart();
+  assert.deepEqual(oldObjects(), oldSchema);
+  assert.deepEqual(await s.query(maker), before);
+  assert.equal(s.count("stat_deletion", user.user.id), 0);
+  const answer = await s.push(publisher, { deletions: [{ platform: "bilibili", externalId: "BV1", deletedAt: at }] });
+  assert.deepEqual(answer.results, { deletions: ["accepted"] });
+  assert.deepEqual((await s.query(maker)).posts, []);
+});
+
 test("ACC-data-06: per-device rate limits", { skip: posixKeyFile }, async (t) => {
   const s = await service(t);
   const alice = s.signIn("alice");
@@ -289,11 +416,17 @@ test("ACC-data-06: per-device rate limits", { skip: posixKeyFile }, async (t) =>
   const posts = (n) => ({ posts: Array.from({ length: n }, (_, i) => post(s.now(), { externalId: `v${i}` })) });
   const gzip = { ...other.headers, "Content-Encoding": "gzip" };
   const bulk = (n) => s.send("stats.push", gzipSync(JSON.stringify(posts(n))), gzip);
+  const mixed = (n) => s.send("stats.push", gzipSync(JSON.stringify({
+    ...posts(n), deletions: [{ platform: "bilibili", externalId: "v0", deletedAt: s.now() }],
+  })), gzip);
   assert.equal((await bulk(20_001)).status, 413);
+  assert.equal((await mixed(20_000)).status, 413);
   assert.equal((await bulk(12_000)).status, 200);
   const limited = await bulk(8_001);
   assert.equal(limited.status, 429);
   assert.equal((await limited.json()).retryAfter, 86_400);
+  assert.equal((await mixed(8_000)).status, 429);
+  assert.equal(s.count("stat_deletion", alice.user.id), 0);
   assert.equal((await bulk(8_000)).status, 200);
   s.advance(day);
   assert.equal((await bulk(1)).status, 200);
@@ -375,6 +508,9 @@ test("ACC-data-06: stats requests during account deletion get 409", { skip: posi
     { Origin: origin, Cookie: `${sessionCookieName}=${owner.token}` });
   await entered;
   await assert.rejects(s.push(publisher, {}), { status: 409, code: "account_delete_in_progress" });
+  await assert.rejects(s.push(publisher, {
+    deletions: [{ platform: "bilibili", externalId: "BV1", deletedAt: s.now() }],
+  }), { status: 409, code: "account_delete_in_progress" });
   await assert.rejects(s.query(maker), { status: 409, code: "account_delete_in_progress" });
   release();
   assert.deepEqual(await deletion, { deleted: true });

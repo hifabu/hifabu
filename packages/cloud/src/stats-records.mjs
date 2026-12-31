@@ -108,6 +108,7 @@ const records = {
     platform, externalId, at: time,
     comments: list(shape({ text: text(500), likes: count, at: time }, ["text"]), maxComments),
   }, ["platform", "externalId", "at", "comments"]),
+  deletions: shape({ platform, externalId, deletedAt: time }, ["platform", "externalId", "deletedAt"]),
 };
 
 export const recordKinds = Object.freeze(Object.keys(records));

@@ -392,7 +392,7 @@ async function collectAccountList(run, budget, adapters, { now = Date.now, rando
     }
     if (!pagesCollected && !result.complete) throw new AdapterError("unknown", "这次没有取到作品列表");
     save(result.posts, {
-      complete: !head && result.complete === true, oldestSeenAt: result.oldestSeenAt, followersTotal: result.followersTotal,
+      complete: !head && result.complete === true, since, oldestSeenAt: result.oldestSeenAt, followersTotal: result.followersTotal,
       markCollected: true, collectedAt: now(),
     });
     return { pages: pagesCollected, stopReason };

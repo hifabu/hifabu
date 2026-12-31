@@ -2581,13 +2581,14 @@ function resolveDeletionTitles(conn, accountId, platform, scan = null) {
     `SELECT post.external_id AS externalId, post.title, post.published_at AS publishedAt, post.last_seen_at AS lastSeenAt,
             CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$') END AS matchKey
        FROM post LEFT JOIN meta m ON m.key = ? || post.id
-      WHERE post.account_id = ? AND post.published_at BETWEEN ? AND ?`,
+      WHERE post.account_id = ? AND (post.published_at IS NULL OR post.published_at BETWEEN ? AND ?)`,
   ).all(LIST_TITLE_KEY, accountId, from, to);
   const owners = new Map();
   for (const post of posts) {
     const title = post.matchKey ?? titleMatchKey(platform, post);
     for (const draft of draftsByTitle.get(title) ?? []) {
-      if (post.publishedAt < draft.from || post.publishedAt > draft.to) continue;
+      // An undated post with the same title could still fall within the window.
+      if (post.publishedAt != null && (post.publishedAt < draft.from || post.publishedAt > draft.to)) continue;
       draft.candidates.push(post);
       owners.set(post.externalId, (owners.get(post.externalId) ?? 0) + 1);
     }
@@ -2598,8 +2599,8 @@ function resolveDeletionTitles(conn, accountId, platform, scan = null) {
   for (const drafts of draftsByTitle.values()) {
     for (const { id, pending, covered, candidates } of drafts) {
       if (!pending || candidates.length !== 1) continue;
-      const [{ externalId, lastSeenAt }] = candidates;
-      if (owners.get(externalId) === 1 && !known.has(externalId) && covered.some(({ to }) => to === lastSeenAt)) {
+      const [{ externalId, publishedAt, lastSeenAt }] = candidates;
+      if (publishedAt != null && owners.get(externalId) === 1 && !known.has(externalId) && covered.some(({ to }) => lastSeenAt >= to)) {
         save.run(externalId, id);
         saved = true;
       }
@@ -2640,7 +2641,7 @@ function listPublishMatches(conn, accountId, platform) {
 }
 
 /** Commit one page. All pages of a round share capturedAt, including any final empty page. */
-export function recordListPage(accountId, posts, { capturedAt = Date.now(), complete = false, oldestSeenAt = null, stopReason = null, followersTotal = null, markCollected = true, collectedAt = capturedAt } = {}) {
+export function recordListPage(accountId, posts, { capturedAt = Date.now(), complete = false, since = null, oldestSeenAt = null, stopReason = null, followersTotal = null, markCollected = true, collectedAt = capturedAt } = {}) {
   if (!Array.isArray(posts) || !Number.isSafeInteger(capturedAt) || capturedAt < 0) throw coded("invalid_list_page", "作品列表页或采集时间无效");
   if (followersTotal != null && (!Number.isSafeInteger(followersTotal) || followersTotal < 0)) {
     throw coded("invalid_followers_total", "适配器返回了无效的账号粉丝总数");
@@ -2678,7 +2679,9 @@ export function recordListPage(accountId, posts, { capturedAt = Date.now(), comp
     const completeRound = complete === true && !INCOMPLETE_LIST_STOPS.has(stopReason);
     const hasOldest = Number.isSafeInteger(oldestSeenAt) && oldestSeenAt >= 0 && oldestSeenAt <= capturedAt;
     // The collection timestamp also advances for capped runs. Only a completed list establishes coverage.
-    const coverageFrom = stopReason == null ? 0 : stopReason === "since" && hasOldest ? oldestSeenAt : null;
+    let coverageFrom = null;
+    if (stopReason == null) coverageFrom = 0;
+    else if (stopReason === "since") coverageFrom = since ?? (hasOldest ? oldestSeenAt : null);
     const resolved = markCollected && completeRound && coverageFrom != null &&
       resolveDeletionTitles(conn, accountId, account.platform, { from: coverageFrom, to: capturedAt });
     const visible = candidates.flatMap((item) =>

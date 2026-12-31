@@ -390,6 +390,7 @@ async function updateScenario(t, point, run) {
     watch(args, child, output) { children.push({ args, child, output }); },
     report,
   };
+  const stepTimes = () => steps.map(({ name, ms }) => `${ms} ms ${name}`).join(" → ");
   function reportTimeline() {
     if (!traceRoot || !existsSync(traceRoot)) return;
     const timeline = readdirSync(traceRoot)
@@ -405,7 +406,7 @@ async function updateScenario(t, point, run) {
     if (reported) return;
     reported = true;
     t.diagnostic(`当前步骤：${steps.at(-1).name}（经过 ${Math.round(performance.now() - began)} ms）`);
-    t.diagnostic(`已到达步骤：${steps.map(({ name, ms }) => `${ms} ms ${name}`).join(" → ")}`);
+    t.diagnostic(`已到达步骤：${stepTimes()}`);
     for (const { args, child, output } of children) {
       const { stdout, stderr } = output();
       t.diagnostic(`子进程 ${child.pid} ${args.join(" ")}（退出码 ${child.exitCode}，信号 ${child.signalCode}）\nstdout:\n${stdout}\nstderr:\n${stderr}`);
@@ -428,8 +429,11 @@ async function updateScenario(t, point, run) {
     if (point === "busy-cleanup") env.HFR_TRACE = join(f.root, prefix);
     const updateArgs = [appEntry(join(f.current.program, "app")), "update", "--now"];
     await run(f, env, updateArgs, trace);
-    reportTimeline();
     trace.step("清理测试进程和目录");
+    if (env.HFR_TRACE) {
+      t.diagnostic(`已到达步骤：${stepTimes()}`);
+      reportTimeline();
+    }
   } catch (err) {
     report();
     throw err;

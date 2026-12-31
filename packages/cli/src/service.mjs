@@ -1728,21 +1728,35 @@ function takeLock() {
 
 function runInstall(script, env, log) {
   const windows = process.platform === "win32";
-  const child = spawn(windows ? powershell() : "bash",
-    windows ? ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script] : [script],
-    { env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  // On Windows a descendant can retain the installer's output handles after
+  // PowerShell exits. Files let us read the output at exit without waiting for EOF.
+  const stdoutFile = script + ".stdout";
+  const stderrFile = script + ".stderr";
+  const outputs = [];
+  let child;
+  try {
+    for (const file of [stdoutFile, stderrFile]) outputs.push(openSync(file, "wx", 0o600));
+    child = spawn(windows ? powershell() : "bash",
+      windows ? ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script] : [script],
+      { env, windowsHide: true, stdio: ["ignore", ...outputs] });
+  } finally {
+    for (const fd of outputs) closeSync(fd);
+  }
   let exited = false;
   const finished = new Promise((resolve) => {
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (d) => (stdout += d));
-    child.stderr.on("data", (d) => (stderr += d));
-    child.on("error", (err) => {
+    child.once("error", (err) => {
       exited = true;
-      resolve({ code: 1, stdout, stderr: `${stderr}${err.message}` });
+      resolve({ code: 1, stdout: "", stderr: err.message });
     });
-    child.on("exit", () => { exited = true; });
-    child.on("close", (code) => {
+    child.once("exit", (code) => {
+      exited = true;
+      let stdout = "", stderr = "";
+      try {
+        stdout = readFileSync(stdoutFile, "utf8");
+        stderr = readFileSync(stderrFile, "utf8");
+      } catch (err) {
+        stderr += `\n无法读取安装脚本输出：${err.message}`;
+      }
       for (const l of `${stdout}${stderr}`.split("\n").filter(Boolean)) log(`  [${basename(script)}] ${l}`);
       resolve({ code, stdout, stderr });
     });

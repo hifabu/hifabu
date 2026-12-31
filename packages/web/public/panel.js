@@ -230,6 +230,7 @@ window.VKPanel = function createPanel(state) {
 
   /** 这一批里有没人定过时间的稿，定时发布之前要先选时间。 */
   const needsTime = (rows) => rows.some((p) => !timeSet(p));
+  const suggestedConfirmAt = (rows) => rows.reduce((at, p) => timeSet(p) ? at : Math.max(at, p.suggestedAt ?? 0), Date.now() + 60e3);
   /** 看过的核对标记；有一条没带（旧数据）就不给，由发布机按原来的规则处理。 */
   const seenOf = (rows) => (rows.length && rows.every((p) => p.seen) ? rows.map((p) => p.seen) : null);
   /** 点一次「定时发布」带上几支成片的，一起提交：看过之后任何一条变了，这几支都不确认（ACC-user-time-02）。一支的照旧按成片确认，返回 null。 */
@@ -246,7 +247,7 @@ window.VKPanel = function createPanel(state) {
     if (actionBlocked()) return;
     choosing?.close(false);
     const unset = rows.filter((p) => !timeSet(p)), fixed = rows.filter(timeSet);
-    const at = Math.max(Date.now() + 60e3, ...unset.map((p) => p.suggestedAt ?? 0));
+    const at = suggestedConfirmAt(unset);
     const names = (list) => [...new Set(list.map((p) => pfName(p.platform)))].join("、");
     const keep = fixed.map((p) => `${pfName(p.platform)} ${when(p.scheduledAt).text}`).join("、");
     const shown = `${dayKey(new Date(at))}T${when(at).t}`;
@@ -2044,7 +2045,7 @@ window.VKPanel = function createPanel(state) {
     bind: (c) => { ctx = c; loadPaused(); }, refreshPaused: loadPaused, isPaused: (platform) => pausedPf.has(platform), pausedOf, guard, startEdit,
     actionContent, actionBlocked, setActionBusy,
     esc, BLANK, cover, ORDER, orderOf, PER_ITEM, pfBadge, pfName, when, fmt, ratioText, ratioCls, WD,
-    pending, batchOf, blockedBatchOf, slotButton, timeSet, planAt, timePopup, chooseTime, needsTime, seenOf, approveTogether, soloOf, cutHasPending, draftsOf, draftText, directPublicPlatform, legacyDirectDraft, legacyDraftNote,
+    pending, batchOf, blockedBatchOf, slotButton, timeSet, planAt, timePopup, chooseTime, needsTime, suggestedConfirmAt, seenOf, approveTogether, soloOf, cutHasPending, draftsOf, draftText, directPublicPlatform, legacyDirectDraft, legacyDraftNote,
     resultUnconfirmed, reviewTitle, reviewMessage, reviewReason, reviewActions, reviewsOf, reviewText, progressText, fallback, publishNowLabel, confirmButtons, confirmPanel, editHtml, tkHtml, mediaBox, chosenVersion, cutSteps,
     blocked, blockerHtml, isCopyBlocker, hardBlockers, loginAdvisory, loginAccountId, pendingLoginHtml, reconfirmReason,
     nowBlocked, nowBlockHtml, sendingNow, isEditable, editableOf, withdraw, skipButton, skippedRow, canceledRow, duplicateNotes, duplicateHint,

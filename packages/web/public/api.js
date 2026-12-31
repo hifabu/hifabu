@@ -30,13 +30,14 @@
       .replace(/都处理完了/g, "处理完毕");
   }
 
-  async function request(path, { method = "GET", body, signal } = {}) {
+  async function request(path, { method = "GET", body, signal, keepalive } = {}) {
     const options = {
       method,
       // 标明来自页面：服务端给页面的报错不带命令行提示（ACC-v3-nocli-02）。
       headers: { "x-vk-origin": "web", ...(body ? { "content-type": "application/json" } : {}) },
       body: body ? JSON.stringify(body) : undefined,
       signal,
+      keepalive,
     };
     let res;
     try {
@@ -455,7 +456,7 @@
   }
 
   /** 选好时间再确认（ACC-user-time-02）：body 是 { seen, at 或 time, timeZone }，看过的这几条要么全确认，要么一条都不确认。 */
-  const approveAt = (body) => request("/api/publishes/approve", { method: "POST", body });
+  const approveAt = (body, { keepalive } = {}) => request("/api/publishes/approve", { method: "POST", body, keepalive });
 
   /** 改内容 = 命令 cut.edit：一次提交；rev 是打开编辑时读到的成片版本号。 */
   async function editCut(cutId, { rev, language = null, generic = null, platforms = null }) {

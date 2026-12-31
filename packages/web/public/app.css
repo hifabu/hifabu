@@ -24,6 +24,16 @@
 .publish-batch-result{margin:0 0 12px;padding:8px 12px;font-size:13px;overflow-wrap:anywhere}
 .publish-batch-result p{margin:0}
 .publish-batch-result summary{min-height:44px;align-content:center;cursor:pointer}
+.approve-dialog[open]{display:flex;flex-direction:column;width:min(640px,calc(100% - 32px));overflow:hidden}
+.approve-dialog h2,.approve-dialog .acts{flex:none}
+.approve-dialog #batch-progress:empty{display:none}
+.approve-dialog #batch-plan{min-height:0;overflow:auto;overscroll-behavior:contain;padding-inline:3px}
+.approve-dialog #batch-plan h3{margin:12px 0 4px;font-size:14px}
+.approve-dialog .approval-list{list-style:none;padding:0;margin:0}
+.approve-dialog .approval-list li{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.6fr);align-items:baseline;gap:4px 12px;padding:8px 0;border-bottom:1px solid var(--line2)}
+.approve-dialog .approval-list span{color:var(--ink2)}
+.app .approve-dialog #batch-confirm{color:#fffffe}
+@media(max-width:640px){.approve-dialog .approval-list li{grid-template-columns:minmax(0,1fr)}}
 .publish-solo{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:start;gap:8px;margin-top:12px}
 .publish-solo .solo{margin-top:0}
 .plat-row .publish-check{margin-inline:-8px -4px}

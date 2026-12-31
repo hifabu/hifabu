@@ -229,6 +229,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
       <label class="work-check"><input type="checkbox" id="select-works" data-no-dirty>全选</label>
       <div class="work-selection-actions" id="selection-actions" hidden>
         <span id="selection-count" role="status"></span>
+        <button class="btn pri" type="button" id="batch-approve" disabled>定时发布</button>
         <button class="btn" type="button" id="batch-delete">删除</button>
         <button class="btn" type="button" id="clear-selection">取消选择</button>
       </div>
@@ -236,7 +237,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     <div class="panel" id="batch-result" hidden>
       <p id="batch-summary" role="status" tabindex="-1"></p>
       <details id="batch-details" open hidden>
-        <summary>查看删除明细</summary>
+        <summary id="batch-details-title">查看删除明细</summary>
         <ul id="batch-issues"></ul>
       </details>
     </div>
@@ -272,6 +273,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
   const {
     esc, cover, ORDER, pfBadge, pfName, when,
     canDrop, forcedPrivate, resultUnconfirmed, needsAttention, reviewText, draftText, timeSet, timePopup,
+    PER_ITEM, batchOf, hardBlockers, loginAdvisory, needsTime, suggestedConfirmAt, seenOf, reviewMessage,
   } = window.VKPanel({ editing: new Set(), ver: new Map() });
 
   const PUBLISHED = new Set(["published", "published_limited"]);
@@ -763,9 +765,11 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     const visibleIds = new Set(rows.map((w) => w.id));
     for (const id of state.selectedWorks) if (!visibleIds.has(id)) state.selectedWorks.delete(id);
     if (batch?.phase === "preview" && !batch.stopped && batch.works.some((w) => !visibleIds.has(w.id))) {
+      const { kind } = batch;
       batch.stopped = true;
       batch = null;
-      shell.toast("筛选或列表已变化，已停止核对删除清单。请按当前结果重新选择。");
+      shell.toast(kind === "delete" ? "筛选或列表已变化，已停止核对删除清单。请按当前结果重新选择。"
+        : "筛选或列表已变化，已停止核对发布时间。请按当前结果重新选择。");
     }
     updateWorkSelection();
     if (cal) return drawCal();
@@ -928,9 +932,9 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     return open;
   }
 
-  // 批量删除只保存这次预览允许执行的作品和版本。执行时每件仍由 work.delete 独立核对。
   const selectWorks = document.getElementById("select-works");
   const batchDelete = document.getElementById("batch-delete");
+  const batchApprove = document.getElementById("batch-approve");
   const batchDialog = document.getElementById("batch-dialog");
   const batchProgress = document.getElementById("batch-progress");
   const batchPlan = document.getElementById("batch-plan");
@@ -943,10 +947,12 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     document.getElementById("work-selection").hidden = state.visibleWorks.length === 0;
     document.getElementById("selection-actions").hidden = count === 0;
     document.getElementById("selection-count").textContent = batch?.phase === "preview"
-      ? `已选 ${count} 个 · 正在核对删除清单…` : `已选 ${count} 个`;
+      ? `已选 ${count} 个 · 正在核对${batch.kind === "delete" ? "删除清单" : "发布时间"}…` : `已选 ${count} 个`;
     selectWorks.checked = count > 0 && count === state.visibleWorks.length;
     selectWorks.indeterminate = count > 0 && !selectWorks.checked;
     selectWorks.disabled = batchDelete.disabled = document.getElementById("clear-selection").disabled = Boolean(batch);
+    batchApprove.disabled = Boolean(batch) || !state.visibleWorks.some((w) =>
+      state.selectedWorks.has(w.id) && w.platformList?.some((p) => p.state === "pending_confirm"));
     for (const box of document.querySelectorAll("[data-select-work]")) {
       box.checked = state.selectedWorks.has(box.dataset.selectWork);
       box.disabled = Boolean(batch);
@@ -976,27 +982,17 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
   const issueList = (issues) => issues.map(({ title, reason }) => `<li>${esc(title)}：${esc(reason)}</li>`).join("");
   const goneAfterMissingResult = { gone: true, reason: "没收到结果，重新核对后作品已不在列表" };
 
-  batchDelete.addEventListener("click", async () => {
+  async function previewBatch(kind, read, show) {
     if (batch || !state.selectedWorks.size) return;
     const works = state.visibleWorks.filter((w) => state.selectedWorks.has(w.id));
-    const job = batch = { phase: "preview", works, stopped: false };
+    const job = batch = { kind, phase: "preview", works, stopped: false, next: 0 };
     updateWorkSelection();
     const previews = [];
     let next = 0;
     async function previewNext() {
       while (!job.stopped && next < works.length) {
         const index = next++;
-        const { id, title } = works[index];
-        try {
-          const plan = await VK.request(deleteWorkPath(id), { method: "POST", body: {} });
-          const blocked = plan.blocked?.map(deleteRowReason).join("；");
-          previews[index] = plan.preview && plan.canDelete && plan.version
-            ? { id, title, plan }
-            : { title, reason: plan.workRemoved === true ? "作品已经不在了"
-              : blocked || (plan.keep?.length ? "都已经发过，会保留" : "没收到删除清单") };
-        } catch (err) {
-          previews[index] = { title, reason: err.code === "work_deleted" ? "作品已经不在了" : `没查到删除清单：${err.message}` };
-        }
+        previews[index] = await read(works[index]);
       }
     }
     await Promise.all(Array.from({ length: Math.min(4, works.length) }, previewNext));
@@ -1008,6 +1004,30 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     }
 
     job.phase = "confirm";
+    batchDialog.className = kind === "approve" ? "delete-dialog approve-dialog" : "delete-dialog";
+    batchConfirm.className = kind === "approve" ? "btn pri" : "btn";
+    batchPlan.tabIndex = kind === "approve" ? 0 : -1;
+    show(job, previews);
+    batchConfirm.hidden = !job.items.length;
+    batchConfirm.disabled = false;
+    updateWorkSelection();
+    batchDialog.showModal();
+  }
+
+  async function previewDelete({ id, title }) {
+    try {
+      const plan = await VK.request(deleteWorkPath(id), { method: "POST", body: {} });
+      const blocked = plan.blocked?.map(deleteRowReason).join("；");
+      return plan.preview && plan.canDelete && plan.version
+        ? { id, title, plan }
+        : { title, reason: plan.workRemoved === true ? "作品已经不在了"
+          : blocked || (plan.keep?.length ? "都已经发过，会保留" : "没收到删除清单") };
+    } catch (err) {
+      return { title, reason: err.code === "work_deleted" ? "作品已经不在了" : `没查到删除清单：${err.message}` };
+    }
+  }
+
+  function showDeleteBatch(job, previews) {
     job.items = previews.filter((p) => p.plan);
     job.skipped = previews.filter((p) => !p.plan);
     const removed = job.items.filter(({ plan }) => plan.removesWork).length;
@@ -1019,16 +1039,32 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
         : "<p>跳过 0 个作品。</p>") +
       "<p>已经发到平台上的内容不会被删。</p>";
     batchProgress.textContent = job.items.length ? "" : "这次没有可删的作品，请查看跳过原因。";
+    document.getElementById("batch-title").textContent = "批量删除";
     batchConfirm.textContent = `确认删除（${job.items.length} 项）`;
-    batchConfirm.hidden = !job.items.length;
-    batchConfirm.disabled = false;
-    updateWorkSelection();
-    batchDialog.showModal();
+  }
+
+  batchDelete.addEventListener("click", () => previewBatch("delete", previewDelete, showDeleteBatch));
+  batchApprove.addEventListener("click", () => {
+    if (!batchApprove.disabled) return previewBatch("approve", previewApproval, showApprovalBatch);
   });
 
   // 刷新或跳转时，浏览器先让在途请求失败，再触发 pagehide；等到 pagehide 才停，中间会多删一个。
-  window.addEventListener("beforeunload", () => { if (batch?.phase === "commit") batch.stopped = true; });
-  window.addEventListener("pagehide", () => { if (batch) batch.stopped = true; });
+  window.addEventListener("beforeunload", leaveCommittedBatch);
+  window.addEventListener("pagehide", () => {
+    if (batch?.phase === "commit") leaveCommittedBatch();
+    else if (batch) batch.stopped = true;
+  });
+  function leaveCommittedBatch() {
+    if (batch?.phase !== "commit") return;
+    if (batch.kind === "delete") batch.stopped = true;
+    else {
+      // next 在发请求之前推进，两个离页事件都来时也只提交尚未发起的作品。
+      while (batch.next < batch.items.length) {
+        const item = batch.items[batch.next++];
+        sendApproval(batch, item, true);
+      }
+    }
+  }
   window.addEventListener("pageshow", ({ persisted }) => {
     if (persisted && batch?.phase === "confirm") batchDialog.close();
   });
@@ -1037,15 +1073,16 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
   });
   batchDialog.addEventListener("close", () => {
     if (batchDialog.open) return;
-    if (batch?.phase === "commit") {
+    if (batch?.phase === "commit" && batch.kind === "delete") {
       batchDialog.showModal();
       batchProgress.focus();
       return;
     }
     if (batch?.phase !== "confirm") return;
+    const button = batch.kind === "delete" ? batchDelete : batchApprove;
     batch = null;
     updateWorkSelection();
-    batchDelete.focus();
+    button.focus();
   });
 
   async function checkWorkAfterMissingResult({ id, plan }) {
@@ -1073,23 +1110,61 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
   batchConfirm.addEventListener("click", async () => {
     if (batch?.phase !== "confirm" || batch.stopped || !batch.items.length) return;
     const job = batch;
+    const deleting = job.kind === "delete";
     job.phase = "commit";
     batchCancel.disabled = batchConfirm.disabled = true;
-    batchProgress.focus();
+    const summary = document.getElementById("batch-summary");
+    const { filter, q } = state;
+    job.progress = deleting ? batchProgress : summary;
+    if (!deleting) {
+      document.getElementById("batch-details").hidden = true;
+      document.getElementById("batch-result").hidden = false;
+      batchDialog.close();
+    }
+    job.progress.focus({ preventScroll: true });
+    const { message, issues } = deleting ? await commitDeletions(job) : await commitApprovals(job);
+    summary.textContent = message;
+    try {
+      await load(null, { revealSelection: !deleting && state.filter === filter && state.q === q });
+    } catch (err) {
+      issues.push({ title: "作品列表", reason: `刷新失败：${err.message}` });
+    }
+    document.getElementById("batch-details-title").textContent = deleting ? "查看删除明细" : "查看定时发布明细";
+    document.getElementById("batch-issues").innerHTML = issueList(issues);
+    document.getElementById("batch-details").hidden = !issues.length;
+    document.getElementById("batch-details").open = Boolean(issues.length);
+    document.getElementById("batch-result").hidden = state.view !== "list";
+    batch = null;
+    batchCancel.disabled = false;
+    if (deleting) batchDialog.close();
+    updateWorkSelection();
+    if (deleting) summary.focus();
+    void shell.refreshTodo?.(null, { notify: true })?.catch(() => {});
+  });
+
+  async function runBatchItems(job, verb, run) {
+    while (job.next < job.items.length) {
+      const index = job.next++;
+      const item = job.items[index];
+      if (!job.stopped) job.progress.textContent = `正在${verb}第 ${index + 1} / ${job.items.length} 个`;
+      await run(item);
+    }
+  }
+
+  async function commitDeletions(job) {
     let removed = 0, kept = 0;
     const issues = [];
-    for (const [index, item] of job.items.entries()) {
+    await runBatchItems(job, "删", async (item) => {
       const { id, title, plan } = item;
       if (job.stopped) {
         issues.push({ title, reason: "离开页面时还未发起删除" });
-        continue;
+        return;
       }
-      batchProgress.textContent = `正在删第 ${index + 1} / ${job.items.length} 个`;
       try {
         const result = await VK.request(deleteWorkPath(id), { method: "POST", body: { version: plan.version } });
         if (typeof result.workRemoved !== "boolean") {
           issues.push(item);
-          continue;
+          return;
         }
         if (result.workRemoved) removed++;
         else kept++;
@@ -1098,9 +1173,9 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
         if (err.code) issues.push({ title, reason: err.code === "delete_list_changed" ? `${err.message}，请重新查看删除清单` : err.message });
         else issues.push(item);
       }
-    }
+    });
 
-    batchProgress.textContent = "正在刷新作品列表…";
+    job.progress.textContent = "正在刷新作品列表…";
     let gone = 0;
     for (const item of issues) {
       if (item.reason) continue;
@@ -1111,26 +1186,148 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     }
     const failed = issues.filter((item) => !item.gone && !item.kept).length;
     issues.push(...job.skipped);
-    const summary = document.getElementById("batch-summary");
-    summary.textContent =
+    const message =
       `删了 ${removed} 个，留下 ${kept} 个，没删成 ${failed} 个，跳过 ${job.skipped.length} 个` +
       (gone ? `。另核对到 ${gone} 个作品已不在列表` : "");
+    return { message, issues };
+  }
+
+  function approvalExclusion(p) {
+    if (p.state === "skipped") return "已挂起";
+    if (SCHEDULED.has(p.state) || PUBLISHED.has(p.state) || p.state === "draft_pending") return "已经确认过";
+    if (resultUnconfirmed(p)) return "待核对";
+    if (p.state !== "pending_confirm") return p.error?.message ?? "没有等待确认的稿";
+    if (PER_ITEM.has(p.platform)) return "TikTok 官方接口要单独填写设置并确认";
+    return hardBlockers(p).map((b) => b.message).join("；") || "没收到核对标记，请打开作品核对";
+  }
+
+  async function previewApproval({ id, title }) {
     try {
-      await load();
+      const { work } = await VK.work(id);
+      if (!Array.isArray(work?.cuts)) throw new Error("没收到作品详情");
+      title = work.title ?? title;
+      const rows = [];
+      const excluded = [];
+      let incomplete = false;
+      for (const cut of work.cuts) {
+        const candidates = new Set(batchOf(cut).filter((p) => p.seen));
+        for (const p of cut.publishes ?? []) {
+          const label = [work.cuts.length > 1 ? cut.title : "", pfName(p.platform), p.accountName ?? p.handle].filter(Boolean).join(" · ");
+          if (candidates.has(p)) rows.push({ ...p, label });
+          else {
+            excluded.push({ title, reason: `${label}：${approvalExclusion(p)}` });
+            if (p.state === "pending_confirm") incomplete = true;
+          }
+        }
+      }
+      const at = needsTime(rows) ? suggestedConfirmAt(rows) : null;
+      const seen = seenOf(rows);
+      if (!rows.length && !excluded.length) excluded.push({ title, reason: "没有等待确认的稿" });
+      const entries = rows.map((p) => ({ ...p, at: timeSet(p) ? p.scheduledAt : at }))
+        .sort((a, b) => a.at - b.at);
+      return { id, title, entries, excluded, incomplete, body: seen ? { seen, ...(at == null ? {} : { at }) } : null };
     } catch (err) {
-      issues.push({ title: "作品列表", reason: `刷新失败：${err.message}` });
+      return { excluded: [{ title, reason: `读不到作品详情：${err.message}` }] };
     }
-    document.getElementById("batch-issues").innerHTML = issueList(issues);
-    document.getElementById("batch-details").hidden = !issues.length;
-    document.getElementById("batch-details").open = Boolean(issues.length);
-    document.getElementById("batch-result").hidden = state.view !== "list";
-    batch = null;
-    batchCancel.disabled = false;
-    batchDialog.close();
-    updateWorkSelection();
-    summary.focus();
-    void shell.refreshTodo?.(null, { notify: true })?.catch(() => {});
-  });
+  }
+
+  function showApprovalBatch(job, previews) {
+    job.items = previews.filter((p) => p.body).sort((a, b) => a.entries[0].at - b.entries[0].at);
+    job.skipped = previews.flatMap((p) => p.excluded);
+    document.getElementById("batch-title").textContent = `定时发布 ${job.items.length} 个作品`;
+    batchProgress.textContent = job.items.length ? "" : "这次没有可以一起确认的作品。";
+    batchConfirm.textContent = "确认定时发布";
+    batchPlan.innerHTML = (job.items.length ? `<ul class="approval-list">${job.items.map(({ title, entries }) =>
+      `<li><strong>${esc(title)}</strong><span>${entries.map((p) => esc([
+        p.label,
+        p.at == null ? "尚未确认发布时间" : `${timeSet(p) ? "" : "建议 "}${when(p.at).text}`,
+        p.shifted && p.originalAt != null && `原定 ${when(p.originalAt).text}`,
+        loginAdvisory(p) && "登录后才会发",
+      ].filter(Boolean).join(" · "))).join("<br>")}</span></li>`).join("")}</ul>` : "") +
+      (job.skipped.length ? `<h3>这次不包括</h3><ul>${issueList(job.skipped)}</ul>` : "");
+  }
+
+  const noApprovalResult = "没收到结果，请打开作品核对";
+  const approvalIssue = (item, row, reason) => ({ title: item.title, reason: `${row.label}：${reason}` });
+
+  function readApprovalState(p, row, { receipt = false } = {}) {
+    if (!p) return null;
+    if (resultUnconfirmed(p) || (receipt && p.state === "notify_pending")) return `待核对，${reviewMessage}`;
+    if (SCHEDULED.has(p.state) || PUBLISHED.has(p.state) || p.state === "draft_pending") {
+      if (p.scheduledAt === row.at) return "";
+      return p.scheduledAt == null ? null : `当前排期是 ${when(p.scheduledAt).text}，与确认的时间不同`;
+    }
+    if (receipt) return null;
+    if (p.state === "pending_confirm") return "重新核对后仍在等待确认";
+    return p.state ? `未排：${approvalExclusion(p)}` : null;
+  }
+
+  async function checkApproval(item, rows) {
+    let publishes;
+    try {
+      const { work } = await VK.work(item.id);
+      publishes = new Map(work.cuts.flatMap((c) => (c.publishes ?? []).map((p) => [p.id, p])));
+    } catch {
+      return rows.map((row) => approvalIssue(item, row, noApprovalResult));
+    }
+    return rows.flatMap((row) => {
+      const reason = readApprovalState(publishes.get(row.id), row) ?? noApprovalResult;
+      return reason ? [approvalIssue(item, row, reason)] : [];
+    });
+  }
+
+  async function submitApproval(item, keepalive = false) {
+    let result;
+    try {
+      result = await VK.approveAt(item.body, { keepalive });
+    } catch (err) {
+      if (!err.code || err.code === "publish_outcome_unknown") return checkApproval(item, item.entries);
+      return item.entries.map((row) => {
+        const detail = [...approvalRows(err.conflicts), ...approvalRows(err.current)].find((p) => p.publishId === row.id);
+        return approvalIssue(item, row, `未排：${detail?.reason ?? err.message}`);
+      });
+    }
+    if (result?.already === true) return item.entries.map((row) => approvalIssue(item, row, "未排：已经确认过"));
+    const approved = new Map(approvalRows(result?.approved).map((p) => [p.publishId, p]));
+    const refused = new Map([result?.held, result?.blocked, result?.removed, result?.incomplete]
+      .flatMap(approvalRows).map((p) => [p.publishId, p.reason]));
+    const unclear = [];
+    const issues = item.entries.flatMap((row) => {
+      const reason = refused.has(row.id) ? `未排：${refused.get(row.id) ?? "发布机未排期"}`
+        : readApprovalState(approved.get(row.id), row, { receipt: true });
+      if (reason == null) unclear.push(row);
+      return reason ? [approvalIssue(item, row, reason)] : [];
+    });
+    if (unclear.length) issues.push(...await checkApproval(item, unclear));
+    return issues;
+  }
+
+  function approvalRows(rows) {
+    return Array.isArray(rows) ? rows.filter((p) => p?.publishId) : [];
+  }
+
+  function sendApproval(job, item, keepalive) {
+    const receipt = submitApproval(item, keepalive);
+    job.receipts.set(item, receipt);
+    return receipt;
+  }
+
+  async function commitApprovals(job) {
+    job.receipts = new Map();
+    await runBatchItems(job, "确认", (item) => sendApproval(job, item));
+    const results = await Promise.all(job.items.map((item) => job.receipts.get(item)));
+    const issues = [...job.skipped];
+    let scheduled = 0;
+    for (const [index, item] of job.items.entries()) {
+      const outcome = results[index];
+      if (!outcome.length && !item.incomplete) {
+        scheduled++;
+        state.selectedWorks.delete(item.id);
+      }
+      issues.push(...outcome);
+    }
+    return { message: `已排好 ${scheduled} 个`, issues };
+  }
 
   // ---------------------------------------------------------------- 改时间（ACC-cal-edit-04 至 09）
   // 页面不判断能不能改、撞不撞车：固定看到的那几条，把目标时间交给 publish.reschedule。
@@ -1549,10 +1746,18 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
   window.addEventListener("hashchange", () => { const h = readHash(); state.view = h.view; state.off = h.off; draw(); });
   document.getElementById("q").addEventListener("input", (e) => { state.q = e.target.value.trim(); draw(); });
 
-  async function load(canDraw) {
+  async function load(canDraw, { revealSelection = false } = {}) {
     const { works } = await VK.works();
     if (canDraw && !canDraw()) return false;
     state.works = works ?? [];
+    if (revealSelection) {
+      const remaining = state.works.filter((w) => state.selectedWorks.has(w.id));
+      if (state.filter !== "all" && remaining.some((w) => keyOf(w) !== state.filter)) state.filter = "all";
+      if (remaining.some((w) => !w.title.toLowerCase().includes(state.q.toLowerCase()))) {
+        state.q = "";
+        document.getElementById("q").value = "";
+      }
+    }
     state.calKey = null;
     await draw();
   }

@@ -273,6 +273,19 @@ export const asObject = (json) => {
 
 export const aiGeneratedOfWork = (meta) => asObject(meta).ai_generated !== false;
 
+/** null 表示这个平台的发布流程不支持标注。语言版本的 ai_generated 不参与。 */
+export function aiLabelOf(platform, { overrides, workMeta, versionMeta } = {}) {
+  if (!["youtube", "tiktok", "tiktok-api", "shipinhao"].includes(platform)) return null;
+  const ov = asObject(overrides);
+  if (typeof ov.ai_label === "boolean") return ov.ai_label;
+  if (platform === "shipinhao") {
+    const meta = { ...asObject(workMeta), ...asObject(versionMeta) };
+    const { aiMark } = { ...asObject(meta.shipinhao), ...asObject(ov.shipinhao) };
+    if (aiMark !== undefined) return aiMark === true || nonEmpty(aiMark) !== null;
+  }
+  return aiGeneratedOfWork(workMeta);
+}
+
 export const nonEmpty = (value) => (typeof value === "string" && value.trim() ? value : null);
 
 export const textList = (v) => (Array.isArray(v) ? v.filter((t) => typeof t === "string" && t.trim()).map((t) => t.trim()) : null);

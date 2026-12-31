@@ -1702,7 +1702,7 @@ window.VKPanel = function createPanel(state) {
       `<span class="vers">${showVers ? versions.map((v) => `<button class="btn" type="button" data-ver="${esc(cut.id)}:${esc(v.id)}" aria-pressed="${(state.ver.get(cut.id) ?? versions[0].id) === v.id}">${esc(v.language)}</button>`).join("") : ""}` +
       `${editable.length ? '<button class="btn edit" type="button" data-ed="start" data-arg="">改内容</button>' : ""}</span></div>` +
       mediaBox(cut) + coverRow(cut) +
-      (anyOpen ? `<div class="ai">${work.ai_generated === false ? "" : "AI 生成的内容，每个平台都会按要求标注。"}标题、正文、话题和时间是建议，想改再改。</div>` : "") +
+      (anyOpen ? `<div class="ai">标题、正文、话题和时间是建议，想改再改。</div>` : "") +
       `<div class="rows">${rows}${missRows}</div>${soloBlocks}${foot}</section>`;
   }
 
@@ -1786,7 +1786,7 @@ window.VKPanel = function createPanel(state) {
     return null;
   }
 
-  function tkHtml(p, work) {
+  function tkHtml(p, work, aiLabel = "") {
     const t = tkOf(p.id, p.tiktok);
     t.workId = work.id;
     if (t.caption == null) t.caption = p.title ?? "";
@@ -1798,7 +1798,7 @@ window.VKPanel = function createPanel(state) {
     const head = `<div class="sh">${pfBadge("tiktok")}TikTok${name ? ` · ${esc(name)}` : ""}</div>`;
     if (status) {
       const [cls, line, more] = status;
-      return `<div class="solo tkset ${cls}"${p.state === "skipped" ? ' style="background:var(--hover);border-color:var(--line)"' : ""} data-tk="${esc(p.id)}" data-handle="${esc(p.handle)}">${head}` +
+      return `<div class="solo tkset ${cls}"${p.state === "skipped" ? ' style="background:var(--hover);border-color:var(--line)"' : ""} data-tk="${esc(p.id)}" data-handle="${esc(p.handle)}">${head}${aiLabel}` +
         `<div class="tk-res ${cls}" role="status" aria-live="polite"><b>${line}</b>${more ? `<div class="tk-more">${more}</div>` : ""}` +
         `${cls === "run" ? '<div class="tk-bar" aria-hidden="true"><i></i></div>' : ""}</div></div>`;
     }
@@ -1811,7 +1811,7 @@ window.VKPanel = function createPanel(state) {
     return `<div class="solo tkset" data-tk="${esc(p.id)}" data-handle="${esc(p.handle)}" data-account-id="${esc(loginAccountId(p))}"${blocked(p) ? " data-tk-blocked" : ""}>${head}${tkProb}${duplicateHint(p)}${login}${missed ? `<div class="tk-note">${esc(missed)}</div>` : ""}${schedule}` +
       `<div class="tk-note">发之前由你来选：隐私级别、谁能互动、文案。没选隐私级别不能 Post。</div>` +
       `<div class="tk-grid" data-tk-form>${tkForm(p, t, c)}</div>` +
-      (work.ai_generated === false ? "" : `<div class="tk-ai"><b>AI 生成</b><span>这支视频是 AI 生成的，发布时会带 TikTok 的 AI 生成标记（is_aigc）。</span></div>`) +
+      aiLabel +
       `<div class="tk-wm">不加水印。</div>` +
       `<div class="tk-note" data-tk-agreement="${t.commercial && t.brandContent}">${tkAgreement(t.commercial && t.brandContent)}</div>` +
       `<div class="acts"><button class="btn" type="button" data-tk-post="${esc(p.id)}" aria-describedby="tk-why-${esc(p.id)}" disabled>Post</button>` +

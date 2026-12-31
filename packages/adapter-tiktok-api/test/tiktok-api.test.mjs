@@ -535,8 +535,22 @@ test("Direct Post：人打开的开关、AI 生成标记都进请求", async () 
   store.approvePublishes({ publishId: another.id });
   await drain();
   assert.equal(row(another.id).state, "published");
-  assert.ok(!("is_aigc" in mock.state.lastInit.body.post_info), "成片版本和平台稿都不能覆盖作品");
+  assert.ok(!("is_aigc" in mock.state.lastInit.body.post_info), "成片版本和旧的 ai_generated 平台稿键都不能覆盖作品");
   assert.equal(post.is_aigc, true);
+});
+
+test("ACC-aigc-06 Direct Post 提交逐条选择，优先于作品缺省", async () => {
+  reset();
+  for (const ai_label of [false, true]) {
+    const acct = await connectedAccount();
+    const publishId = plan(acct, { meta: { ai_generated: !ai_label }, edit: { privacy: "SELF_ONLY" }, approve: false });
+    const cut = store.showWork(row(publishId).work_id).cuts[0];
+    store.editCut({ cutId: cut.id, rev: cut.rev, platforms: { [publishId]: { ai_label } } });
+    store.approvePublishes({ publishId });
+    await drain();
+    assert.equal(row(publishId).state, "published");
+    assert.equal(mock.state.lastInit.body.post_info.is_aigc, ai_label ? true : undefined);
+  }
 });
 
 test("Direct Post：商业披露按选项映射到两项 API 开关", async () => {
@@ -584,6 +598,7 @@ test("草稿箱：inbox/video/init，状态是「已送到草稿箱」(draft_pen
   const [ev] = events(id, "publish.needs_human");
   assert.equal(ev.payload.kind, "draft_sent");
   assert.match(ev.payload.message, /草稿箱.*TikTok App.*不是发布失败/);
+  assert.doesNotMatch(ev.payload.message, /已标注/);
   assert.equal(p.error_code, null);
 });
 

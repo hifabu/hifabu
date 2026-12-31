@@ -5,6 +5,7 @@
 // （core 解析好的 copy），拼不出合规的就明确失败，不替人改字。
 
 import { AdapterError } from "../../core/src/errors.mjs";
+import { aiLabelOf, asObject } from "../../core/src/plan-rules.mjs";
 
 export const MIN_SHORT_TITLE = 6;
 export const MAX_SHORT_TITLE = 16;
@@ -15,16 +16,6 @@ export const DEFAULT_LOCATION = "不显示位置";
 export const DEFAULT_AI_MARK = "含AI生成内容";
 
 const chars = (s) => [...String(s ?? "")].length;
-const asObject = (json) => {
-  if (!json) return {};
-  if (typeof json === "object") return json;
-  try {
-    const v = JSON.parse(json);
-    return v && typeof v === "object" ? v : {};
-  } catch {
-    return {};
-  }
-};
 const text = (v) => (typeof v === "string" ? v.trim() : "");
 
 /** 短标题：6–16 字（空格也算），标点只能是白名单里的。不合规就说清楚，不悄悄裁掉。
@@ -72,7 +63,7 @@ export function shipinhaoParams(copy) {
   const meta = asObject(copy?.metaJson ?? copy?.meta_json);
   const ov = asObject(copy?.overridesJson ?? copy?.overrides_json);
   const p = { ...asObject(meta.shipinhao), ...asObject(ov.shipinhao) };
-  const aiMark = p.aiMark === undefined ? DEFAULT_AI_MARK : p.aiMark === true ? DEFAULT_AI_MARK : typeof p.aiMark === "string" && p.aiMark.trim() ? p.aiMark.trim() : null;
+  const aiMark = aiLabelOf("shipinhao", { overrides: ov, workMeta: meta }) ? text(p.aiMark) || DEFAULT_AI_MARK : null;
   return {
     shortTitle: text(p.shortTitle) || null,
     location: text(p.location) || DEFAULT_LOCATION,

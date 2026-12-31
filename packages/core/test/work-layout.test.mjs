@@ -64,7 +64,7 @@ async function openWorkPage(work, commands = {}) {
   const edInput = (dataset, value) => {
     for (const fn of docEvents.input ?? []) fn({ target: { dataset, value } });
   };
-  return { main, click, edClick, edInput, toasts };
+  return { main, click, edClick, edInput, toasts, change: (target) => pageEvents.change({ target }) };
 }
 
 test("ACC-layout-19 TikTok 定时发布显示时间，到点才提示马上上传", async () => {
@@ -160,30 +160,42 @@ test("ACC-ytvis-01 作品页 YouTube 改稿预选公开，保存为不公开或�
   assert.deepEqual(saves, [{ p_yt: { visibility: "friends" } }, { p_yt: { visibility: "private" } }]);
 });
 
-test("ACC-aigc-01/02 在作品页改标记，确认面板同步显示或移除 AI 标注提示", async () => {
-  const work = {
-    id: "w_ai", title: "作品", status: { key: "awaiting_confirm" }, ai_generated: true,
-    cuts: [{ id: "c_ai", title: "成片", versions: [], publishes: [
-      { id: "p_ai", platform: "youtube", title: "平台稿", state: "pending_confirm", scheduledAt: Date.now() + 3600e3 },
-    ] }],
-  };
-  const { main, click } = await openWorkPage(work, {
-    request: async (path, options) => {
-      assert.equal(path, "/api/works/w_ai/ai-generated");
-      assert.equal(options.method, "POST");
-      work.ai_generated = options.body.ai_generated;
+test("ACC-aigc-06 逐条显示并保存 AI 标注，保存失败恢复勾选并说明", async () => {
+  const cut = { id: "c_ai", rev: 2, title: "成片", versions: [], publishes: [
+    { id: "p_ai", platform: "youtube", title: "平台稿", state: "pending_confirm", aiLabel: true, aiLabelEditable: true },
+    { id: "p_tk", platform: "tiktok-api", title: "TikTok 稿", state: "pending_confirm", aiLabel: false, aiLabelEditable: true },
+    { id: "p_x", platform: "xiaohongshu", title: "小红书稿", state: "pending_confirm", aiLabel: null, aiLabelEditable: false },
+  ] };
+  const work = { id: "w_ai", title: "作品", status: { key: "awaiting_confirm" }, ai_generated: true, cuts: [cut] };
+  const saves = [];
+  let rejected = false;
+  const { main, change, click } = await openWorkPage(work, {
+    editCut: async (cutId, args) => {
+      assert.equal(cutId, cut.id);
+      saves.push(JSON.parse(JSON.stringify(args)));
+      if (rejected) throw new Error("YouTube 已经开始发布");
+      return { rev: args.rev + 1, publishes: [{ publishId: "p_ai", aiLabel: args.platforms.p_ai.ai_label }] };
     },
   });
-  const note = /AI 生成的内容，每个平台都会按要求标注/;
-  assert.match(main.innerHTML, /AI 生成，发布时各平台会标注/);
-  assert.match(main.innerHTML, note);
-  await click({ aiGenerated: "false" });
-  assert.equal(work.ai_generated, false);
-  assert.match(main.innerHTML, /不是 AI 生成/);
-  assert.doesNotMatch(main.innerHTML, note);
-  await click({ aiGenerated: "true" });
+  assert.doesNotMatch(main.innerHTML, /AI 生成，发布时各平台会标注|AI 生成的内容，每个平台都会按要求标注/);
+  assert.match(main.innerHTML, /data-ai-label="p_ai" checked/);
+  assert.match(main.innerHTML, /data-ai-label="p_tk" aria-describedby/);
+  assert.match(main.innerHTML, /送到草稿箱的，要在 TikTok 里自己标注/);
+  assert.doesNotMatch(main.innerHTML, /data-ai-label="p_x"/);
+  const input = { dataset: { aiLabel: "p_ai" }, checked: false };
+  await change(input);
+  assert.doesNotMatch(main.innerHTML, /data-ai-label="p_ai" checked/);
   assert.equal(work.ai_generated, true);
-  assert.match(main.innerHTML, note);
+  rejected = true;
+  input.checked = true;
+  await change(input);
+  assert.equal(input.checked, false);
+  await click({ more: "p_ai" });
+  assert.match(main.innerHTML, /没保存：YouTube 已经开始发布/);
+  assert.deepEqual(saves, [
+    { rev: 2, platforms: { p_ai: { ai_label: false } } },
+    { rev: 3, platforms: { p_ai: { ai_label: true } } },
+  ]);
 });
 
 test("ACC-layout-03 标题只出现一次，一行一个平台并按要核对→等确认→已发布排序，单条平台不出现横屏/竖屏、双条时注明", async () => {

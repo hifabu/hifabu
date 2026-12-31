@@ -204,6 +204,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     copyOpen: false,
     historyOpen: location.hash === "#history",
     confirmError: "",
+    aiLabelErrors: new Map(),
     retryId: null,
     opened: new Set(),
     ver: new Map(),
@@ -478,7 +479,6 @@ details.hist[open] summary::before{transform:rotate(90deg)}
       const lead = `${batch.length + blockedBatch.length} 条等待确认`;
       return `<div class="cbar" data-confirm-bar>${errHtml}<div class="grow"><b>${lead}</b>` +
         `<div class="cbar-note">${esc(platNames)} · 「现在发布」立刻发布，「定时发布」到时间自动发布</div>` +
-        (work.ai_generated === false ? "" : '<div class="cbar-note">AI 生成的内容，每个平台都会按要求标注。</div>') +
         (stopNote ? `<div class="cbar-note">${esc(stopNote)}</div>` : "") +
         `${heldNote}${repeats}</div>` +
         `<div class="cbar-acts">${confirmButtons({ count: batch.length, disabled: !batch.length, skipAttrs, scheduledClass: "btn lg" })}</div></div>`;
@@ -664,6 +664,17 @@ details.hist[open] summary::before{transform:rotate(90deg)}
   }
 
   /** 一行一个平台（方案 C）。 */
+  function aiLabelHtml(p) {
+    if (!p.aiLabelEditable) return "";
+    const id = esc(p.id);
+    const draftHint = p.platform === "tiktok-api"
+      ? `<div class="sub" id="ai-label-draft-${id}">送到草稿箱的，要在 TikTok 里自己标注</div>` : "";
+    const error = state.aiLabelErrors.get(p.id);
+    return `<div class="ai-label"><label><input type="checkbox" data-ai-label="${id}"${p.aiLabel ? " checked" : ""} ` +
+      `aria-describedby="ai-label-error-${id}${draftHint ? ` ai-label-draft-${id}` : ""}">标注 AI 生成</label>` +
+      draftHint + `<div class="ai-label-error" id="ai-label-error-${id}" role="status">${esc(error ?? "")}</div></div>`;
+  }
+
   function platformRowsSection(work, enTitle) {
     const entries = allEntries(work);
     const soloEntries = entries.filter(({ p }) => PER_ITEM.has(p.platform) && !PUBLISHED.has(p.state) && !resultUnconfirmed(p));
@@ -782,7 +793,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
         `${pfBadge(p.platform, badgeState)}${rowCoverButton(p, cut)}` +
         `<div class="grow"><div class="t"><span>${esc(name)}</span>` +
         `${isDup ? `<span class="faint" data-dup-cut>${esc(cutLabel(work, cut, cutIndex))}</span>` : ""}` +
-        `${p.accountName ? `<span class="faint">${esc(p.accountName)}</span>` : ""}${visibility ? `<span class="faint">${visibility}</span>` : ""}</div>${diffTitle}</div>` +
+        `${p.accountName ? `<span class="faint">${esc(p.accountName)}</span>` : ""}${visibility ? `<span class="faint">${visibility}</span>` : ""}</div>${diffTitle}${aiLabelHtml(p)}</div>` +
         `${statusHtml}<div class="acts">${actsHtml}</div>` +
         `${extras.length ? `<div class="row-extra">${extras.join("")}</div>` : ""}</div>`;
     }).join("");
@@ -802,7 +813,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     ).join("");
 
     const soloBlocks = soloEntries.map(({ p }) => {
-      const card = tkHtml(p, work);
+      const card = tkHtml(p, work, aiLabelHtml(p));
       const menu = moreMenu([], "更多：TikTok", draftDeletePath(p));
       return menu ? `<div class="solo-delete">${menu}${card}</div>` : card;
     }).join("");
@@ -922,15 +933,11 @@ details.hist[open] summary::before{transform:rotate(90deg)}
 
   function render() {
     const work = state.work;
-    const aiGenerated = work.ai_generated !== false;
-    const aiLabel = aiGenerated ? "AI 生成，发布时各平台会标注" : "不是 AI 生成";
-    const aiChange = aiGenerated ? "改为不是 AI 生成" : "改为 AI 生成";
-    const aiButton = `<button class="link" type="button" data-ai-generated="${!aiGenerated}" title="${aiChange}" aria-label="${aiLabel}，点击${aiChange}">${aiLabel}</button>`;
     const title = `<div class="wh-title"><h1>${esc(work.title)}</h1>${moreMenu([panel.settleWorkButton(work.id)], "作品更多操作", `/api/works/${encodeURIComponent(work.id)}/delete`, "删除作品")}</div>`;
     const summary = `<div class="wh-sum">${esc(workSummary(work))}</div>`;
     document.title = `${work.title} · 作品详情 · Hifabu`;
     if (!(work.cuts ?? []).length) {
-      main.innerHTML = `<a class="crumb" href="/works">← 作品</a><div class="wh"><div class="wh-body">${title}${summary}${aiButton}</div></div>` +
+      main.innerHTML = `<a class="crumb" href="/works">← 作品</a><div class="wh"><div class="wh-body">${title}${summary}</div></div>` +
         `<div class="panel empty">这个作品还没有成片。</div>`;
       return;
     }
@@ -938,7 +945,7 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     const { html: copyHtml, enTitle } = commonCopySection(work);
     const header = `<a class="crumb" href="/works">← 作品</a>` +
       `<div class="wh"><div class="wh-th">${workThumbHtml(work)}</div>` +
-      `<div class="wh-body">${title}${summary}${aiButton}` +
+      `<div class="wh-body">${title}${summary}` +
       (work.latestDirectDelivery?.fromMaker ? `<div class="wh-sum">上一期直接从${esc(work.latestDirectDelivery.fromMaker)}收到</div>` : "") +
       `${copyHtml}</div></div>`;
 
@@ -1089,8 +1096,44 @@ details.hist[open] summary::before{transform:rotate(90deg)}
     }, null, { advance: true });
   }
 
+  main.addEventListener("change", async (event) => {
+    const input = event.target;
+    const publishId = input.dataset.aiLabel;
+    if (!publishId) return;
+    const cut = state.work.cuts.find((c) => c.publishes.some((p) => p.id === publishId));
+    const publish = cut?.publishes.find((p) => p.id === publishId);
+    if (!publish) return;
+    if (panel.actionBlocked()) {
+      input.checked = publish.aiLabel;
+      return;
+    }
+    const focused = document.activeElement === input;
+    const wanted = input.checked;
+    const error = document.getElementById(`ai-label-error-${publishId}`);
+    state.aiLabelErrors.delete(publishId);
+    if (error) error.textContent = "";
+    panel.setActionBusy(true);
+    try {
+      const result = await VK.editCut(cut.id, { rev: cut.rev, platforms: { [publishId]: { ai_label: wanted } } });
+      cut.rev = result.rev;
+      publish.aiLabel = result.publishes.find((p) => p.publishId === publishId).aiLabel;
+      await load().catch(() => {});
+    } catch (err) {
+      input.checked = publish.aiLabel;
+      const message = `没保存：${err.message || "请重试"}`;
+      state.aiLabelErrors.set(publishId, message);
+      if (error) error.textContent = message;
+      if (err.code === "E_REV_CONFLICT") await load().catch(() => {});
+    } finally {
+      panel.setActionBusy(false);
+      if (focused && document.activeElement === document.body) {
+        main.querySelector(`[data-ai-label="${CSS.escape(publishId)}"]`)?.focus();
+      }
+    }
+  });
+
   main.addEventListener("click", (event) => {
-    const el = event.target.closest("[data-see],[data-see-open],[data-see-close],[data-copy-toggle],[data-open-history],[data-cut],[data-more],[data-skip],[data-retry],[data-retry-again],[data-retry-cancel],[data-ack],[data-drop],[data-ver],[data-copy-published-edit],[data-mark-published-edit],[data-discard-published-edit],[data-ai-generated],[data-settle-work],[data-delete-path]");
+    const el = event.target.closest("[data-see],[data-see-open],[data-see-close],[data-copy-toggle],[data-open-history],[data-cut],[data-more],[data-skip],[data-retry],[data-retry-again],[data-retry-cancel],[data-ack],[data-drop],[data-ver],[data-copy-published-edit],[data-mark-published-edit],[data-discard-published-edit],[data-settle-work],[data-delete-path]");
     if (!el || panel.actionBlocked()) return;
     const d = el.dataset;
     if (d.deletePath) { if (!panel.guard()) void openDelete(el); return; }
@@ -1099,14 +1142,6 @@ details.hist[open] summary::before{transform:rotate(90deg)}
         await panel.settleWork(d.settleWork);
         state.confirmError = "";
         state.retryId = null;
-      });
-    }
-    if ("aiGenerated" in d) {
-      const ai_generated = d.aiGenerated === "true";
-      const wasFocused = document.activeElement === el;
-      return act(() => VK.request(`/api/works/${encodeURIComponent(id)}/ai-generated`, { method: "POST", body: { ai_generated } }),
-        ai_generated ? "已标为 AI 生成" : "已标为不是 AI 生成").then(() => {
-        if (wasFocused && document.activeElement === document.body) main.querySelector("[data-ai-generated]")?.focus();
       });
     }
     if (d.see) {

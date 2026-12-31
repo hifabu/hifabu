@@ -1853,7 +1853,6 @@ async function cmdWork() {
     if (human) {
       const w = data.work;
       console.log(`${w.title}（${w.id}）  ${w.status.label}`);
-      console.log(w.ai_generated ? "AI 生成，发布时各平台会标注" : "不是 AI 生成");
       for (const c of w.cuts) {
         console.log(`  成片 ${c.title}  ${c.status.label}`);
         for (const v of c.versions) console.log(`    版本 ${v.language.padEnd(10)}${v.asset}`);

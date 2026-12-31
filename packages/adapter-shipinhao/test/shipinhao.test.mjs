@@ -572,6 +572,21 @@ const publishMock = (page, publishId, extra = {}) => adapter.publish({
   fillOptions: { accountId: "sph_publish", listTimeoutMs: 35 }, ...extra,
 });
 
+test("ACC-aigc-06 视频号提交逐条选择，勾选时保留自定义标注文案", async () => {
+  for (const [ai_label, aiMark, expected] of [
+    [false, "含虚构内容", null],
+    [true, "含虚构内容", "含虚构内容"],
+    [true, false, "含AI生成内容"],
+  ]) {
+    const page = new ChannelsMock();
+    const result = await publishMock(page, `pub_ai_${ai_label}_${aiMark}`, {
+      copy: { title: plan().shortTitle, body: "正文", metaJson: { ai_generated: !ai_label }, overridesJson: { ai_label, shipinhao: { aiMark } } },
+    });
+    assert.equal(result.state, "published");
+    assert.deepEqual(page.log.filter((line) => line.startsWith("mark:")), expected ? [`mark:${expected}`] : []);
+  }
+});
+
 for (const [outcome, message] of [
   ["missing", /等不到视频列表/],
   ["list-error", /等不到视频列表/],

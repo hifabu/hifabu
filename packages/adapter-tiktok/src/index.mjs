@@ -15,7 +15,7 @@
 import { existsSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { getPublish } from "../../core/src/store.mjs";
-import { aiGeneratedOfWork, BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
+import { aiLabelOf, BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { AdapterError, toAdapterError } from "../../core/src/errors.mjs";
 import { publishSubmissionLedger, resolvePublishAsset, resolvePublishCopy, copyRowFields } from "../../core/src/publish-flow.mjs";
 import { openAccount, browserReady, evidencePath, sleep, findOpenTab } from "../../driver-browser/src/index.mjs";
@@ -485,7 +485,7 @@ async function publish({ publishId, asset: given = null, copy: givenCopy = null,
     const row = load(publishId, givenCopy ?? undefined);
     accountId = row.account_id;
     const plan = planPost(row);
-    const aiGenerated = aiGeneratedOfWork(row.meta_json);
+    const aiGenerated = aiLabelOf("tiktok", { overrides: row.overrides_json, workMeta: row.meta_json });
     const aiStep = aiGenerated ? "打开 AI 生成内容声明" : "确认 AI 生成内容声明已关闭";
     const policy = requestedVisibility(row);
     // 素材路径由 core 按平台稿的语言版本解析后传入（ACC-v2-confirm-07）；直接调用（dry-run、测试）时

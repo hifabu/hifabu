@@ -23,7 +23,7 @@ import { readEnv } from "../../core/src/env.mjs";
 import { closeSync, existsSync, openSync, readSync, readFileSync, statSync } from "node:fs";
 import { extname } from "node:path";
 import { open } from "../../core/src/index.mjs";
-import { aiGeneratedOfWork, BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
+import { aiLabelOf, BUILTIN_COVER_SLOTS } from "../../core/src/plan-rules.mjs";
 import { listSinceReached } from "../../core/src/contract.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { publishSubmissionLedger, resolvePublishCopy } from "../../core/src/publish-flow.mjs";
@@ -101,7 +101,7 @@ export function buildRequest({ copy, meta = {}, overrides = {}, visibility = "pu
     ...(scheduled ? { publishAt: new Date(scheduledAt).toISOString() } : {}),
     selfDeclaredMadeForKids: params.made_for_kids === true,
     embeddable: true,
-    containsSyntheticMedia: aiGeneratedOfWork(meta),
+    containsSyntheticMedia: aiLabelOf("youtube", { overrides, workMeta: meta }),
   };
   const language = /^[a-z]{2,3}(-[A-Za-z0-9]+)*$/.test(copy.language ?? "") ? copy.language : null; // 来自成片的语言版本；default 之类不传
   const snippet = {

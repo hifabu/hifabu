@@ -43,6 +43,7 @@ function actionsFor(root, flags = {}) {
     if (name === "currentService" && state === "business") assert.ok(existsSync(marker(root)));
     if (name === "profile" && state === "current" && flags.profileUnavailable) throw new Error("name is occupied");
     if (name === "currentService" && state === "stopped" && flags.unknownStop) return false;
+    if (name === "selfCheck" && flags.selfCheckFailure) return false;
     if (name === "database") assert.fail("database confirmation must only inspect");
     const staged = systemFile(root) + ".next";
     put(staged, JSON.stringify({ ...system, [name]: state }));
@@ -81,7 +82,7 @@ function snapshot(dir) {
   return entries;
 }
 
-function fixture(t, { maker = true } = {}) {
+function fixture(t, { maker = true, legacyService = "running" } = {}) {
   const root = mkdtempSync(join(tmpdir(), "home-migration-"));
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 40 }));
   const { legacy, current } = homePathLayouts(root);
@@ -129,14 +130,14 @@ function fixture(t, { maker = true } = {}) {
     db.close();
   }
   put(systemFile(root), JSON.stringify({
-    recovery: "absent", legacyService: "running", currentService: "stopped",
+    recovery: "absent", legacyService, currentService: "stopped",
     browsers: "running", database: "closed", profile: "legacy", path: "legacy", selfCheck: "pending",
   }));
   const snapshots = () => [snapshot(legacy.config), snapshot(legacy.state), snapshot(legacy.program)];
   return { root, legacy, current, makerRoot, snapshots };
 }
 
-function assertRolledBack(f, before, result, { maker = true } = {}) {
+function assertRolledBack(f, before, result, { maker = true, legacyService = "running" } = {}) {
   assert.equal(result.status, "rolled_back", JSON.stringify(result));
   assert.match(result.reason, /[\u4e00-\u9fff]/);
   assert.deepEqual(f.snapshots(), before);
@@ -145,7 +146,7 @@ function assertRolledBack(f, before, result, { maker = true } = {}) {
   assert.deepEqual(existsSync(f.current.state) ? readdirSync(f.current.state) : [], maker ? ["maker"] : []);
   assert.equal(existsSync(marker(f.root)), false);
   const system = json(systemFile(f.root));
-  assert.equal(system.legacyService, "running");
+  assert.equal(system.legacyService, legacyService);
   assert.equal(system.currentService, "stopped");
   assert.equal(system.path, "legacy");
   assert.equal(system.profile, "legacy");
@@ -274,5 +275,5 @@ async function testCrashSteps(t, steps) {
 
 export {
   actionsFor, assertCompleted, assertRolledBack, child, crash, dbQuery, fixture, json,
-  options, put, recoveryDir, relayRecord, snapshot, stateContents, systemFile, testCrashSteps,
+  options, phases, put, recoveryDir, relayRecord, snapshot, stateContents, systemFile, testCrashSteps,
 };

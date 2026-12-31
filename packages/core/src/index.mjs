@@ -405,7 +405,7 @@ export function isInitialised() {
       }
     } catch (err) {
       if (err.code === "ERR_SQLITE_ERROR" && (err.errcode & 0xff) === 5) { // SQLITE_BUSY, including recovery
-        throw Object.assign(new Error("数据库正忙，暂时无法确认是否已初始化", { cause: err }), { code: err.code });
+        throw Object.assign(new Error("数据库正忙，请再试一次", { cause: err }), { code: err.code });
       }
       return false;
     }

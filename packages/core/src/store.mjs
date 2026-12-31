@@ -3720,7 +3720,7 @@ function admit(row, { now, immediate, schedule }) {
   }
   if (INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform) &&
       (publishSubmissionLedger(row.platform).hasPublishClick(row.id) || row.error_code === "result_unconfirmed")) {
-    const message = intlReviewMessage(row.platform);
+    const message = internationalPublishReviewMessage(row.platform);
     transitionPublish(row.id, "notify_pending", {
       reason: "result_unconfirmed",
       patch: { approved_now: 0, error_code: "result_unconfirmed", error_message: message },
@@ -3830,7 +3830,7 @@ export function recordTikTokSubmission(publishId, submitted) {
   else open().prepare("DELETE FROM meta WHERE key = ?").run(tiktokSubmissionKey(publishId));
 }
 
-const intlReviewMessage = (platform) =>
+export const internationalPublishReviewMessage = (platform) =>
   `${platformName(platform)} 可能已收到这条稿。请先到平台核对发布结果，系统不会自动重发。`;
 const intlExecutionKey = (id) => `publish.execution.${id}`;
 const latestRunningEvent = (id) => open().prepare(
@@ -3894,7 +3894,7 @@ export function migrateInternationalSubmissions() {
         continue;
       }
       if (!submission && run && matchesInternationalExecution(run, row.started)) continue;
-      const message = intlReviewMessage(row.platform);
+      const message = internationalPublishReviewMessage(row.platform);
       if (row.state === "failed") {
         conn.prepare("UPDATE publish SET error_code='result_unconfirmed', error_message=?, updated_at=? WHERE id=?")
           .run(message, Date.now(), row.id);

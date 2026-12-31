@@ -24,7 +24,7 @@ import { createMakerInbox, createMakerReschedule } from "./maker-inbox.mjs";
 import { formatFeedback } from "../../core/src/stats-feedback.mjs";
 import { daemonSocketAddress, offlineError, probeDaemonSocket, readDaemonReady, startDaemon } from "../../core/src/daemon.mjs";
 import { platformLabel as rescheduleLabel } from "../../core/src/reschedule.mjs";
-import { statusSnapshot, getAccount, getPublish, getBinding, bindChannel, getFeishuSettings, patchFeishuSettings, getFeishuDelivery, patchFeishuDelivery, setAccountState, platformLabelOf, recordAccountHealth, recordAccountCredentialRef, recordPlatformUid, markAccountLoggedOut, resetStatsPush, uploadState } from "../../core/src/store.mjs";
+import { statusSnapshot, getAccount, getPublish, getBinding, bindChannel, getFeishuSettings, patchFeishuSettings, getFeishuDelivery, patchFeishuDelivery, setAccountState, platformLabelOf, recordAccountHealth, recordAccountCredentialRef, recordPlatformUid, markAccountLoggedOut, resetStatsPush, uploadState, internationalPublishReviewMessage } from "../../core/src/store.mjs";
 import { feishuState, reportCardFailed, reportCardSent } from "../../core/src/notify.mjs";
 import { readConfig, updateConfig, feishuProfileName, feishuAppId } from "../../core/src/config.mjs";
 import { fillAndSendCode, clickLoginButton, setInputValue, pageLoggedIn, readCreatorId } from "./login-xhs.mjs";
@@ -2425,10 +2425,17 @@ async function cmdPublish() {
     const mode = has("--now") ? "now" : when;
     const data = await send("publish.approve", { cutId, publishId, when: mode, ...(at != null ? { at } : {}), ...(seen?.length ? { seen } : {}) }, { log });
     if (human) {
-      if (data.blocked?.length) console.log(data.message ?? [`已确认 ${data.approved.length} 条`,
-        ...data.blocked.map((b) => `${platformLabelOf(b.platform)}：${b.reason}，没带上`)].join("；"));
+      if (data.blocked?.length) {
+        const confirmed = data.approved.filter((a) => a.state !== "notify_pending").length;
+        const message = confirmed === data.approved.length ? data.message : null;
+        console.log(message ?? [`已确认 ${confirmed} 条`,
+          ...data.blocked.map((b) => `${platformLabelOf(b.platform)}：${b.reason}，没带上`)].join("；"));
+      }
       const action = data.already ? "" : mode === "now" ? "现在发布 · " : "定时发布 · ";
-      for (const a of data.approved) console.log(`已确认 ${platformLabelOf(a.platform).padEnd(12)}${a.publishId}  ${a.waitingForLogin ? "重新登录后发布 · " : action}${a.scheduledAt ? fmtTime(a.scheduledAt) : "尽快"}${a.shifted ? `（原定 ${fmtTime(a.originalAt)}，已顺延）` : ""}`);
+      for (const a of data.approved) {
+        if (a.state === "notify_pending") console.log(`${a.publishId}：${internationalPublishReviewMessage(a.platform)}`);
+        else console.log(`已确认 ${platformLabelOf(a.platform).padEnd(12)}${a.publishId}  ${a.waitingForLogin ? "重新登录后发布 · " : action}${a.scheduledAt ? fmtTime(a.scheduledAt) : "尽快"}${a.shifted ? `（原定 ${fmtTime(a.originalAt)}，已顺延）` : ""}`);
+      }
       for (const x of data.held ?? []) console.log(`没发 ${platformLabelOf(x.platform)} ${x.publishId}：${x.reason}`);
       for (const x of data.incomplete ?? []) console.log(`还不能确认 ${platformLabelOf(x.platform)} ${x.publishId}：${x.reason}`);
       if (data.already) console.log(data.message);
@@ -2505,9 +2512,12 @@ async function cmdPublish() {
     const publishId = pos[2];
     if (!publishId) throw new Error(`用法：hifabu publish ${sub} <publishId>`);
     const data = await send(`publish.${sub}`, { publishId }, { log });
-    const status = sub === "manual" ? data.state : data.waitingForLogin ? "已确认，重新登录后发布" : "已确认现在发布";
-    if (human) console.log(`${publishId} → ${status}${data.next ? `。${data.next}` : ""}`);
-    else out(data);
+    if (!human) out(data);
+    else if (sub === "now" && data.state === "notify_pending") console.log(`${publishId}：${internationalPublishReviewMessage(data.platform)}`);
+    else {
+      const status = sub === "manual" ? data.state : data.waitingForLogin ? "已确认，重新登录后发布" : "已确认现在发布";
+      console.log(`${publishId} → ${status}${data.next ? `。${data.next}` : ""}`);
+    }
     return data;
   }
 

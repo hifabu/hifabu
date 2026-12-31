@@ -38,7 +38,7 @@ import { readConfig } from "./config.mjs";
 import { readEnv } from "./env.mjs";
 import { getAccount, getFeishuSettings, getFeishuDelivery, getRetiredBilibiliAiFollowup, patchFeishuDelivery, postStorageReady, getBinding, getChannelBoundary, getRelayState, inTransaction, withPublishWriteLock, confirmationCardVersions } from "./store.mjs";
 import { RETIRED_BILIBILI_AI_FOLLOWUP } from "./contract.mjs";
-import { confirmChoice, deletedDrafts, isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopyOfRow, publishBlockers, confirmationBlockers, blockedSentences, missingPlatformSettings, suggestedSchedule, youtubeVisibilityOf } from "./store.mjs";
+import { confirmChoice, deletedDrafts, isCutConfirmable, PER_ITEM_PLATFORMS, listGroups, effectiveCopyOfRow, publishBlockers, confirmationBlockers, blockedSentences, internationalPublishReviewMessage, missingPlatformSettings, suggestedSchedule, youtubeVisibilityOf } from "./store.mjs";
 import { activePublishVerification } from "./overview.mjs";
 import { aiGeneratedOfWork } from "./plan-rules.mjs";
 import { timeUnset } from "./time-source.mjs";
@@ -878,9 +878,16 @@ function resultFor(cmd, res, args, cutTitle, now, cutRows, key) {
   if (cmd === "publish.approve" && args.cutId) {
     const immediate = args.when === "now";
     const approved = r.approved ?? [];
-    const heldForLogin = approved.some((a) => a.waitingForLogin);
-    const lines = [`已确认 ${approved.length} 条${heldForLogin ? "。" : immediate ? "，现在发布：" : "，定时发布："}`];
-    for (const a of approved) lines.push(`${platformLabel(a.platform)}　${a.waitingForLogin ? reloginCardLine(a.platform, true) : immediate ? "现在发布" : formatWhen(a.scheduledAt, now)}`);
+    const confirmed = approved.filter((a) => a.state !== "notify_pending");
+    const needsReview = approved.filter((a) => a.state === "notify_pending");
+    const allNeedReview = needsReview.length > 0 && confirmed.length === 0;
+    const lines = [];
+    if (!allNeedReview) {
+      const heldForLogin = confirmed.some((a) => a.waitingForLogin);
+      lines.push(`已确认 ${confirmed.length} 条${heldForLogin ? "。" : immediate ? "，现在发布：" : "，定时发布："}`);
+      for (const a of confirmed) lines.push(`${platformLabel(a.platform)}　${a.waitingForLogin ? reloginCardLine(a.platform, true) : immediate ? "现在发布" : formatWhen(a.scheduledAt, now)}`);
+    }
+    for (const a of needsReview) lines.push(internationalPublishReviewMessage(a.platform));
     for (const x of r.removed ?? []) {
       const name = cutRows.find((row) => row.publish_id === x.publishId)?.display_name?.trim() || "账号";
       lines.push(`没带上：${platformLabel(x.platform)} ${name} 已从账号组移除`);
@@ -889,10 +896,13 @@ function resultFor(cmd, res, args, cutTitle, now, cutRows, key) {
     for (const x of r.held ?? []) lines.push(`等待确认：${cardGuidance(x.reason, WORK_PAGE_GUIDE)}`);
     if (r.incomplete?.length) lines.push(TIKTOK_PRIVACY_GUIDE);
     else if (r.perItem?.length) lines.push(TIKTOK_REVIEW_GUIDE);
-    return { title: `${cutTitle} · 已确认`, lines: [...lines, ...deleted] };
+    return { title: `${cutTitle} · ${allNeedReview ? "请核对发布结果" : "已确认"}`, lines: [...lines, ...deleted] };
   }
   const item = r.approved?.[0] ?? r;
   const who = platformLabel(item.platform ?? "xiaohongshu");
+  if (CONFIRM_COMMANDS.has(cmd) && item.state === "notify_pending") {
+    return { title: `${who} · 请核对发布结果`, lines: [internationalPublishReviewMessage(item.platform)] };
+  }
   if (item.waitingForLogin) return { title: `${who} · 已确认`, lines: [reloginCardLine(item.platform, true)] };
   if (cmd === "publish.approve") return { title: `${who} · 已确认`, lines: [`${who}　${formatWhen(item.scheduledAt, now)} 发。`] };
   if (cmd === "publish.now") return { title: `${who} · 现在发布`, lines: [`${who}　已确认现在发布。`] };

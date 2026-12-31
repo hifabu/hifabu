@@ -332,7 +332,7 @@ if (process.argv[2] === "--self-check-owner") {
       const second = launch(t, f, [cli, "serve", "--offline", "--port", "0"]);
       const loser = await Promise.race([first.done, second.done]);
       assert.equal(loser.code, 0, JSON.stringify(loser));
-      assert.match(loser.stderr, /已经在跑/);
+      assert.match(loser.stderr, /已经在跑/, JSON.stringify(loser));
       const ready = JSON.parse(readFileSync(f.current.daemonReady, "utf8"));
       assert.ok([first.proc.pid, second.proc.pid].includes(ready.pid));
       const winner = ready.pid === first.proc.pid ? first : second;

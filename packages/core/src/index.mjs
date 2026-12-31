@@ -394,8 +394,19 @@ export function isInitialised() {
     if (!existsSync(paths().db)) return false;
     try {
       const conn = open({ readonly: true });
-      return Boolean(conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get());
-    } catch {
+      // Two service starters can open a WAL database while SQLite is recovering it.
+      // Wait for that lock only during this probe, leaving the cached connection's timeout alone.
+      const { timeout } = conn.prepare("PRAGMA busy_timeout").get();
+      conn.exec(`PRAGMA busy_timeout = ${Math.max(timeout, 5000)}`);
+      try {
+        return Boolean(conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get());
+      } finally {
+        conn.exec(`PRAGMA busy_timeout = ${timeout}`);
+      }
+    } catch (err) {
+      if (err.code === "ERR_SQLITE_ERROR" && (err.errcode & 0xff) === 5) { // SQLITE_BUSY, including recovery
+        throw Object.assign(new Error("数据库正忙，暂时无法确认是否已初始化", { cause: err }), { code: err.code });
+      }
       return false;
     }
   } finally {

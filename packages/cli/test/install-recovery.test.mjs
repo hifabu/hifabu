@@ -221,11 +221,12 @@ async function waitCheckpoint(helper, path) {
   assert.ok(existsSync(path), helper.output());
 }
 
-test("ACC-brand-24 真实安装助手在每次备份及发布边界被强制结束后恢复", { timeout: 15000 }, async (t) => {
+test("ACC-brand-24 真实安装助手在每次备份及发布边界被强制结束后恢复", { timeout: 15000, concurrency: 3 }, async (t) => {
   const entries = ["node", join("bin", "biliup.exe"), "app"];
+  const cases = [];
   for (const phase of ["before-backup", "after-backup", "before-publish", "after-publish"]) {
     for (const entry of entries) {
-      await t.test(`${phase} ${entry}`, async (t) => {
+      cases.push(t.test(`${phase} ${entry}`, async (t) => {
         const f = tempHome(t);
         const prefix = f.current.program;
         if (phase === "after-backup" && entry === "app") {
@@ -254,9 +255,10 @@ test("ACC-brand-24 真实安装助手在每次备份及发布边界被强制结�
         assert.equal(recovered.code, 0, recovered.stdout + recovered.stderr);
         for (const file of entries) assert.equal(readFileSync(itemFile(prefix, file), "utf8"), "old:" + file);
         assert.ok(!existsSync(f.recovery));
-      });
+      }));
     }
   }
+  await Promise.all(cases);
 });
 
 test("ACC-brand-24 强制结束在写安装恢复记录前，下一条命令清理暂存", { timeout: 8000 }, async (t) => {

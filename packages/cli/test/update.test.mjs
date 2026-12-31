@@ -13,7 +13,7 @@ import { DatabaseSync } from "node:sqlite";
 import { tmpdir, platform, arch } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { fakeRelease, installTestScope, legacyTemplate, NODE_VERSION, useLegacyEntry } from "../../core/test/install-fixtures.mjs";
+import { fakeRelease, installTestScope, legacyTemplate, NODE_VERSION, shellLauncher, useLegacyEntry } from "../../core/test/install-fixtures.mjs";
 
 const posixOnly = process.platform === "win32" && "requires the POSIX installer, service managers and shell-based release fixtures; Windows release is covered by #1021";
 
@@ -343,8 +343,27 @@ async function assertUpdateInLegacyHome(t, { release, version, commit, oldStampO
   writeFileSync(join(maker, "keep.txt"), "maker data");
   h.prefix = prefix;
   servedRelease = release;
-  const installed = await sh(h, "bash", [INSTALL_SH]);
-  assert.equal(installed.code, 0, installed.stdout + installed.stderr);
+  if (linkedPrefix) {
+    // Seed a real installed publisher, independent of the old tag and without
+    // running a third install transaction before the two updates under test.
+    const app = join(prefix, "app");
+    mkdirSync(app);
+    tar(["-xzf", join(WORK, `${release}.tar.gz`), "-C", app, "--strip-components=1"]);
+    cpSync(join(WORK, "node-pkg", "node"), join(prefix, "node"), { recursive: true });
+    mkdirSync(join(prefix, "bin"));
+    writeFileSync(hifabuOf(h), shellLauncher(), { mode: 0o755 });
+    symlinkSync("hifabu", vkOf(h));
+    const build = JSON.stringify({ commit, version, release: version });
+    writeFileSync(oldStamp, build);
+    writeFileSync(newStamp, build);
+    const initialized = await hifabu(h, "init");
+    assert.equal(initialized.code, 0, initialized.stdout + initialized.stderr);
+    const registered = await hifabu(h, "service", "install", "--port", String(h.port), "--offline");
+    assert.equal(registered.code, 0, registered.stdout + registered.stderr);
+  } else {
+    const installed = await sh(h, "bash", [INSTALL_SH]);
+    assert.equal(installed.code, 0, installed.stdout + installed.stderr);
+  }
   if (oldStampOnly && oldSource.status !== 0) rmSync(newStamp);
   else if (oldStampOnly) assert.ok(!existsSync(newStamp), "0.4.45 安装器只生成旧构建戳");
   assert.equal(appVersion(h), version);

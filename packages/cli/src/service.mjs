@@ -105,6 +105,7 @@ async function withChange(env, operation, options = {}) {
         sweepInstallStages(scope);
         await resumeInstallation(scope, options.reinstall);
       }
+      guardChange();
       const use = !scope.inherited && options.sharedUse ? await acquireHomeUse(env, { program: true }) : null;
       try {
         return await operation(scope);
@@ -124,9 +125,9 @@ async function withInstallInterrupt(operation) {
     get signal() { return signal; },
     get recovering() { return recovering; },
     request(name) {
-      if (signal || recovering) return;
+      if (signal) return;
       signal = name;
-      interruption.forward?.();
+      if (!recovering) interruption.forward?.();
     },
     check() {
       if (signal && !recovering) {
@@ -1933,6 +1934,7 @@ async function applyUpdateWithSignal({ log = () => {}, env = process.env, reques
           ...(meta?.manager ? { HIFABU_SERVICE_MANAGER: meta.manager } : {}),
         };
         let legacyInstall;
+        const originalApp = updates.installFileIdentity(layout.app);
         try {
           if (!prepared) {
             legacyInstall = runInstall(installer, { ...scope.env, ...options }, log);
@@ -1964,7 +1966,7 @@ async function applyUpdateWithSignal({ log = () => {}, env = process.env, reques
           await (prepared ?? legacyInstall)?.finished;
           const back = await interruption.recover(async () => {
             if (pendingInstall(scope)) return { restored: await recoverInstallation(scope) };
-            if (legacyInstall && existsSync(join(layout.prefix, "app.prev"))) {
+            if (legacyInstall && originalApp && updates.matchesInstallIdentity(join(layout.prefix, "app.prev"), originalApp)) {
               return { restored: Boolean((await restorePrev(layout, previous, scope.env)).up) };
             }
             return { untouched: true };

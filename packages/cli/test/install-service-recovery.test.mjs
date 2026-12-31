@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as httpServer } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -56,11 +56,22 @@ async function reservePort() {
   return port;
 }
 
-function copyApp(app, version) {
-  cpSync(join(repo, "packages"), join(app, "packages"), {
-    recursive: true,
-    filter: (path) => !/[\\/](test|node_modules)(?:[\\/]|$)/.test(path),
-  });
+function linkRuntime(source, target) {
+  mkdirSync(target, { recursive: true });
+  for (const entry of readdirSync(source, { withFileTypes: true })) {
+    const from = join(source, entry.name);
+    const to = join(target, entry.name);
+    if (entry.isDirectory()) {
+      if (!["test", "node_modules"].includes(entry.name)) linkRuntime(from, to);
+    } else {
+      try { linkSync(from, to); }
+      catch { copyFileSync(from, to); }
+    }
+  }
+}
+
+function copyApp(app, version, runtime) {
+  linkRuntime(runtime, join(app, "packages"));
   const pkg = JSON.parse(readFileSync(join(repo, "package.json"), "utf8"));
   put(join(app, "package.json"), JSON.stringify({ ...pkg, version }));
   put(join(app, ".hifabu-build.json"), JSON.stringify({ commit: sha(version).slice(0, 40), version }));
@@ -85,6 +96,8 @@ async function fixture(t) {
   const port = await reservePort();
   const { current, legacy } = homePathLayouts(root);
   const directory = migrationDirectory(root);
+  const runtime = join(root, "runtime");
+  linkRuntime(join(repo, "packages"), runtime);
   const env = {
     ...process.env, HOME: root, USERPROFILE: root, HIFABU_HOME: root, HIFABU_PREFIX: current.program,
     HIFABU_OFFLINE: "1", HIFABU_SERVICE_MANAGER: "detach", HIFABU_PORT: String(port),
@@ -150,13 +163,13 @@ async function fixture(t) {
     const checkpoint = join(root, name + ".checkpoint");
     return { ...env, HFR_POINT: point, HFR_CHECKPOINT: checkpoint, HFR_PREFIX: current.program };
   };
-  return { env, directory, current, legacy, port, root, hook, helper, settings, recovery: join(directory, "install.recovery.json") };
+  return { env, directory, current, legacy, port, root, runtime, hook, helper, settings, recovery: join(directory, "install.recovery.json") };
 }
 
 function inputs(f, name, version, { node = false, cancelFile } = {}) {
   const download = join(f.root, name);
   const app = join(download, "app");
-  copyApp(app, version);
+  copyApp(app, version, f.runtime);
   const nodeDir = node ? join(download, "node") : null;
   if (node) prepareNode(nodeDir);
   const file = join(download, "inputs.json");
@@ -173,7 +186,7 @@ async function cmd(t, f, ...args) {
 }
 
 async function initialService(t, f) {
-  copyApp(join(f.current.program, "app"), "1.0.0");
+  copyApp(join(f.current.program, "app"), "1.0.0", f.runtime);
   prepareNode(join(f.current.program, "node"));
   for (const args of [["init"], ["service", "install", "--port", String(f.port), "--offline"]]) {
     const setup = await cmd(t, f, ...args);

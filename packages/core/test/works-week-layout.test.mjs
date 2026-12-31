@@ -129,6 +129,22 @@ test("ACC-layout-05 今天和现在有标记，过去的钟点变淡", async () 
   assert.doesNotMatch(cell(html, "2026-12-03", 8).cls, /past|today/);
 });
 
+test("ACC-words-05 周历和月历的稿件提示保留暂停状态，只替换旧待确认用词", async () => {
+  const rows = [
+    row("paused", 3, 20, { cal: "wait", calLabel: "暂停中", paused: true }),
+    row("waiting", 3, 19, { cal: "wait", calLabel: "等你确认", platform: "tiktok" }),
+  ];
+  for (const [view, cardClass] of [["week", "wcard"], ["month", "mcard"]]) {
+    const page = await renderWeek(rows, { hash: `#view=${view}` });
+    const titles = [...page.list().matchAll(/<div class="[wm]card[^"]*" data-card="[^"]*" title="([^"]*)"/g)]
+      .map((match) => match[1]);
+    assert.match(page.list(), new RegExp(`class="${cardClass} wait"`));
+    assert.ok(titles.some((title) => title.endsWith("B站 20:00 暂停中")), view);
+    assert.ok(titles.some((title) => title.endsWith("TikTok 19:00 等待确认")), view);
+    assert.ok(titles.every((title) => !title.includes("等你确认")), view);
+  }
+});
+
 test("ACC-layout-05 能换周，「今天」回到本周", async () => {
   const page = await renderWeek([row("p1", 9, 20)]);
   assert.match(page.nav(), /11 月 30 日 – 12 月 6 日/);

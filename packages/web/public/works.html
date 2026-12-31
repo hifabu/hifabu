@@ -301,7 +301,7 @@ button.tm:hover,button.tm[aria-expanded=true]{background:rgb(26 28 31/.08);text-
     // 改时间：打开的小窗、正在拖的卡、提交中、结果还没查清的请求、刚改过的稿。
     pop: null, press: null, drag: null, skipClick: false, busy: false, sending: null, saving: new Set(), moved: new Set(), unsure: [], toast: null,
   };
-  const calendarLabel = (row) => row.cal === "wait" ? "等待确认" : row.calLabel;
+  const calendarLabel = (row) => row.calLabel === "等你确认" ? "等待确认" : row.calLabel;
   const keyOf = (w) => w.status?.key ?? "none";
 
   const isPublished = (p) => PUBLISHED.has(p.state) && !(forcedPrivate(p) && p.ackedAt == null);

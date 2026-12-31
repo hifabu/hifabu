@@ -12,7 +12,7 @@ import { eventForTransition, isKnownEvent } from "./events.mjs";
 import { CLICK_LEDGERS, publishClickLedger, publishSubmissionLedger, usesSubmissionLedger } from "./publish-flow.mjs";
 import { backfillTimeSource } from "./time-source.mjs";
 import { RETIRED_BILIBILI_AI_FOLLOWUP } from "./contract.mjs";
-import { frozenDeliveryOverrides, migrateAccountPosts, migrateDouyinPauses, migratePublishedEditBases, migrateRemovedAccountDrafts, migrateShipinhaoDrafts, recordPublishedPost } from "./store.mjs";
+import { assertPublishNotDeleted, frozenDeliveryOverrides, inTransaction, installDeletionRebuildGuard, migrateAccountPosts, migrateDouyinPauses, migratePublishedEditBases, migrateRemovedAccountDrafts, migrateShipinhaoDrafts, recordPublishedPost, publishNotDeleted } from "./store.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCHEMA = join(HERE, "schema.sql");
@@ -107,6 +107,7 @@ export function migrate() {
   }
   addMissingColumns(conn);
   conn.exec(schema); // 幂等：补齐第一遍因缺列而没建成的索引
+  migratePublishDeletion(conn, schema);
   backfillCuts(conn);
   dropLegacyPublishUnique(conn);
   // An interrupted legacy rebuild must still be readable by publishers whose
@@ -130,6 +131,24 @@ export function migrate() {
     /* ignore */
   }
   return p;
+}
+
+function migratePublishDeletion(conn, schema) {
+  const trigger = schema.match(/CREATE TRIGGER IF NOT EXISTS trg_deleted_publish_state[^;]+; END;/)?.[0];
+  if (!trigger) throw new Error("schema.sql 缺少平台稿删除保护");
+  inTransaction(() => {
+    if (conn.prepare("SELECT sql FROM sqlite_schema WHERE name = 'trg_deleted_publish_state'").get()?.sql !==
+        trigger.replace(" IF NOT EXISTS", "").slice(0, -1)) {
+      conn.exec("DROP TRIGGER IF EXISTS trg_deleted_publish_state");
+      conn.exec(trigger);
+    }
+    // 旧记录仍有本地效力。旧库没有记录删除时的云端账号，不能用现在登录的账号补填。
+    conn.exec("INSERT OR IGNORE INTO publish_deletion_push (publish_id) SELECT publish_id FROM publish_deletion");
+    if (conn.prepare("SELECT 1 FROM publish_deletion LIMIT 1").get()) installDeletionRebuildGuard(conn);
+    conn.exec(`UPDATE run SET state = 'canceled', lease_until = NULL, last_error = '这条平台稿已经删除'
+      WHERE target_type = 'publish' AND NOT ${publishNotDeleted("target_id")}
+        AND (kind IN ('publish', 'collect') AND state = 'queued' OR kind = 'publish' AND state = 'running')`);
+  }, { immediate: true });
 }
 
 /** 已经挂着的 B 站字幕和 AI 声明提醒随升级关闭，保留历史记录。 */
@@ -453,6 +472,7 @@ export function transitionPublish(publishId, to, { reason = null, patch = {}, in
   const conn = open();
   const row = conn.prepare("SELECT * FROM publish WHERE id = ?").get(publishId);
   if (!row) throw new Error(`没有这条发布：${publishId}`);
+  assertPublishNotDeleted(row);
   const transitions = PUBLISH_TRANSITIONS[row.state] ?? [];
   let allowed = transitions;
   if (row.state === "queued") {
@@ -515,6 +535,9 @@ export function transitionPublish(publishId, to, { reason = null, patch = {}, in
 /** Enqueue work. One queued run per (kind, target) keeps retries from piling up. */
 export function enqueue({ kind, targetType, targetId, lane = null, priority = 100, runAfter = null }) {
   const conn = open();
+  if (targetType === "publish" && ["publish", "collect"].includes(kind)) {
+    assertPublishNotDeleted({ id: targetId });
+  }
   const existing = conn
     .prepare("SELECT id FROM run WHERE kind=? AND target_type=? AND target_id=? AND state IN ('queued','running')")
     .get(kind, targetType, targetId);

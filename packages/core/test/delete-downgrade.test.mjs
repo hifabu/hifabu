@@ -341,3 +341,68 @@ for (const [format, firstOnOld] of [["v1", false], ["旧清单", false], ["旧�
     assert.ok(delivery.manifest && delivery.blobs.length, "当前询问的投递内容完整留在本机");
   });
 }
+
+test("ACC-delete-07/18 旧触发器升级和 publish 重建后，真实旧版也不能改变已删除的发布或领取任务", async () => {
+  const home = useHome("published-rebuild");
+  const groupId = store.addGroup({ name: "已发布退回组" }).id;
+  const work = store.upsertWork({ title: "已发布退回", source: video("published.mp4"),
+    cuts: [{ title: "长片", versions: [{ language: "zh", asset: video("published.mp4") }] }] });
+  const cutId = store.showWork(work.id).cuts[0].id;
+  const accountId = store.addAccount({ platform: "bilibili", handle: "@published", groupId }).id;
+  const draft = store.createPublish({ workId: work.id, cutId, accountId, mode: "auto", scheduledAt: Date.now() - 1000 });
+  const publishId = draft.id;
+  core.transitionPublish(publishId, "queued");
+  core.transitionPublish(publishId, "auto_running");
+  const publishedAt = Date.now() - 1000;
+  const externalId = "BV1234567890";
+  core.transitionPublish(publishId, "published_limited", { patch: { published_at: publishedAt, external_id: externalId } });
+  const run = core.enqueue({ kind: "publish", targetType: "publish", targetId: publishId, lane: accountId });
+  const conn = core.open();
+
+  // Model a database written before this upgrade, with a legacy trigger and a pre-existing record.
+  conn.exec(`DROP TRIGGER trg_deleted_publish_state;
+    DROP TRIGGER trg_deleted_publish_queue;
+    DROP TRIGGER trg_publish_deletion_push;
+    DROP TABLE publish_deletion_push;
+    CREATE TRIGGER trg_deleted_publish_state BEFORE UPDATE OF state ON publish
+    WHEN NEW.state != 'canceled' AND EXISTS (SELECT 1 FROM publish_deletion WHERE publish_id = NEW.id)
+    BEGIN SELECT RAISE(ABORT, '这条平台稿已经删除，不能恢复或发布'); END;`);
+  conn.prepare("INSERT INTO publish_deletion VALUES (?,?,?,?)").run(publishId, work.id, "historical", publishedAt + 1);
+  usePreDeliveryOrderPublishTable(conn);
+  core.migrate();
+  assert.equal(core.open().prepare("SELECT state FROM run WHERE id=?").get(run).state, "canceled");
+  assert.equal(core.open().prepare("SELECT cloud_account FROM publish_deletion_push WHERE publish_id=?").get(publishId).cloud_account, null);
+  for (const state of ["canceled", "published", "queued"]) {
+    assert.throws(() => core.open().prepare("UPDATE publish SET state=? WHERE id=?").run(state, publishId), DELETED);
+  }
+
+  const downgrade = `
+    const { publishId, accountId } = args;
+    const db = core.open();
+    const claimed = [];
+    const r = runner.createRunner({ handlers: { publish: async (job) => { claimed.push(job.target_id); } }, log: () => {} });
+    await r.tick();
+    r.stop();
+    return {
+      claimed,
+      restore: await attempt(() => handlers["publish.restore"]({ publishId })),
+      retry: await attempt(() => handlers["publish.retry"]({ publishId })),
+      release: await attempt(() => handlers["publish.release"]({ publishId })),
+      enqueue: await attempt(() => core.enqueue({ kind: "publish", targetType: "publish", targetId: publishId, lane: accountId })),
+      cancel: await attempt(() => db.prepare("UPDATE publish SET state='canceled' WHERE id=?").run(publishId)),
+      row: db.prepare("SELECT state, published_at, external_id FROM publish WHERE id=?").get(publishId),
+    };
+  `;
+  for (let i = 0; i < 2; i++) {
+    const result = await old(home, downgrade, { publishId, accountId });
+    assert.deepEqual(result.claimed, []);
+    assert.match(result.restore.error, /已经发出.*不能恢复/);
+    assert.match(result.retry.error, /已经发布成功/);
+    for (const action of ["release", "enqueue", "cancel"]) assert.match(result[action].error, DELETED, action);
+    assert.deepEqual(result.row, { state: "published_limited", published_at: publishedAt, external_id: externalId });
+  }
+  core.migrate();
+  assert.equal(store.isPublishDeleted(publishId), true);
+  assert.deepEqual(store.listCalendarPublishes({ groupId }), []);
+  assert.throws(() => mk()["publish.restore"]({ publishId }), { code: "publish_deleted" });
+});

@@ -50,7 +50,7 @@ const queuedReason = (publishId) =>
 function blockReason(facts, row, now) {
   const no = (reason, code = "E_NOT_RESCHEDULABLE") => ({ code, reason });
   const account = facts.accounts.get(row.account_id);
-  if (row.state === "canceled" && isPublishDeleted(row.id)) return no(deletedMessage({ platform: account?.platform }), "E_STALE");
+  if (isPublishDeleted(row.id)) return no(deletedMessage({ platform: account?.platform }), "E_STALE");
   const runs = facts.runs.get(row.id) ?? [];
   if (runs.some((r) => r.state === "running")) return no("已经开始发布", "publish_started");
   if (row.state === "pending_confirm") return null;
@@ -283,20 +283,22 @@ function apply({ requestId, content }, { origin, now, delivery }) {
 
   // 先排除这次移动的稿原来占用的时段。
   const moving = new Set(items.map((i) => i.publishId));
-  const takenOf = (accountId) => takenSlots(accountId, "").filter((slot) => !moving.has(slot.publishId)).map((slot) => slot.t);
+  const slotsOf = (accountId) => takenSlots(accountId, "").filter((slot) => !moving.has(slot.publishId));
   // 没人定过时间的稿，选的时间和建议一样也算选过；撤销时按记录恢复来源。这两种时间不动也要写库。
   const changesSource = (row) => originals.has(row.id)
     ? timeSourceOf(row) !== originals.get(row.id).timeSource
     : !shifting && row.state === "pending_confirm" && (delivery ? timeSourceOf(row) !== "user" : timeUnset(row));
-  const entries = items.map((item, i) => ({
-    row: rows[i],
-    accountId: rows[i].account_id,
-    rules: planRules(facts.accounts.get(rows[i].account_id).platform),
-    at: targets[i].at,
-    wall: targets[i].wall,
-    moved: targets[i].at !== item.at || !targets[i].exists || changesSource(rows[i]),
-    taken: takenOf(rows[i].account_id),
-  }));
+  const entries = items.map((item, i) => {
+    const row = rows[i];
+    const slots = slotsOf(row.account_id);
+    return {
+      row, accountId: row.account_id, slots,
+      rules: planRules(facts.accounts.get(row.account_id).platform),
+      at: targets[i].at, wall: targets[i].wall,
+      moved: targets[i].at !== item.at || !targets[i].exists || changesSource(row),
+      taken: slots.map((slot) => slot.t),
+    };
+  });
 
   const missing = entries.filter((_, i) => !targets[i].exists);
   if (missing.length) {

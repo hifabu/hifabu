@@ -24,12 +24,17 @@ const { call } = await import("../../cli/src/client.mjs");
 const { createRunner } = await import("../src/runner.mjs");
 const { startDaemon } = await import("../src/daemon.mjs");
 const { cardCallbackValue, findCommand } = await import("../src/commands.mjs");
-const { handleCardEvent } = await import("../src/notify.mjs");
+const { deliverPending, handleCardEvent } = await import("../src/notify.mjs");
 const { ROUTES } = await import("../src/routes.mjs");
 const { applyApproval, signApproval } = await import("../src/approval.mjs");
 const { updateConfig } = await import("../src/config.mjs");
 const { AdapterError } = await import("../src/errors.mjs");
-const { applyPublishError, publishClickLedger, publishSubmissionLedger } = await import("../src/publish-flow.mjs");
+const { applyPublishError, applyPublishResult, applyTerminalFailure, recordSnapshot, publishClickLedger, publishSubmissionLedger } = await import("../src/publish-flow.mjs");
+
+const { baselineFor, play24hOf } = await import("../src/baseline.mjs");
+const { buildBootstrap } = await import("../src/overview.mjs");
+const { sweepAccountLists } = await import("../src/scheduler.mjs");
+const { takenSlots } = await import("../src/schedule-rules.mjs");
 
 const PLATFORMS = ["bilibili", "xiaohongshu", "douyin", "shipinhao", "youtube", "tiktok", "tiktok-api"];
 const handlers = createCoreHandlers({ adapters: PLATFORMS.map((platform) => ({ platform, adapter: { ready: () => null } })), log: () => {} });
@@ -814,10 +819,13 @@ test("ACC-delete-05 领任务时跳过已删除的稿，别的任务照常领", 
   const id = f.draft("bilibili");
   const other = f.draft("xiaohongshu");
   remove({ publishId: id });
-  // 模拟旧版留下的排队任务：删除记录落库前就在。
+  // 直接注入旧版遗留的排队任务，测试实际领取逻辑，避免新版入队或迁移先把它处理掉。
+  const { sql: guard } = db().prepare("SELECT sql FROM sqlite_schema WHERE name='trg_deleted_publish_run'").get();
   db().exec("DROP TRIGGER trg_deleted_publish_run");
-  const stale = core.enqueue({ kind: "publish", targetType: "publish", targetId: id, lane: f.accounts.bilibili });
-  core.migrate();
+  const stale = core.newId("run");
+  db().prepare(`INSERT INTO run (id, kind, target_type, target_id, lane, priority, created_at)
+    VALUES (?,'publish','publish',?,?,100,?)`).run(stale, id, f.accounts.bilibili, Date.now());
+  db().exec(guard);
   move(other, "queued");
   const live = core.enqueue({ kind: "publish", targetType: "publish", targetId: other, lane: f.accounts.xiaohongshu });
   const runner = createRunner({ handlers: {}, log: () => {} });
@@ -1064,7 +1072,8 @@ test("ACC-delete-07 数据库只多了记录表、索引和触发器；旧库重
   core.migrate();
   assert.doesNotMatch(db().prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'publish'").get().sql, /UNIQUE \(work_id, account_id\)/);
   const triggers = db().prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'trg_deleted_%'").all();
-  assert.equal(triggers.length, 10);
+  assert.equal(triggers.length, 11);
+  assert.ok(triggers.some(({ name }) => name === "trg_deleted_publish_queue"));
   assert.throws(() => db().prepare("DELETE FROM publish_deletion WHERE publish_id = ?").run(id), /删除记录不能去掉/);
   assert.throws(() => db().prepare("UPDATE publish SET state = 'queued' WHERE id = ?").run(id), /已经删除/);
 });
@@ -1714,3 +1723,210 @@ for (const platform of ["youtube", "tiktok", "tiktok-api"]) {
     });
   }
 }
+
+// 模拟下一阶段写入的删除记录：本单命令仍必须拒绝删除已发布稿。
+const markPublishedDeleted = (publishId) => {
+  db().prepare("INSERT INTO publish_deletion (publish_id, work_id, list_version, deleted_at) VALUES (?,?,?,?)")
+    .run(publishId, row(publishId).work_id, "fixture", Date.now());
+};
+
+function publishFixture(publishId, publishedAt, externalId, state = "published") {
+  move(publishId, "queued", "auto_running");
+  core.transitionPublish(publishId, state, { patch: { published_at: publishedAt, external_id: externalId } });
+}
+
+test("ACC-delete-18 已发布稿从作品、日历、今天和数据查询消失，保留排期占用和其他作品的排名", () => {
+  const f = fixture(["删除的成片", "还在的成片"]);
+  const day = 86400e3;
+  const at = Date.now() - 3 * day;
+  const deleted = f.draft("bilibili", { at });
+  const live = f.draft("bilibili", { cut: 1, at });
+  const accountId = f.accounts.bilibili;
+  const externalId = "BV0123456789";
+  publishFixture(deleted, at, externalId);
+  publishFixture(live, at + 3600e3, "BV1123456789");
+  recordSnapshot({ publishId: deleted, source: "api", status: "ok", metrics: { play: 600 }, capturedAt: at + day });
+  recordSnapshot({ publishId: live, source: "api", status: "ok", metrics: { play: 200 }, capturedAt: at + day + 3600e3 });
+  const post = db().prepare("SELECT id FROM post WHERE publish_id=?").get(deleted).id;
+  const list = (seen, total) => store.recordListPage(accountId, [
+    { externalId, title: "已删除平台作品", publishedAt: at, source: "api", metrics: { play: total } },
+    ...Array.from({ length: 4 }, (_, i) => ({
+      externalId: `unlinked-${i}`, title: `账号作品 ${i}`, publishedAt: at, source: "api", metrics: { play: i + 1 },
+    })),
+  ], { capturedAt: seen, followersTotal: total });
+  list(at + day + 3600e3, 800);
+  list(at + 2 * day, 900);
+  assert.equal(handlers["stats.posts"]({ group: f.groupId }).rows.find((p) => p.publishId === live).ranks.play.of, 6);
+  assert.equal(baselineFor({ publishId: live, accountId, publishedAt: at + 3600e3 }).historyCount, 1);
+  const totals = () => handlers["stats.daily"]({ group: f.groupId, metric: "fans_delta" });
+  const followers = totals();
+  assert.ok(followers.accounts.length);
+  const beforePlay = handlers["stats.daily"]({ group: f.groupId, metric: "play" });
+  const count = buildBootstrap().rollup.counts.publishedPublishes;
+  const before = row(deleted);
+
+  markPublishedDeleted(deleted);
+
+  assert.deepEqual(row(deleted), before);
+  assert.equal(buildBootstrap().rollup.counts.publishedPublishes, count - 1);
+  assert.deepEqual(store.showWork(f.workId).cuts.flatMap((cut) => cut.publishes.map(({ id }) => id)), [live]);
+  assert.deepEqual(handlers["work.list"]({ group: f.groupId }).works.find((w) => w.id === f.workId).platformList.map((p) => p.publishId), [live]);
+  assert.ok(!JSON.stringify(handlers.today({ group: f.groupId })).includes(deleted));
+  const calendar = handlers["publish.list"]({ group: f.groupId, from: at, to: at + 3600e3 });
+  assert.deepEqual(calendar.rows.map((r) => r.id), [live]);
+  assert.equal(calendar.quota[0].used, 2);
+  const slot = takenSlots(accountId, "").find((item) => item.t === at);
+  assert.deepEqual(slot, { t: at, state: "published", message: "这条作品已在 Hifabu 删除，但已发布，仍计入排期规则" });
+  assert.ok(!JSON.stringify(handlers["schedule.list"]({ group: f.groupId, from: at, to: at + 3600e3 })).includes(deleted));
+  assert.deepEqual(handlers["stats.works"]({ group: f.groupId }).rows.map((r) => r.publishId), [live]);
+  assert.deepEqual(handlers["stats.series"]({ publishId: deleted }).points, []);
+  assert.equal(play24hOf(deleted, at), null);
+  assert.equal(baselineFor({ publishId: live, accountId, publishedAt: at + 3600e3 }).historyCount, 0);
+  assert.deepEqual(totals(), followers);
+  assert.notDeepEqual(handlers["stats.daily"]({ group: f.groupId, metric: "play" }), beforePlay);
+  assert.equal(handlers["stats.posts"]({ group: f.groupId }).rows.find((p) => p.publishId === live).ranks.play.of, 5);
+  assert.deepEqual(handlers["stats.post"]({ id: db().prepare("SELECT id FROM post WHERE publish_id=?").get(live).id }).ranks.play, { rank: 1, of: 5 });
+  assert.throws(() => handlers["stats.post"]({ id: post }), /没有这条作品/);
+  assert.ok(!store.feedbackRecords({ groupId: f.groupId }).posts.some((p) => p.externalId === externalId));
+  assert.ok(!store.statsPushPosts([accountId], Date.now()).some((p) => p.external_id === externalId));
+  assert.ok(!store.collectDetailCandidates(accountId, Date.now()).includes(externalId));
+  const snapshots = db().prepare("SELECT * FROM post_snapshot WHERE post_id=?").all(post);
+  store.recordListPostDetail(accountId, externalId, { capturedAt: Date.now(), metrics: { play: 999 }, fields: ["play"] });
+  list(Date.now(), 1000);
+  assert.deepEqual(db().prepare("SELECT * FROM post_snapshot WHERE post_id=?").all(post), snapshots);
+});
+
+test("ACC-delete-18 列表按账号和编号拦截删除记录，异账号和同名不同编号照常记入", () => {
+  const f = fixture(["同名", "另一支成片"]);
+  const deleted = f.draft("bilibili");
+  const other = f.draft("bilibili", { cut: 1 });
+  const noId = f.draft("shipinhao");
+  const otherGroup = store.addGroup({ name: "异账号组" }).id;
+  const anotherAccount = store.addAccount({ platform: "bilibili", handle: "@different-account", groupId: otherGroup }).id;
+  const at = Date.now();
+  const externalId = "BV0123456789";
+  publishFixture(deleted, at, externalId);
+  publishFixture(other, at, externalId);
+  publishFixture(noId, at, "同名");
+  markPublishedDeleted(deleted);
+  markPublishedDeleted(noId);
+  // 模拟早期列表留过一条尚未关联任何发布稿的同编号作品。
+  db().prepare("UPDATE post SET publish_id=NULL WHERE publish_id=?").run(deleted);
+  const item = { externalId, title: "同名", source: "api", publishedAt: at, metrics: { play: 99 } };
+  store.recordListPage(f.accounts.bilibili, [item], { capturedAt: at + 1 });
+  assert.equal(db().prepare("SELECT publish_id FROM post WHERE account_id=? AND external_id=?").get(f.accounts.bilibili, externalId).publish_id, null);
+  assert.ok(!handlers["stats.posts"]({ group: f.groupId }).rows.some((p) => p.externalId === externalId));
+  store.recordListPage(anotherAccount, [item], { capturedAt: at + 1 });
+  store.recordListPage(f.accounts.shipinhao, [{ ...item, externalId: "actual-platform-id" }], { capturedAt: at + 1 });
+  assert.deepEqual(handlers["stats.posts"]({ group: f.groupId }).rows.map((p) => p.accountId), [f.accounts.shipinhao]);
+  assert.deepEqual(handlers["stats.posts"]({ group: otherGroup }).rows.map((p) => p.accountId), [anotherAccount]);
+  db().prepare("DELETE FROM post WHERE account_id=? AND external_id=?").run(f.accounts.bilibili, externalId);
+  store.recordListPage(f.accounts.bilibili, [item], { capturedAt: at + 2 });
+  assert.equal(db().prepare("SELECT id FROM post WHERE account_id=? AND external_id=?").get(f.accounts.bilibili, externalId), undefined);
+});
+
+test("ACC-delete-18 已发布稿拒绝重试、恢复、核实、审批和旧卡，迟到的成功或失败都不改稿", async (t) => {
+  const f = fixture();
+  const publishId = f.draft("bilibili");
+  publishFixture(publishId, Date.now(), "BV0123456789", "published_limited");
+  const token = signApproval({ publishId });
+  const restoreRun = core.enqueue({ kind: "publish", targetType: "publish", targetId: publishId, lane: f.accounts.bilibili });
+  const collectRun = core.enqueue({ kind: "collect", targetType: "publish", targetId: publishId, lane: f.accounts.bilibili });
+  const operator = "offline-deleted-published";
+  store.bindChannel("feishu", "notification-boundary");
+  store.unbindChannel("feishu");
+  store.bindChannel("feishu", operator);
+  const binding = store.getBinding("feishu");
+  const note = core.emit({ type: "publish.needs_followup", publishId, payload: { kind: "notes", hint: "不应发出" } });
+  const before = row(publishId);
+  markPublishedDeleted(publishId);
+  const codes = { code: "publish_deleted" };
+  for (const cmd of ["publish.retry", "publish.restore", "publish.drop", "publish.release", "publish.confirm", "approval.link",
+    "publish.approve", "publish.now", "publish.manual", "publish.skip", "publish.unskip", "collect.now", "publish.ack"]) {
+    assert.throws(() => handlers[cmd]({ publishId }), codes, cmd);
+  }
+  for (const decision of ["retry", "cancel"]) assert.throws(() => applyApproval(token, decision), codes);
+  assert.throws(() => db().prepare("UPDATE publish SET state='canceled' WHERE id=?").run(publishId), /已经删除/);
+  assert.throws(() => db().prepare("UPDATE publish SET state='published' WHERE id=?").run(publishId), /已经删除/);
+  assert.throws(() => core.enqueue({ kind: "publish", targetType: "publish", targetId: publishId }), codes);
+  const result = { id: "BV9876543210", url: "https://www.bilibili.com/video/BV9876543210", visibility: "public", state: "published", followups: [] };
+  assert.equal(applyPublishResult(publishId, result).skipped, true);
+  assert.equal(applyPublishError(publishId, new AdapterError("auth")).code, "publish_deleted");
+  assert.equal(applyTerminalFailure(publishId, new AdapterError("timeout")), null);
+  assert.deepEqual(row(publishId), before);
+  assert.deepEqual([restoreRun, collectRun].map((id) => db().prepare("SELECT state FROM run WHERE id=?").get(id).state), ["canceled", "canceled"]);
+
+  const daemon = await startDaemon({ offline: true, port: 0, handlers });
+  t.after(() => daemon.close());
+  for (const method of ["GET", "POST"]) {
+    const response = await fetch(`http://127.0.0.1:${daemon.port}/a/${token}`, {
+      method, ...(method === "POST" && { body: new URLSearchParams({ decision: "retry" }) }),
+    });
+    const page = await response.text();
+    assert.equal(response.status, 410);
+    assert.match(page, /已在 Hifabu 删除/);
+    assert.ok(!page.includes(f.title));
+    assert.doesNotMatch(page, /<form|<button/);
+  }
+
+  const updates = [];
+  const channel = { channel: "feishu", send: async ({ card }) => { assert.doesNotMatch(JSON.stringify(card), /不应发出/); return { messageId: "sent" }; }, updateCard: async ({ card }) => { updates.push(card); } };
+  const now = Date.now();
+  await deliverPending({ channel, binding, handlers, now });
+  assert.equal(db().prepare("SELECT state FROM delivery WHERE event_id=?").get(note)?.state, "skipped");
+  const action = { ...cardCallbackValue("collect.now", { publishId }, { key: "old-collect", now, ttlMs: 60e3 }), binding: binding.id };
+  const card = await handleCardEvent({ evt: { action_value: action, operator_id: operator, message_id: "old" },
+    channel, binding, handlers, now });
+  assert.equal(card.code, "publish_deleted");
+  assert.match(JSON.stringify(updates), /删除/);
+  assert.ok(!JSON.stringify(updates).includes(publishId));
+});
+
+test("ACC-delete-18 删除后不领取原检查点，采集中删除不重试也不再排下一次", async (t) => {
+  const previousHome = process.env.HIFABU_HOME;
+  core.close();
+  process.env.HIFABU_HOME = join(home, "deleted-checkpoints");
+  core.migrate();
+  t.after(() => { core.close(); process.env.HIFABU_HOME = previousHome; });
+  let now = Date.now();
+  const hour = 3600e3;
+  const listPlatforms = { bilibili: "web" };
+  const sweep = () => sweepAccountLists({ now, random: () => 0, listPlatforms });
+  const seed = (externalId) => {
+    const f = fixture();
+    const publishId = f.draft("bilibili");
+    const accountId = f.accounts.bilibili;
+    publishFixture(publishId, now - 6 * hour, externalId);
+    store.recordListPage(accountId, [], { capturedAt: now - hour });
+    return { publishId, accountId };
+  };
+  const entered = Promise.withResolvers();
+  const complete = Promise.withResolvers();
+  const calls = [];
+  const runner = createRunner({
+    now: () => now,
+    handlers: { listPlatforms, list_head: async (run) => { calls.push(run.lane); entered.resolve(); return complete.promise; } },
+    log: () => {},
+  });
+  t.after(() => runner.stop());
+  const first = seed("BV1234567890");
+  const [queued] = sweep();
+  assert.equal(db().prepare("SELECT lane FROM run WHERE id=?").get(queued).lane, first.accountId);
+  markPublishedDeleted(first.publishId);
+  assert.equal(await runner.tick(), 0);
+  assert.equal(db().prepare("SELECT state FROM run WHERE id=?").get(queued).state, "canceled");
+  assert.deepEqual(calls, []);
+
+  const second = seed("BV1234567891");
+  const [running] = sweep();
+  assert.equal(db().prepare("SELECT lane FROM run WHERE id=?").get(running).lane, second.accountId);
+  const tick = runner.tick();
+  await entered.promise;
+  markPublishedDeleted(second.publishId);
+  complete.reject(new AdapterError("timeout", "采集结束前发生超时"));
+  await tick;
+  assert.deepEqual(calls, [second.accountId]);
+  assert.equal(db().prepare("SELECT state FROM run WHERE id=?").get(running).state, "canceled");
+  now += 18 * hour;
+  assert.ok(sweep().every((id) => db().prepare("SELECT target_type FROM run WHERE id=?").get(id).target_type !== "collect_head"));
+});

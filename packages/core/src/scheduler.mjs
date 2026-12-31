@@ -9,7 +9,7 @@
 
 import { open, enqueue, newId } from "./index.mjs";
 import { readConfig } from "./config.mjs";
-import { collectBudgetDay, inTransaction, pendingAccountList, postStorageReady, hasAccountLoginEvidence, getAccount } from "./store.mjs";
+import { collectBudgetDay, inTransaction, pendingAccountList, postStorageReady, hasAccountLoginEvidence, getAccount, NOT_DELETED } from "./store.mjs";
 import { DAILY_MS, LIST_DAILY, LIST_DEEP, LIST_HEAD, LIST_HEAD_INTERVAL_MS, LIST_INTERVAL_MS, listHeadTimes } from "./collect-plan.mjs";
 
 export const CHECK_INTERVAL_MS = 6 * 3600e3;
@@ -246,7 +246,8 @@ export function sweepAccountLists({ now = Date.now(), random = Math.random, list
          AND heartbeat_at>=? AND run_after>? LIMIT 1`,
     );
     const recentPublishes = conn.prepare(
-      "SELECT published_at FROM publish WHERE account_id=? AND state IN ('published','published_limited') AND published_at>=?",
+      `SELECT published_at FROM publish p WHERE account_id=? AND state IN ('published','published_limited')
+         AND published_at>=? AND ${NOT_DELETED}`,
     );
     const queued = [];
     for (const { id, platform, last_collected_at: lastCollected } of accounts) {
@@ -287,4 +288,18 @@ export function sweepAccountLists({ now = Date.now(), random = Math.random, list
     }
     return queued;
   }, { immediate: true });
+}
+
+/** A queued/retrying head run can outlive the publication that originally scheduled it. */
+export function deletedListCheckpoint(run, list, now) {
+  if (run.target_type !== LIST_HEAD || !list) return false;
+  const account = getAccount(run.lane);
+  if (!account) return false;
+  const from = Math.max(run.created_at - 7 * DAILY_MS, (account.last_collected_at ?? 0) + 1);
+  const rows = open().prepare(
+    `SELECT published_at, NOT (${NOT_DELETED}) AS deleted
+       FROM publish p WHERE account_id=? AND state IN ('published','published_limited') AND published_at>=?`,
+  ).all(run.lane, run.created_at - 8 * DAILY_MS);
+  const due = rows.filter(({ published_at }) => listHeadTimes(published_at, from, now, list).length);
+  return due.some((row) => row.deleted) && due.every((row) => row.deleted);
 }

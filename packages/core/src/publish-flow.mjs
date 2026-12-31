@@ -16,7 +16,7 @@ import { AdapterError, ERROR_CODES, toAdapterError } from "./errors.mjs";
 import { assertPublishResult, assertPublishInput } from "./contract.mjs";
 import { nextCollectAt } from "./collect-plan.mjs";
 import { DEFAULT_PUBLISH_TIMEOUT_MS } from "./config.mjs";
-import { CONFIRMABLE_STATES, inTransaction, hasTikTokSubmission, recordTikTokSubmission, postStorageReady, publishCoverSelection, recordCollectedSnapshot, recordPublishedPost, resolvePublishCopy, copyRowFields, expireAccountLogin, bilibiliLoginEvidence } from "./store.mjs";
+import { CONFIRMABLE_STATES, isPublishDeleted, NOT_DELETED, rememberDeletedPublishReceipt, inTransaction, hasTikTokSubmission, recordTikTokSubmission, postStorageReady, publishCoverSelection, recordCollectedSnapshot, recordPublishedPost, resolvePublishCopy, copyRowFields, expireAccountLogin, bilibiliLoginEvidence } from "./store.mjs";
 import { asObject } from "./plan-rules.mjs";
 import { validCoverTimestamp } from "./cover-selection.mjs";
 import { platformLabel } from "./cards.mjs";
@@ -387,6 +387,7 @@ export function recordSnapshot({ publishId, source, status, metrics, capturedAt 
   if (!SNAPSHOT_SOURCES.includes(source)) throw new Error(`未知的采集来源：${source}（只能是 ${SNAPSHOT_SOURCES.join(" / ")}）`);
   if (!SNAPSHOT_STATUSES.includes(status)) throw new Error(`未知的快照状态：${status}（只能是 ${SNAPSHOT_STATUSES.join(" / ")}）`);
   if (!metrics || typeof metrics !== "object") throw new Error("快照缺少 metrics");
+  if (isPublishDeleted(publishId)) return { id: null, capturedAt, duplicate: false };
   if (postStorageReady()) return recordCollectedSnapshot({ publishId, source, status, metrics, capturedAt });
   const id = newId("snap");
   try {
@@ -408,6 +409,11 @@ export function applyPublishResult(publishId, result, input, { collect = true } 
   assertPublishResult(result, `publish ${publishId}`);
   const row = getPublishRow(publishId);
   if (!row) throw new Error(`没有这条发布：${publishId}`);
+
+  if (isPublishDeleted(publishId)) {
+    rememberDeletedPublishReceipt(row, result);
+    return { skipped: true, state: row.state, error_code: "publish_deleted" };
+  }
 
   const patch = { external_id: result.id, external_url: result.url };
   // 采集节奏从「第一次真的发出去」起算，不能从建行（可能提前几天定时）起算。
@@ -466,6 +472,7 @@ export function applyPublishError(publishId, err, { account = null } = {}) {
   const spec = ERROR_CODES[error.code];
   const row = getPublishRow(publishId);
   if (!row) return { terminal: true, retryable: false, code: error.code };
+  if (isPublishDeleted(publishId)) return { terminal: true, retryable: false, code: "publish_deleted" };
 
   if (error.code === "route_unknown" || error.code === "route_conflict") {
     if (!["queued", "auto_running", "draft_running"].includes(row.state)) {
@@ -561,7 +568,7 @@ const FALLBACK_OF = {
 export function applyTerminalFailure(publishId, err) {
   const error = toAdapterError(err);
   const row = getPublishRow(publishId);
-  if (!row) return null;
+  if (!row || isPublishDeleted(publishId)) return null;
   if (!["queued", "auto_running", "draft_running", "draft_pending", "failed"].includes(row.state)) return null;
   // 已经 failed 的行已经有原因和重试入口了；队列放弃只是把 run 标成失败，别再把它翻成
   // notify_pending——那会把 error_code=timeout / asset_invalid 的口径冲掉（ACC-publish-05）。
@@ -587,7 +594,7 @@ function stuckPublishRows(ms, now) {
   return open()
     .prepare(
       `SELECT p.id, p.state, p.updated_at, p.account_id, a.platform FROM publish p JOIN account a ON a.id = p.account_id
-        WHERE p.state IN ('auto_running', 'draft_running')
+        WHERE p.state IN ('auto_running', 'draft_running') AND ${NOT_DELETED}
           AND p.updated_at <= ?
           AND NOT EXISTS (
             SELECT 1 FROM run r

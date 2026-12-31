@@ -30,7 +30,7 @@ import { startCheckSweeper, startLoginChecker } from "./scheduler.mjs";
 import { egressStatusRevision, resetEgressPasses, startEgressWatcher } from "./egress.mjs";
 import { setLoginRecording } from "./adapters.mjs";
 import { deliverPending, handleCardEvent } from "./notify.mjs";
-import { getAccount, getBinding, migrateInternationalSubmissions, statusSnapshot, listPublishes, listRuns, listAccounts, countPublished, recordHeartbeat, publishCoverFile, publishAttemptEvidenceFile, tiktokCoverVideoFile } from "./store.mjs";
+import { isPublishDeleted, getAccount, getBinding, migrateInternationalSubmissions, statusSnapshot, listPublishes, listRuns, listAccounts, countPublished, recordHeartbeat, publishCoverFile, publishAttemptEvidenceFile, tiktokCoverVideoFile } from "./store.mjs";
 import { setupStatus } from "./setup.mjs";
 import { platformLabel } from "./cards.mjs";
 import { startAutoUpdate, buildInfo, displayVersion, hasLocalUpdateSource } from "./update.mjs";
@@ -465,6 +465,10 @@ async function approvalPage(req, res, { token }) {
     data = verifyApproval(token);
   } catch (err) {
     return sendHtml(400, page("链接不可用", `<h1>链接不可用</h1><p class="muted">${err.message}</p>`));
+  }
+
+  if (isPublishDeleted(data.p)) {
+    return sendHtml(410, page("作品已删除", "<h1>这条作品已在 Hifabu 删除</h1>"));
   }
 
   const row = getPublishRow(data.p);

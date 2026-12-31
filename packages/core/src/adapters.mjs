@@ -17,7 +17,7 @@ import { LOGIN_TRACKED, takeCheckTrigger } from "./scheduler.mjs";
 import { recordLogin } from "./egress.mjs";
 import { computeLoginClock, loginRecords } from "./overview.mjs";
 import { componentBinary } from "./components.mjs";
-import { expireAccountLogin, getAccount, hasAccountLoginEvidence, migrateShipinhaoDrafts, recordInternationalExecution, pauseAccount, pauseForPlatformError, postStorageReady, publishStateMessage, recordAccountHealth } from "./store.mjs";
+import { expireAccountLogin, getAccount, hasAccountLoginEvidence, migrateShipinhaoDrafts, recordInternationalExecution, pauseAccount, pauseForPlatformError, isPublishDeleted, postStorageReady, publishStateMessage, recordAccountHealth } from "./store.mjs";
 import { XHS_VERIFICATION_MESSAGE, XHS_VERIFICATION_TIMEOUT } from "./events.mjs";
 import { platformLabel } from "./cards.mjs";
 import { loadRouteSalt } from "./route-salt.mjs";
@@ -340,7 +340,7 @@ export function buildHandlers(adapters, {
     const ledger = publishSubmissionLedger(row.platform);
     const samePublish = () => {
       const current = getPublishRow(row.id);
-      return stillCurrent() && current?.state === row.state && current.updated_at === row.updated_at ? current : null;
+      return stillCurrent() && !isPublishDeleted(row.id) && current?.state === row.state && current.updated_at === row.updated_at ? current : null;
     };
     let original = ledger.read(row.id);
     if (!original) return null;
@@ -448,6 +448,7 @@ export function buildHandlers(adapters, {
       const publishId = run.target_id;
       const row = getPublishRow(publishId);
       if (!row) throw new Error(`找不到发布：${publishId}`);
+      if (isPublishDeleted(publishId)) return { skipped: true, error_code: "publish_deleted" };
 
       const tracked = INTERNATIONAL_SUBMISSION_PLATFORMS.includes(row.platform);
       const usesLedger = usesSubmissionLedger(row.platform);
@@ -459,7 +460,7 @@ export function buildHandlers(adapters, {
       });
       const skipped = { skipped: true };
       const assertOwnership = () => {
-        if (!stillCurrent()) throw new AdapterError("timeout", "发布任务已被收回");
+        if (!stillCurrent() || isPublishDeleted(publishId)) throw new AdapterError("timeout", "发布任务已被收回");
       };
 
       // 红线第二道防线（#146）：白名单，不是黑名单。只有已经被人确认、在队列里（或租约过期重领时
@@ -718,6 +719,7 @@ export function buildHandlers(adapters, {
         return writeWhileOwned(() => {
           endVerification();
           const applied = applyPublishResult(publishId, result, input, { collect: !usesList && adapter.collect !== "none" });
+          if (applied.skipped) return applied;
           if (result?.notice?.code) recordNotice(publishId, result.notice);
           for (const note of input?.coverNotes ?? []) notes.add(note);
           if (Array.isArray(result?.notes)) for (const note of result.notes) notes.add(note);
@@ -736,6 +738,7 @@ export function buildHandlers(adapters, {
         }) ?? skipped;
       } catch (err) {
         const outcome = writeWhileOwned(() => {
+          if (isPublishDeleted(publishId)) return skipped;
           endVerification();
           if (err.egressPassEnded) {
             if (publishSubmitted || recordedPublishError(adapter, publishId) ||
@@ -834,6 +837,7 @@ export function buildHandlers(adapters, {
   if (adapters.some((a) => a.collect !== "none")) {
     handlers.collect = async (run, budget) => {
       const publishId = run.target_id;
+      if (isPublishDeleted(publishId)) return;
       const adapter = adapterFor(publishId);
       if (["api", "web"].includes(adapter.list) && postStorageReady()) return;
       if (adapter.collect === "none") throw new Error(`${adapter.platform} 还没有指标采集`);
@@ -842,6 +846,7 @@ export function buildHandlers(adapters, {
         // 旧单条采集只读首屏或一次指标接口。会主动翻页的适配器在每次发请求前自行扣账。
         if (budget && !adapter.adapter.metersCollectPages && !budget.beforePage()) throw budget.deferredError();
         const result = await adapter.adapter.collect({ publishId }, budget);
+        if (isPublishDeleted(publishId)) return;
         const snap = recordSnapshot({
           publishId,
           source: result.source,
@@ -858,6 +863,7 @@ export function buildHandlers(adapters, {
         }
         return snap;
       } catch (err) {
+        if (isPublishDeleted(publishId)) return;
         if (err?.code === "quota" && Number.isSafeInteger(err.retryAt)) throw err;
         const row = getPublishRow(publishId);
         const paused = row && pauseForPlatformError(row.account_id, adapter.platform, err, "collect");

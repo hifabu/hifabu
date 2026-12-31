@@ -12,7 +12,7 @@
 
 import { open } from "./index.mjs";
 import { readConfig } from "./config.mjs";
-import { postStorageReady } from "./store.mjs";
+import { isPublishDeleted, NOT_DELETED, postNotDeleted, postStorageReady } from "./store.mjs";
 
 export const DAY_MS = 24 * 3600e3;
 /** 采集晚了几分钟不该让 +24h 的快照落选。 */
@@ -57,13 +57,13 @@ const playOf = (metricsJson) => {
 /** 一条发布 24 小时的播放；没有合格的快照返回 null。 */
 export function play24hOf(publishId, publishedAt) {
   const window = play24hWindow(publishedAt);
-  if (!publishId || !window) return null;
+  if (!publishId || !window || isPublishDeleted(publishId)) return null;
   const { from, to } = window;
   const conn = open();
   if (postStorageReady(conn)) {
     // An account's history can contain posts without a Hifabu publish. Those never supply a baseline.
     const post = conn.prepare(
-      "SELECT id, checkpoint_24h_at, checkpoint_24h_play FROM post WHERE publish_id = ?",
+      `SELECT id, checkpoint_24h_at, checkpoint_24h_play FROM post p WHERE publish_id = ? AND ${postNotDeleted()}`,
     ).get(publishId);
     if (!post) return null;
     const first = conn.prepare(
@@ -98,8 +98,8 @@ const round2 = (n) => Math.round(n * 100) / 100;
 function accountHistory(accountId) {
   const rows = open()
     .prepare(
-      `SELECT id, published_at FROM publish
-        WHERE account_id = ? AND published_at IS NOT NULL AND state IN ('published','published_limited')
+      `SELECT id, published_at FROM publish p
+        WHERE account_id = ? AND published_at IS NOT NULL AND state IN ('published','published_limited') AND ${NOT_DELETED}
         ORDER BY published_at DESC, id`,
     )
     .all(accountId);

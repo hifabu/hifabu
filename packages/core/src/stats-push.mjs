@@ -3,7 +3,7 @@ import { gzipSync } from "node:zlib";
 import { DEFAULT_LANGUAGE, sha256, emit } from "./index.mjs";
 import {
   accountCollectIssue, resetStatsPush, saveStatsPushHashes, saveStatsPushState, statsPushAccounts, statsPushCollectionDue,
-  statsPushHashes, statsPushPosts, statsPushState,
+  acceptStatsPushDeletions, statsPushDeletions, statsPushHashes, statsPushPosts, statsPushState,
 } from "./store.mjs";
 
 const maxCompressed = 512 * 1024;
@@ -199,7 +199,7 @@ export function createStatsPusher({ access, now = Date.now, random = Math.random
       }
     }
 
-    async function send(body, entries) {
+    async function request(body) {
       if (!fits(body)) throw sizeError();
       let reply;
       try {
@@ -216,6 +216,11 @@ export function createStatsPusher({ access, now = Date.now, random = Math.random
         if (!current()) return;
         reply = await push(body);
       }
+      return reply;
+    }
+
+    async function send(body, entries) {
+      const reply = await request(body);
       if (!current()) return;
       if (!Array.isArray(reply?.collectFor) || !reply.collectFor.every((key) => typeof key === "string")) throw responseError();
       const assigned = new Set(reply.collectFor);
@@ -233,6 +238,36 @@ export function createStatsPusher({ access, now = Date.now, random = Math.random
       saveStatsPushState(identity, { collectFor: reply.collectFor, checkedAt: now(), legacyCloud,
         ...(body.accounts && { roster: body.accounts.map(({ accountKey }) => accountKey).sort() }) });
       if (acknowledged.length !== entries.length) throw responseError();
+    }
+
+    // Deletions are independent of both collection assignment and the ordinary stats cache.
+    async function sendDeletions(entries) {
+      if (!entries.length || !current()) return true;
+      const deletions = entries.map(({ platform, externalId, deletedAt }) => ({ platform, externalId, deletedAt }));
+      try {
+        const reply = await request({ deletions });
+        if (!current()) return true;
+        const results = reply?.results?.deletions;
+        const accepted = Array.isArray(results) ? entries.filter((_, i) => results[i] === "accepted") : [];
+        acceptStatsPushDeletions(connection.account, accepted, now());
+        return accepted.length === entries.length;
+      } catch (err) {
+        if (err.status === 413 && entries.length > 1) {
+          const middle = Math.ceil(entries.length / 2);
+          const first = await sendDeletions(entries.slice(0, middle));
+          const second = await sendDeletions(entries.slice(middle));
+          return first && second;
+        }
+        if (err.status === 400 && err.record?.kind === "deletions" && entries[err.record.index]) {
+          const bad = entries[err.record.index];
+          failure("stats_deletion_invalid", "Hifabu 未接受一条删除记录，已保留。",
+            candidate("deletions", bad.id, deletions[err.record.index]), err.field);
+          await sendDeletions(entries.filter((entry) => entry !== bad));
+          return false;
+        }
+        if ((err.status === 400 && err.field === "deletions") || err.status === 413) return false;
+        throw err;
+      }
     }
 
     async function sendRoster(entries) {
@@ -308,6 +343,12 @@ export function createStatsPusher({ access, now = Date.now, random = Math.random
         legacyCloud = false;
         await send({}, []);
         if (current() && [...collectFor].some((key) => !previous?.has(key))) await sendRoster(roster);
+      }
+    }
+    if (current() && (state.retryDeletionsAt ?? 0) <= at) {
+      if (!await sendDeletions(statsPushDeletions(connection.account)) && current()) {
+        failure("stats_deletion_not_acknowledged", "Hifabu 未确认收到全部作品删除记录，已保留待补报。");
+        saveStatsPushState(identity, { retryDeletionsAt: now() + hour });
       }
     }
     if (!current() || !collectFor || !canReadPosts()) return;

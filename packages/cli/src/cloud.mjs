@@ -509,10 +509,16 @@ export function createCloudHandlers({
     const saved = currentCredential();
     if (saved?.role !== "executor") return null;
     const { origin, refreshToken } = saved;
+    let accountId = saved.accountId;
+    if (!accountId && saved.machineToken) {
+      try { accountId = machineAccountId(saved.machineToken); } catch { /* no verified account available */ }
+    }
+    const account = accountIdPattern.test(accountId ?? "") ? createHash("sha256").update(`${origin}\n${accountId}`).digest("hex") : null;
     const current = () => currentCredential()?.refreshToken === refreshToken;
     return {
       current,
       identity: createHash("sha256").update(`${origin}\n${refreshToken}`).digest("hex"),
+      get account() { return account; },
       push: (args) => request(origin, "stats.push", args, refreshToken),
       pushSample(args) {
         if (origin !== defaultOrigin && !isLoopback(new URL(origin))) {

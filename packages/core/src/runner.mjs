@@ -14,7 +14,7 @@ import { checkSelectedPassRoute, pausedAccountIds, publishPassIds, refreshPublis
 import { collectionQuotaKey, waitingForCollectionQuota, recordCollectPages, collectBudgetDay, isPublishDeleted, matchesInternationalExecution, recordInternationalExecution, pauseForPlatformError, pendingAccountList, postStorageReady, expireAccountLogin, getAccount, hasAccountLoginEvidence, recordCollectSession, inTransaction, reserveCollectDetail, reserveCollectPage, refundCollectSession, releaseListPage } from "./store.mjs";
 import { dailyCollectDetails, dailyCollectPages, isListKind, isScheduledList, LIST_INTERVAL_MS, LIST_MANUAL } from "./collect-plan.mjs";
 import { nextPtMidnight } from "../../adapter-youtube/src/quota.mjs";
-import { listCheckedToday } from "./scheduler.mjs";
+import { deletedListCheckpoint, listCheckedToday } from "./scheduler.mjs";
 import { applyPublishError, getPublishRow, ownsPublishLease, INTERNATIONAL_SUBMISSION_PLATFORMS, publishSubmissionLedger, submissionTransaction, usesSubmissionLedger } from "./publish-flow.mjs";
 
 export const BACKOFF_MS = [60_000, 5 * 60_000, 30 * 60_000];
@@ -168,7 +168,7 @@ export function createRunner({
       const at = now();
       conn.prepare("UPDATE account SET paused_until=NULL, pause_reason=NULL WHERE paused_until <= ?").run(at);
       const next = conn.prepare(
-        `SELECT r.id, r.kind, r.target_type, r.target_id, r.run_after, a.id AS account_id, a.platform,
+        `SELECT r.id, r.kind, r.target_type, r.target_id, r.run_after, r.created_at, a.id AS account_id, a.platform,
                 a.last_checked_at, a.last_collected_at, a.removed_at, a.is_manual
          FROM run r
          LEFT JOIN publish p ON p.id=r.target_id AND r.target_type='publish'
@@ -215,7 +215,8 @@ export function createRunner({
           if (pending && pending.id !== id) continue;
         }
         let skip;
-        if (kind === "publish" && isPublishDeleted(candidate.target_id)) skip = "这条平台稿已经删除";
+        if (targetType === "publish" && isPublishDeleted(candidate.target_id)) skip = "这条平台稿已经删除";
+        else if (deletedListCheckpoint({ ...candidate, lane: accountId }, handlers.listPlatforms?.[platform], at)) skip = "检查点对应的作品已经删除";
         else if (managedList(candidate) && (!accountId || candidate.removed_at != null || candidate.is_manual)) skip = "账号已移除或停止自动操作";
         else if (isScheduledList(targetType) && !hasAccountLoginEvidence(getAccount(accountId))) skip = "账号还没有登录";
         else if (kind === "collect" && Object.hasOwn(handlers.listPlatforms ?? {}, platform) && postStorageReady(conn)) skip = "账号已改用作品列表采集";
@@ -346,6 +347,12 @@ export function createRunner({
   }
 
   function finish(run, error) {
+    if ((run.target_type === "publish" && isPublishDeleted(run.target_id)) ||
+        (error && deletedListCheckpoint(run, handlers.listPlatforms?.[getAccount(run.lane)?.platform], now()))) {
+      db().prepare("UPDATE run SET state='canceled', lease_until=NULL, last_error=? WHERE id=?")
+        .run("检查的作品已经删除", run.id);
+      return;
+    }
     if (!error) {
       db().prepare("UPDATE run SET state='done', lease_until=NULL, last_error=NULL, attempts=? WHERE id=?")
         .run(isCollection(run.kind) ? 0 : run.attempts, run.id);
@@ -465,6 +472,7 @@ export function createRunner({
       if (!lease) return finish(run, error);
       submissionTransaction(() => {
         if (!owned()) return;
+        if (isPublishDeleted(run.target_id)) return finish(run, error);
         if (ERROR_CODES[error?.code]?.countsAttempt === false && Number.isSafeInteger(error.retryAt) &&
             (!hasLedger || !publishSubmissionLedger(platform).hasPublishClick(run.target_id))) {
           finish(run, error);
@@ -523,6 +531,11 @@ export function createRunner({
       else await handling;
       finishOwned(null);
     } catch (err) {
+      if ((run.target_type === "publish" && isPublishDeleted(run.target_id)) ||
+          deletedListCheckpoint(run, handlers.listPlatforms?.[listAccount?.platform], now())) {
+        finishOwned(err);
+        return;
+      }
       if (passEnded && err === passEnded) {
         try {
           submissionTransaction(() => {

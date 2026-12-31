@@ -226,6 +226,22 @@ CREATE TABLE IF NOT EXISTS publish_deletion (
   deleted_at   INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_publish_deletion_work ON publish_deletion(work_id);
+CREATE TABLE IF NOT EXISTS publish_deletion_push (
+  publish_id    TEXT PRIMARY KEY REFERENCES publish_deletion(publish_id),
+  cloud_account TEXT,
+  external_id   TEXT,
+  accepted_at   INTEGER
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_publish_deletion_push_pending
+  ON publish_deletion_push(cloud_account, publish_id) WHERE accepted_at IS NULL;
+CREATE TRIGGER IF NOT EXISTS trg_publish_deletion_push AFTER INSERT ON publish_deletion
+BEGIN INSERT INTO publish_deletion_push (publish_id) VALUES (NEW.publish_id); END;
+CREATE TRIGGER IF NOT EXISTS trg_deleted_publish_queue AFTER INSERT ON publish_deletion
+BEGIN
+  UPDATE run SET state = 'canceled', lease_until = NULL, last_error = '这条平台稿已经删除'
+   WHERE target_type = 'publish' AND target_id = NEW.publish_id
+     AND (kind IN ('publish', 'collect') AND state = 'queued' OR kind = 'publish' AND state = 'running');
+END;
 -- 只有整个作品去掉时才有。还留着已发布记录的作品不进这张表，照常更新和采集。
 CREATE TABLE IF NOT EXISTS work_deletion (
   work_id      TEXT PRIMARY KEY REFERENCES work(id),
@@ -239,7 +255,7 @@ CREATE TABLE IF NOT EXISTS work_deletion (
 -- 除 publish 自己的触发器外都不能引用 publish 表，否则旧库重建 publish 时改名会失败。
 -- 唯一的例外是 trg_deleted_publish_rebuild，就是要让旧版重建失败；它在登记删除记录时才建（store.mjs）。
 CREATE TRIGGER IF NOT EXISTS trg_deleted_publish_state BEFORE UPDATE OF state ON publish
-WHEN NEW.state != 'canceled' AND EXISTS (SELECT 1 FROM publish_deletion WHERE publish_id = NEW.id)
+WHEN NEW.state != OLD.state AND EXISTS (SELECT 1 FROM publish_deletion WHERE publish_id = NEW.id)
 BEGIN SELECT RAISE(ABORT, '这条平台稿已经删除，不能恢复或发布'); END;
 CREATE TRIGGER IF NOT EXISTS trg_deleted_publish_run BEFORE INSERT ON run
 WHEN NEW.kind = 'publish' AND NEW.target_type = 'publish' AND EXISTS (SELECT 1 FROM publish_deletion WHERE publish_id = NEW.target_id)

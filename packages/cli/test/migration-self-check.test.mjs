@@ -327,19 +327,22 @@ if (process.argv[2] === "--self-check-owner") {
     f.marker();
     f.journal({ usable: "done" });
     const change = tryMigrationLock(f.directory);
-    t.after(change.release);
-    const first = launch(t, f, [cli, "serve", "--offline", "--port", "0"]);
-    const second = launch(t, f, [cli, "serve", "--offline", "--port", "0"]);
-    const loser = await Promise.race([first.done, second.done]);
-    assert.equal(loser.code, 0, JSON.stringify(loser));
-    assert.match(loser.stderr, /已经在跑/);
-    const ready = JSON.parse(readFileSync(f.current.daemonReady, "utf8"));
-    assert.ok([first.proc.pid, second.proc.pid].includes(ready.pid));
-    const winner = ready.pid === first.proc.pid ? first : second;
-    await winner.until((stderr) => stderr.includes("守护进程已启动"));
-    assert.match(loser.stderr, new RegExp(`127.0.0.1:${ready.port}\\b`));
-    assert.equal((await get({ host: "127.0.0.1", port: ready.port }, "/api/now")).status, 200);
-    winner.proc.kill("SIGTERM");
-    await winner.done;
+    try {
+      const first = launch(t, f, [cli, "serve", "--offline", "--port", "0"]);
+      const second = launch(t, f, [cli, "serve", "--offline", "--port", "0"]);
+      const loser = await Promise.race([first.done, second.done]);
+      assert.equal(loser.code, 0, JSON.stringify(loser));
+      assert.match(loser.stderr, /已经在跑/);
+      const ready = JSON.parse(readFileSync(f.current.daemonReady, "utf8"));
+      assert.ok([first.proc.pid, second.proc.pid].includes(ready.pid));
+      const winner = ready.pid === first.proc.pid ? first : second;
+      await winner.until((stderr) => stderr.includes("守护进程已启动"));
+      assert.match(loser.stderr, new RegExp(`127.0.0.1:${ready.port}\\b`));
+      assert.equal((await get({ host: "127.0.0.1", port: ready.port }, "/api/now")).status, 200);
+      winner.proc.kill("SIGTERM");
+      await winner.done;
+    } finally {
+      change.release();
+    }
   });
 }

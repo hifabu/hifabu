@@ -86,7 +86,6 @@ if (process.argv[2] === "--use-child") {
         if (sample.steps) f.journal(sample.steps);
         if (sample.marker) f.marker();
         const live = sample.live ? tryMigrationLock(f.directory) : null;
-        if (live) t.after(live.release);
         let recoveries = 0;
         setHomeMigrationRecovery(async (_state, change) => {
           recoveries++;
@@ -102,15 +101,19 @@ if (process.argv[2] === "--use-child") {
           }
         });
         t.after(() => setHomeMigrationRecovery());
-        const leases = await Promise.all([acquireHomeUse(f.env, { program: true }), acquireHomeUse(f.env)]);
         try {
-          const expected = sample.current ? f.current : f.legacy;
-          assert.equal(homePaths(f.env).db, expected.db);
-          assert.equal(programPaths({ ...f.env, HIFABU_PREFIX: f.legacy.program }).prefix, expected.program);
-          assert.equal(recoveries, sample.recover ? 1 : 0);
-          assert.equal(existsSync(join(f.directory, "use.lock")), !(sample.marker && !sample.steps));
+          const leases = await Promise.all([acquireHomeUse(f.env, { program: true }), acquireHomeUse(f.env)]);
+          try {
+            const expected = sample.current ? f.current : f.legacy;
+            assert.equal(homePaths(f.env).db, expected.db);
+            assert.equal(programPaths({ ...f.env, HIFABU_PREFIX: f.legacy.program }).prefix, expected.program);
+            assert.equal(recoveries, sample.recover ? 1 : 0);
+            assert.equal(existsSync(join(f.directory, "use.lock")), !(sample.marker && !sample.steps));
+          } finally {
+            leases.forEach(({ release }) => release());
+          }
         } finally {
-          leases.forEach(({ release }) => release());
+          live?.release();
         }
       });
     }

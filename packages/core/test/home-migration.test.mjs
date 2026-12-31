@@ -22,6 +22,14 @@ test("完成并清理，只搬已知项目并保留两边 maker 和兼容入口"
   assert.equal(existsSync(join(dirname(f.current.build), basename(f.legacy.build))), false);
 });
 
+test("ACC-test-cleanup-01：测试进程没了，持续写入的子进程自己退出", async (t) => {
+  const f = fixture(t);
+  const writer = child(t, "writer", f.root);
+  assert.deepEqual(await writer.message(), { ready: true });
+  writer.proc.disconnect();
+  assert.deepEqual(await writer.done, [0, null]);
+});
+
 test("两种迁移方向都与持续写入 maker 的另一个进程共存", async (t) => {
   for (const direction of ["complete", "rolled_back"]) {
     await t.test(direction, async (t) => {

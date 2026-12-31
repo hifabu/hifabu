@@ -52,8 +52,13 @@ function pathRewriters({ roots, files = [], platform }) {
   }
 
   return {
-    path: (value) => rewrite(value, exact, prefixes),
-    tail: windows ? (value) => rewrite(value, tailsOfFiles, tailsOfRoots) : (value) => value,
+    path(value, { allowDriveLess = false } = {}) {
+      const next = rewrite(value, exact, prefixes);
+      if (!windows || !allowDriveLess || next !== value || typeof value !== "string") return next;
+      const { root } = win32.parse(value);
+      return root === "/" || root === "\\" ? rewrite(value, tailsOfFiles, tailsOfRoots) : next;
+    },
+    tail: (value) => rewrite(value, tailsOfFiles, tailsOfRoots),
   };
 }
 
@@ -97,7 +102,9 @@ function publishOverrides(value, rewrite) {
 function deliveryRecord(record, rewrite) {
   const manifest = record?.manifest;
   if (!isRecord(manifest) || isVersionedDelivery(manifest)) return;
-  fields(manifest, rewrite, "source");
+  // Windows resolves a drive-less legacy source on the receiving drive.
+  // Keep it drive-less so it matches the same tail in relay.legacy-root.
+  fields(manifest, (source) => rewrite(source, { allowDriveLess: true }), "source");
   // Legacy asset/cover references in the envelope are blob IDs. Version meta is passed through to core.
   for (const cut of Array.isArray(manifest.cuts) ? manifest.cuts : []) {
     for (const version of Array.isArray(cut?.versions) ? cut.versions : []) mediaMeta(version?.meta, rewrite);
@@ -139,8 +146,8 @@ function parseRecord(text) {
 
 function rewriteJson(text, value, transform, rewrite) {
   let changed = false;
-  const replacement = transform(value, (path) => {
-    const next = rewrite(path);
+  const replacement = transform(value, (path, options) => {
+    const next = rewrite(path, options);
     changed ||= next !== path;
     return next;
   });

@@ -3,12 +3,12 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync,
   realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, win32 } from "node:path";
 import { test } from "node:test";
 import { close, migrate, open } from "../src/index.mjs";
 import { homePathLayouts } from "../src/home-paths.mjs";
 import { migrateDatabasePaths, migrateJsonPaths } from "../src/path-migration.mjs";
-import { deleteWork, deletedDeliveryWork, resolvePublishCopy, uploadState, upsertWork } from "../src/store.mjs";
+import { assertDeliveryWorkKept, deleteWork, deletedDeliveryWork, resolvePublishCopy, uploadState, upsertWork } from "../src/store.mjs";
 import { createRelayUploadQueue } from "../../cli/src/relay-upload.mjs";
 import { createRelayServer } from "../../relay/src/server.mjs";
 
@@ -255,6 +255,69 @@ test("ACC-brand-15 Windows ignores root case and both separators, and a differen
   assert.throws(() => db.prepare("INSERT INTO work (id, title, source, asset_path, created_at) VALUES ('dupe', 'episode', ?, ?, 1)")
     .run("G:" + newTail, asset), /已经从发布机删除/);
   assert.deepEqual(migrateDatabasePaths(db, mappings), noChanges);
+});
+
+test("ACC-brand-15 Windows legacy retries keep a drive-less source tied to the deleted work after migration", (t) => {
+  const { configDir, stateDir, db } = fixture(t);
+  const from = "F:\\Users\\Person\\.local\\state\\versekit";
+  const to = "F:\\Users\\Person\\.local\\state\\hifabu";
+  const mappings = { platform: "win32", roots: [{ from, to }] };
+  const source = "/users/PERSON/.local/state/VERSEKIT/episode\\part";
+  const inboxSource = "\\users\\PERSON\\.local\\state\\VERSEKIT\\episode/part";
+  const original = win32.resolve("F:\\", source);
+  const add = db.prepare("INSERT INTO work (id, title, source, asset_path, created_at) VALUES (?, 'episode', ?, 'clip.mp4', 1)");
+  add.run("original", original);
+  const version = deleteWork({ workId: "original" }).version;
+  assert.equal(deleteWork({ workId: "original", version }).workRemoved, true);
+
+  const delivery = (source) => ({ manifest: { source, title: "episode", body: inboxSource } });
+  const unrelated = {
+    otherDrive: "G:" + original.slice(2),
+    relative: source.slice(1),
+    networkShare: "/" + source,
+    sibling: source.replace("VERSEKIT", "VERSEKIT-backup"),
+  };
+  const pullState = (source) => ({
+    retries: { pending: { delivery: delivery(source) }, ...Object.fromEntries(
+      Object.entries(unrelated).map(([key, value]) => [key, { delivery: delivery(value) }]),
+    ) },
+  });
+  setMeta(db, "relay.state", {
+    ...pullState(source),
+    pull_accounts: { scoped: { retries: { pending: { delivery: delivery(inboxSource) } } } },
+  });
+  const file = join(stateDir, "inbox-relay", "scope", "deliveries", "pending.json");
+  putJson(file, delivery(inboxSource));
+  const config = { inboxDir: source };
+  putJson(join(configDir, "config.json"), config);
+  const identity = (path) => ({ title: "episode", sourceKey: win32.resolve("G:\\", path) });
+  assert.equal(deletedDeliveryWork(identity(source)), "original");
+  assert.equal(deletedDeliveryWork(identity(inboxSource)), "original");
+
+  assert.deepEqual(migrateDatabasePaths(db, mappings), { completed: true, issues: [], changed: {
+    "work.source": 1, "meta.value (relay.legacy-root.*)": 1, "meta.value (relay.state)": 1,
+  } });
+  assert.deepEqual(migrateJsonPaths({ configDir, stateDir }, mappings),
+    { completed: true, issues: [], changed: { "inbox-relay/deliveries": 1 } });
+  const saved = metaOf(db, "relay.state");
+  const stored = saved.retries.pending.delivery.manifest.source;
+  const scoped = saved.pull_accounts.scoped.retries.pending.delivery.manifest.source;
+  const fromFile = json(file);
+  assert.equal(stored, to.slice(2) + "/episode\\part");
+  assert.equal(scoped, to.slice(2) + "\\episode/part");
+  assert.deepEqual(fromFile, delivery(scoped));
+  assert.deepEqual(saved.retries, pullState(stored).retries);
+  assert.deepEqual(json(join(configDir, "config.json")), config);
+  assert.equal(single(db, "work").source, win32.resolve(to, "episode/part"));
+  for (const replay of [stored, scoped, fromFile.manifest.source]) {
+    const retry = identity(replay);
+    assert.equal(deletedDeliveryWork(retry), "original");
+    assert.throws(() => assertDeliveryWorkKept(retry), { code: "delivery_work_deleted" });
+    assert.throws(() => add.run("replay", retry.sourceKey), /已经从发布机删除/);
+  }
+  assert.equal(db.prepare("SELECT count(*) AS n FROM work").get().n, 1);
+  assert.deepEqual(migrateDatabasePaths(db, mappings), noChanges);
+  assert.deepEqual(migrateJsonPaths({ configDir, stateDir }, mappings), noChanges);
 });
 
 test("ACC-brand-15 real unique conflicts, malformed JSON, key collisions and late write failures roll back rows and guards", (t) => {

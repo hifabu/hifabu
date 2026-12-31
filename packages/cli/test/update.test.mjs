@@ -6,7 +6,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, request } from "node:http";
 import { createServer as netServer } from "node:net";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, cpSync, rmSync, chmodSync, readdirSync, renameSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
@@ -136,7 +136,9 @@ before(async () => {
   base = `http://127.0.0.1:${server.address().port}`;
   releases = Object.fromEntries([
     ["app-1", "0.1.0", A],
-    ["app-0445", "0.4.45", OLD_COMMIT],
+    ["app-0445", "0.4.45", OLD_COMMIT, oldSource.status === 0
+      ? execFileSync("git", ["show", `${OLD_COMMIT}:deploy/hifabu/install-template.sh`], { cwd: ROOT, encoding: "utf8" })
+      : undefined],
     ["app-legacy", "0.1.0", A, legacyTemplate()],
     ["app-2", "9.9.9", B],
     ["app-bad", "10.0.0", C],
@@ -338,7 +340,8 @@ test("ACC-brand-12 从 0.4.45 升级和失败回滚都沿用旧目录", { skip: 
   servedRelease = "app-0445";
   const installed = await sh(h, "bash", [INSTALL_SH]);
   assert.equal(installed.code, 0, installed.stdout + installed.stderr);
-  rmSync(newStamp);
+  if (oldSource.status !== 0) rmSync(newStamp);
+  else assert.ok(!existsSync(newStamp), "0.4.45 安装器只生成旧构建戳");
   assert.equal(appVersion(h), "0.4.45");
   const group = await hifabu(h, "group", "add", "旧目录保留");
   assert.equal(group.code, 0, group.stderr);
@@ -537,13 +540,13 @@ for (const manager of ["launchd", "systemd"]) {
       await assertOldVersion({ launcher: "old" });
     }
 
-    // 安装成功、自检失败：旧更新程序只换回程序目录，新启动脚本自己找到旧入口。
+    // 安装成功、自检失败：更新事务连启动脚本和旧服务定义一起放回。
     servedRelease = "app-bad";
     const unhealthy = await hifabu(h, "update", "--now");
     assert.equal(unhealthy.code, 1, unhealthy.stdout + unhealthy.stderr);
     assert.match(json(unhealthy).reason, /没通过自检/);
     assert.equal(json(unhealthy).rolledBack, true);
-    await assertOldVersion({ launcher: "new" });
+    await assertOldVersion({ launcher: "old" });
 
     servedRelease = "app-2";
     const updated = await hifabu(h, "update", "--now");

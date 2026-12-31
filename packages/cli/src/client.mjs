@@ -9,7 +9,7 @@ import { spawn } from "node:child_process";
 import { openSync, closeSync } from "node:fs";
 import { join } from "node:path";
 import { paths, isInitialised } from "../../core/src/index.mjs";
-import { acquireHomeUse } from "../../core/src/home-paths.mjs";
+import { acquireHomeUse, withoutHomeChange } from "../../core/src/home-paths.mjs";
 import { findCommand } from "../../core/src/commands.mjs";
 import { DOCTOR_ADDRESSES_IPC, DOCTOR_NETWORK_IPC, DAEMON_START_TIMEOUT_MS, daemonSocketAddress, daemonStartingPid, probeDaemonSocket, readDaemonReady, reserveDaemonStart, tryDaemonLock } from "../../core/src/daemon.mjs";
 import { SYSTEM_READ_TIMEOUT_MS } from "../../core/src/system-proxy.mjs";
@@ -161,7 +161,7 @@ async function ensureDaemonLocked({ timeoutMs, port, lan, log, marker }) {
             const args = [entry, "serve", ...(port != null ? ["--port", String(port)] : []), ...(lan ? ["--lan"] : [])];
             const fd = openSync(paths().log, "a", 0o600);
             try {
-              const child = spawn(node, args, { detached: true, windowsHide: true, stdio: ["ignore", fd, fd], env: process.env });
+              const child = spawn(node, args, { detached: true, windowsHide: true, stdio: ["ignore", fd, fd], env: withoutHomeChange() });
               child.once("error", (err) => { spawnError = err; });
               if (child.pid) reserveDaemonStart(socketPath, child.pid);
               child.unref();

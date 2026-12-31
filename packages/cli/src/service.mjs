@@ -9,13 +9,19 @@ import { atomicWriteSync, isWindowsFileBusy, readStateFileSync, retryFile } from
 //
 // 所有路径、服务名、端口都能用环境变量覆盖，开发机上用测试服务名 + 临时 HOME 就不会碰真实环境。
 
-import { homePaths, programPaths } from "../../core/src/home-paths.mjs";
+import {
+  acquireHomeChange, acquireHomeUse, assertHomeChange, buildPaths, changeNeedsHomeUse, homeChangeEnv, homePathLayouts, homePaths,
+  migrationDirectory, migrationState, programPaths, tryExclusiveHomeUse, withoutHomeChange,
+} from "../../core/src/home-paths.mjs";
 import { readEnv } from "../../core/src/env.mjs";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawnSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync, rmSync, openSync, closeSync, readdirSync, rmdirSync, mkdtempSync, renameSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync, rmSync, openSync, closeSync, readdirSync, rmdirSync, mkdtempSync, renameSync, cpSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { createServer } from "node:net";
+import { pathToFileURL } from "node:url";
 import { request } from "node:http";
 import { paths, emit } from "../../core/src/index.mjs";
 import * as updates from "../../core/src/update.mjs";
@@ -31,12 +37,480 @@ const RC_MARKERS = [[RC_BEGIN, RC_END], ["# >>> versekit >>>", "# <<< versekit <
 const FISH_FILES = ["hifabu.fish", "versekit.fish"];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const run = (cmd, args, opts = {}) => spawnSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...opts });
+const changeScope = new AsyncLocalStorage();
+function guardChange() {
+  const scope = changeScope.getStore();
+  if (!scope) return;
+  scope.checkParent?.();
+  assertHomeChange(scope.env);
+}
+const run = (cmd, args, opts = {}) => {
+  guardChange();
+  return spawnSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...opts });
+};
+
+async function withExclusiveUse(scope, operation, { force = false } = {}) {
+  if (!force && !changeNeedsHomeUse(scope.env)) return operation();
+  // A child uses the outer owner's lease. Only that process can retain SQLite handles.
+  if (scope.inherited) {
+    if (!scope.handoff) return operation();
+    const path = (name) => join(scope.handoff, name);
+    guardChange();
+    writeFileSync(path("use-requested"), "");
+    try {
+      await waitForInstallerFile(path("use-granted"), guardChange);
+      return await operation();
+    } finally {
+      guardChange();
+      writeFileSync(path("use-finished"), "");
+    }
+  }
+  let release;
+  while (!(release = tryExclusiveHomeUse(scope.change))) {
+    if (!scope.waitedForUse) scope.log("有进程正在使用数据目录，稍等");
+    scope.waitedForUse = true;
+    await sleep(50);
+    guardChange();
+  }
+  try {
+    return await operation();
+  } finally {
+    release();
+  }
+}
+
+async function withChange(env, operation, options = {}) {
+  const active = changeScope.getStore();
+  if (active) {
+    guardChange();
+    return operation(active);
+  }
+  const log = options.log ?? ((message) => process.stderr.write(message + "\n"));
+  const lease = await acquireHomeChange(env, { log, check: options.checkParent });
+  const scope = { ...lease, env: homeChangeEnv(lease.change, env), log, checkParent: options.checkParent, handoff: options.handoff };
+  try {
+    return await changeScope.run(scope, async () => {
+      guardChange();
+      if (!scope.inherited) await recoverInstallation(scope, options.reinstall);
+      const use = !scope.inherited && options.sharedUse ? await acquireHomeUse(env, { program: true }) : null;
+      try {
+        return await operation(scope);
+      } finally {
+        use?.release();
+      }
+    });
+  } finally {
+    lease.release();
+  }
+}
 
 export const labelOf = (env = process.env) => readEnv("HIFABU_SERVICE_LABEL", env) || DEFAULT_LABEL;
 
 export function describeInstall() {
   return `后台服务 ${labelOf()}：运行本地控制台、处理已确认的排期并采集发布数据。日志：${paths().log}`;
+}
+
+const installError = (message) => Object.assign(new Error(message), { code: "install_failed" });
+const privateNode = (prefix) => join(prefix, process.platform === "win32" ? "node/node.exe" : "node/bin/node");
+const pendingInstall = (scope) => updates.readInstallRecovery(scope.change.directory, homePathLayouts(homePaths(scope.env).root));
+
+function serviceSnapshot(meta, running) {
+  if (!meta) return null;
+  const { manager, label, port, offline, installed_at } = meta;
+  return { manager, label, port, offline: Boolean(offline), installed_at, running };
+}
+
+function installServiceDefinition(meta) {
+  if (!meta) return null;
+  return meta.manager === "schtasks" ? taskLauncher(meta.label) : definitionPath(meta);
+}
+
+const savedServiceDefinition = (record) => join(record.stage, "service-definition");
+
+function backUpServiceDefinition(record) {
+  const previous = record.previous;
+  const file = installServiceDefinition(previous);
+  if (!file || !existsSync(file)) return;
+  guardChange();
+  const copy = savedServiceDefinition(record);
+  writeFileSync(copy, readFileSync(file), { mode: 0o600, flag: "wx", flush: true });
+  previous.definition = updates.installFileIdentity(copy);
+  if (previous.manager === "systemd") previous.enabled = run("systemctl", ["--user", "is-enabled", unitName(previous.label)]).status === 0;
+}
+
+async function waitForInstallerFile(file, check) {
+  while (!existsSync(file)) {
+    check();
+    await sleep(50);
+  }
+  check();
+}
+
+function serviceChildEnv(scope, prefix, meta) {
+  const home = homePaths(scope.env).root;
+  const { label, manager, offline } = meta ?? {};
+  const offlineFlag = offline ? "1" : "";
+  return {
+    ...scope.env,
+    PATH: join(prefix, "bin") + delimiter + (scope.env.PATH ?? ""),
+    HIFABU_HOME: home, VK_HOME: home,
+    HIFABU_PREFIX: prefix, VERSEKIT_PREFIX: prefix,
+    HIFABU_SERVICE_LABEL: label, VERSEKIT_SERVICE_LABEL: label,
+    HIFABU_SERVICE_MANAGER: manager, VERSEKIT_SERVICE_MANAGER: manager,
+    HIFABU_OFFLINE: offlineFlag, VERSEKIT_OFFLINE: offlineFlag,
+  };
+}
+
+function runScopedChild(command, args, env) {
+  guardChange();
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "", stderr = "", lost;
+    child.stdout.setEncoding("utf8").on("data", (line) => { stdout += line; });
+    child.stderr.setEncoding("utf8").on("data", (line) => { stderr += line; });
+    const monitor = setInterval(() => {
+      if (lost) return;
+      try {
+        guardChange();
+      } catch (err) {
+        lost = err;
+        child.kill("SIGKILL");
+      }
+    }, 100);
+    child.once("error", (err) => {
+      clearInterval(monitor);
+      reject(err);
+    });
+    child.once("close", (code) => {
+      clearInterval(monitor);
+      if (lost) reject(lost);
+      else resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+async function invokeInstallCli(scope, prefix, meta, ...args) {
+  const entry = cliEntry(join(prefix, "app"));
+  const result = await runScopedChild(privateNode(prefix), ["--no-warnings", entry, ...args], serviceChildEnv(scope, prefix, meta));
+  guardChange();
+  if (result.code !== 0) {
+    let cliMessage;
+    try { cliMessage = JSON.parse(result.stdout).error?.message; } catch { /* --human returns text */ }
+    const detail = /出错：([^\r\n]*)/.exec(result.stderr)?.[1] ?? cliMessage ??
+      (result.stderr.trim() || result.stdout.trim() || `退出码 ${result.code}`);
+    throw installError(`hifabu ${args[0]} 失败：${detail}`);
+  }
+  return result.stdout;
+}
+
+async function removeInstallRegistration(meta) {
+  if (!meta) return;
+  guardChange();
+  if (meta.manager === "schtasks" && !existsSync(taskLauncher(meta.label))) return;
+  if (meta.manager === "systemd" && !existsSync(unitPath(meta.label))) return;
+  await removeRegistration(meta);
+  if (!(await waitDown(meta.port))) throw installError(`服务 ${meta.label} 停机后端口 ${meta.port} 仍在响应`);
+}
+
+function clearRecovery(scope, record) {
+  guardChange();
+  updates.clearInstallRecovery(scope.change.directory, record);
+  if (record.binCreated && !existsSync(join(record.prefix, "bin", process.platform === "win32" ? "hifabu.cmd" : "hifabu"))) {
+    for (const dir of [join(record.prefix, "bin"), ...(record.prefixCreated ? [record.prefix] : [])]) {
+      try { rmdirSync(dir); } catch (err) {
+        if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(err.code)) throw err;
+      }
+    }
+  }
+}
+
+function movePrepared(from, to) {
+  guardChange();
+  try {
+    updates.installMove(from, to);
+  } catch (err) {
+    if (err.code !== "EXDEV") throw err;
+    // Copy to the destination volume before publishing the whole entry.
+    const staged = to + ".incoming";
+    cpSync(from, staged, { recursive: true, verbatimSymlinks: true });
+    guardChange();
+    updates.installMove(staged, to);
+  }
+}
+
+function portAvailable(port) {
+  return new Promise((resolve) => {
+    const server = createServer();
+    server.once("error", () => resolve(false));
+    server.listen(port, "127.0.0.1", () => server.close(() => resolve(true)));
+  });
+}
+
+async function selectInstallPort(want) {
+  for (let port = want; port <= Math.min(want + 30, 65535); port++) {
+    if (await portAvailable(port)) return port;
+  }
+  throw installError(`端口 ${want} 被占用，附近也没有空闲端口`);
+}
+
+function requireInstallerParent(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || !pidAlive(pid)) {
+    throw Object.assign(new Error("安装脚本或更新进程已退出，现场已保留"), { code: "install_lock_lost" });
+  }
+}
+
+/** The verified package supplies the helper. The script itself only prepares its inputs. */
+export async function installPrepared({ shellPid, app, node, bin, result }) {
+  let env = process.env;
+  const handoff = env.HIFABU_INSTALL_HANDOFF;
+  const checkParent = () => {
+    requireInstallerParent(Number(shellPid));
+    if (handoff) {
+      requireInstallerParent(Number(env.HIFABU_INSTALL_UPDATE_PID));
+      if (existsSync(join(handoff, "cancelled"))) throw installError("更新进程未能取得安装资格");
+    }
+  };
+  checkParent();
+  if (handoff) {
+    writeFileSync(join(handoff, "ready"), "");
+    const granted = join(handoff, "granted.json");
+    await waitForInstallerFile(granted, checkParent);
+    const { id, options } = JSON.parse(readFileSync(granted, "utf8"));
+    env = homeChangeEnv({ id }, { ...env, ...options });
+  }
+  const log = (message) => console.error(message);
+  return withChange(env, async (scope) => {
+    const prefix = programPaths(scope.env, { runningApp: null }).prefix;
+    const old = updates.buildInfo({ root: join(prefix, "app") });
+    const before = readMeta();
+    const oldRelease = buildRelease(prefix);
+    const upgrading = readEnv("HIFABU_UPDATE", scope.env) === "1";
+    const legacyPrevious = upgrading && !scope.inherited;
+    const want = Number(readEnv("HIFABU_PORT", scope.env) ?? before?.port ?? DEFAULT_PORT);
+    if (!Number.isInteger(want) || want < 1 || want > 65535) throw installError("HIFABU_PORT 必须是 1 到 65535 的整数");
+    const offline = (readEnv("HIFABU_OFFLINE", scope.env) ?? (before?.offline ? "1" : "")) === "1";
+    let label = readEnv("HIFABU_SERVICE_LABEL", scope.env) || before?.label || DEFAULT_LABEL;
+    if (label === LEGACY_LABEL && before?.label === LEGACY_LABEL) label = DEFAULT_LABEL;
+    const manager = detectManager({ ...scope.env, HIFABU_SERVICE_MANAGER: readEnv("HIFABU_SERVICE_MANAGER", scope.env) || before?.manager });
+    const previous = serviceSnapshot(before, before && (await inspectService(before)).running);
+    const previousProgram = existsSync(privateNode(prefix)) && existsSync(cliEntry(join(prefix, "app")));
+    if (before && !previousProgram) {
+      if (!scope.replacingDamagedInstall) throw installError(`数据目录已登记后台服务，但 ${prefix} 中找不到原程序`);
+    }
+    const id = scope.change.id;
+    const stage = updates.installStage(prefix, id);
+    const marker = join(paths().state, "install.in-progress");
+    const record = {
+      version: 1, id, prefix, stage, marker, legacyPrevious, phase: "changing", servicePhase: null,
+      previous, previousProgram, next: null, prefixCreated: !existsSync(prefix), binCreated: !existsSync(join(prefix, "bin")),
+      entries: [],
+    };
+    const sources = { "app.prev": null, app, ...bin };
+    if (node && !(process.platform === "win32" && existsSync(privateNode(prefix)) &&
+        fileDigest(privateNode(prefix)) === fileDigest(join(node, "node.exe")))) sources.node = node;
+    for (const name of Object.keys(sources)) {
+      const original = join(prefix, name);
+      record.entries.push({ name, original, backup: join(stage, "backup", name), before: updates.installFileIdentity(original) });
+    }
+    try {
+      guardChange();
+      mkdirSync(stage, { recursive: true, mode: 0o700 });
+      // Assemble durable, same-volume incoming entries before changing the installation.
+      for (const [name, source] of Object.entries(sources)) {
+        if (!source) continue;
+        const dest = join(stage, "incoming", name);
+        mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+        movePrepared(source, dest);
+      }
+      backUpServiceDefinition(record);
+      for (const item of record.entries) mkdirSync(dirname(item.backup), { recursive: true, mode: 0o700 });
+      updates.syncInstallTree(stage);
+      updates.syncInstallDirectory(dirname(stage));
+      guardChange();
+      updates.saveInstallRecovery(scope.change.directory, record);
+      if (previous) {
+        record.servicePhase = "stopping";
+        updates.saveInstallRecovery(scope.change.directory, record);
+        if (!previousProgram) await stopInternal(previous);
+        else {
+          const status = JSON.parse(await invokeInstallCli(scope, prefix, previous, "service", "stop"));
+          if (!status.ok || status.loaded || status.running || status.reachable) {
+            throw installError(`旧服务仍在运行或状态无法确认：${previous.label}`);
+          }
+        }
+      }
+      await withExclusiveUse(scope, () => {
+        guardChange();
+        mkdirSync(join(prefix, "bin"), { recursive: true });
+        for (const item of record.entries) {
+          guardChange();
+          if (item.before !== null) {
+            updates.installMove(item.original, item.backup);
+          }
+          if (sources[item.name]) movePrepared(join(stage, "incoming", item.name), item.original);
+        }
+      });
+      const settings = { offline, manager, label };
+      console.log(process.platform === "win32" ? "› 正在初始化数据库（hifabu init）" : "▸ 初始化数据库（hifabu init）……");
+      await invokeInstallCli(scope, prefix, settings, "init", "--human");
+      const port = await selectInstallPort(want);
+      if (port !== want) console.log(`▸ 端口 ${want} 被别的程序占用，改用 ${port}`);
+      guardChange();
+      record.next = { ...settings, port };
+      record.servicePhase = "registering";
+      updates.saveInstallRecovery(scope.change.directory, record);
+      mkdirSync(dirname(marker), { recursive: true, mode: 0o700 });
+      writeFileSync(marker, String(shellPid) + "\n", { mode: 0o600 });
+      console.log(`后台服务 ${label}：运行本地控制台、处理已确认的排期并采集发布数据。日志：${paths().log}`);
+      console.log(`▸ 注册后台服务并启动（端口 ${port}）`);
+      const output = await invokeInstallCli(scope, prefix, record.next, "service", "install", "--port", String(port), "--human");
+      console.log(output.trimEnd());
+      console.log(process.platform === "win32" ? "› 正在等待控制台（最多 30 秒）" : "▸ 等控制台起来……");
+      if (scope.inherited || legacyPrevious) {
+        if (!(await waitUp(port, 30000))) throw installError(`控制台 http://127.0.0.1:${port}/today 没有返回 200`);
+      } else if (!(await waitHealthy(port, healthTimeoutMs(scope.env)))) {
+        throw installError(`后台服务没有通过自检（${HEALTH_PATH} 或 /today）`);
+      }
+      guardChange();
+      if (!scope.inherited) commitInstallation(scope, record);
+      if (old.fromInstall && !oldRelease && node) {
+        try { recordReleaseTransition(); } catch (err) { log(`记录正式版本切换失败：${err.message}`); }
+      }
+      writeFileSync(result, JSON.stringify({ prefix, port, old, oldRelease }));
+    } catch (err) {
+      if (!scope.inherited) {
+        try {
+          guardChange();
+          if (!(await recoverInstallation(scope))) updates.installRemove(stage, true);
+          if (old.fromInstall && !upgrading) emitInstallFailure(err.message);
+        } catch (recovery) {
+          console.error(`未能恢复升级前的后台服务：${recovery.message}；现场保留在 ${stage}`);
+        }
+      }
+      throw err;
+    }
+  }, { checkParent, handoff, reinstall: true, log });
+}
+
+function fileDigest(path) {
+  return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
+function buildRelease(prefix) {
+  for (const file of buildPaths(join(prefix, "app"))) {
+    try {
+      const release = JSON.parse(readFileSync(file, "utf8")).release;
+      if (release) return release;
+    } catch (err) {
+      if (!(err instanceof SyntaxError) && !["ENOENT", "ENOTDIR"].includes(err.code)) throw err;
+    }
+  }
+  return null;
+}
+
+export function emitInstallFailure(reason) {
+  guardChange();
+  emit({ type: "update.failed", severity: "warn", payload: {
+    error_code: "install_update_failed", reason, message: "安装升级失败：" + reason,
+  } });
+}
+
+function commitInstallation(scope, record) {
+  guardChange();
+  record.phase = "committed";
+  updates.saveInstallRecovery(scope.change.directory, record);
+  finishCommittedInstallation(scope, record);
+}
+
+function finishCommittedInstallation(scope, record) {
+  guardChange();
+  if (record.legacyPrevious) {
+    const app = record.entries.find(({ name }) => name === "app");
+    if (app?.before && updates.installFileIdentity(app.backup) === app.before) {
+      updates.installMove(app.backup, join(record.prefix, "app.prev"));
+    }
+  }
+  clearRecovery(scope, record);
+}
+
+async function recoverInstallation(scope, reinstall = false) {
+  const record = pendingInstall(scope);
+  if (!record) return false;
+  if (record.phase === "committed") {
+    finishCommittedInstallation(scope, record);
+    return true;
+  }
+  let plan;
+  try {
+    plan = updates.installRestorePlan(record);
+    if (record.previous?.definition && updates.installFileIdentity(savedServiceDefinition(record)) !== record.previous.definition) {
+      throw Object.assign(installError(`安装备份对不上，已保留现场：${savedServiceDefinition(record)}`),
+        { missingInstallBackup: true });
+    }
+  } catch (err) {
+    if (!reinstall || !err.missingInstallBackup) throw err;
+    // Keep the unmatched files and record available for diagnosis. The fresh
+    // transaction owns only the installation currently present on disk.
+    guardChange();
+    updates.archiveInstallRecovery(scope.change.directory, record);
+    scope.replacingDamagedInstall = true;
+    scope.log(err.message);
+    return false;
+  }
+  const { previous, next, prefix } = record;
+  const registrationTouched = record.servicePhase === "registering" || record.servicePhase === "restoring";
+  const movesNeeded = plan.some(({ remove, restore }) => remove || restore);
+  if (record.servicePhase === "registering") {
+    await removeInstallRegistration(next);
+    if (previous && (previous.label !== next?.label || previous.manager !== next?.manager) &&
+        (await inspectService(previous)).running) await stopInternal(previous);
+    if (next?.manager === "schtasks" && previous?.manager !== "schtasks") updateWindowsPath(join(prefix, "bin"), true);
+    guardChange();
+    rmSync(metaFile(), { force: true });
+  }
+  if (movesNeeded) {
+    await withExclusiveUse(scope, () => {
+      for (const { item, remove, restore } of [...plan].reverse()) {
+        guardChange();
+        if (remove) updates.installRemove(item.original, true);
+        guardChange();
+        if (restore) updates.installMove(item.backup, item.original);
+      }
+    });
+  }
+  if (previous && record.servicePhase) {
+    if (registrationTouched) {
+      guardChange();
+      record.servicePhase = "restoring";
+      updates.saveInstallRecovery(scope.change.directory, record);
+      if (previous.definition) {
+        const file = installServiceDefinition(previous);
+        mkdirSync(dirname(file), { recursive: true });
+        atomicWriteSync(file, readFileSync(savedServiceDefinition(record)), { flush: true });
+        if (previous.manager === "systemd") {
+          systemctl("daemon-reload");
+          if (previous.enabled) systemctl("enable", unitName(previous.label));
+        } else if (previous.manager === "schtasks") {
+          registerWindowsTask(previous.label, file);
+        }
+        const { running, enabled, definition, ...meta } = previous;
+        writeMeta(meta);
+        if (running && record.previousProgram !== false) await invokeInstallCli(scope, prefix, previous, "service", "start");
+      } else if (record.previousProgram !== false) {
+        await invokeInstallCli(scope, prefix, previous, "service", "install", "--port", String(previous.port));
+        if (!previous.running) await invokeInstallCli(scope, prefix, previous, "service", "stop");
+      }
+    } else if (previous.running) {
+      if (record.previousProgram !== false) await invokeInstallCli(scope, prefix, previous, "service", "start");
+    }
+    if (previous.running && record.previousProgram !== false && !await waitHealthy(previous.port, healthTimeoutMs(scope.env))) {
+      throw installError(`旧服务 ${previous.label} 未能恢复，备份保留在 ${record.stage}`);
+    }
+    if (process.platform === "win32") console.log("› 已恢复升级前的后台服务");
+    else scope.log("已恢复升级前的后台服务");
+  }
+  clearRecovery(scope, record);
+  return true;
 }
 
 export function recordReleaseTransition() {
@@ -51,7 +525,11 @@ export function recordReleaseTransition() {
  * 卸载就绝不会去删仓库。
  */
 export function installLayout(env = process.env) {
-  return programPaths(env, { runningApp: APP_ROOT });
+  const layout = programPaths(env, { runningApp: APP_ROOT });
+  if (layout.installed || basename(APP_ROOT) !== "app") return layout;
+  const marker = migrationState(migrationDirectory(homePaths(env).root)).marker;
+  if (marker && resolve(APP_ROOT) === join(marker.location[2], "app")) return { ...layout, installed: true };
+  return layout;
 }
 
 export function detectManager(env = process.env) {
@@ -82,6 +560,7 @@ function readMeta() {
 }
 
 function writeMeta(meta) {
+  guardChange();
   mkdirSync(paths().state, { recursive: true, mode: 0o700 });
   const dir = mkdtempSync(join(paths().state, ".service-"));
   try {
@@ -109,7 +588,7 @@ const xml = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replac
 /** 服务进程的环境：PATH 含 <prefix>/bin 与私有 Node，所以 hifabu doctor 能找到 biliup。 */
 export function serviceEnvVars(env = process.env) {
   const layout = installLayout(env);
-  const nodeDir = dirname(process.execPath);
+  const nodeDir = dirname(serviceRuntime(env).node);
   const systemPath = process.platform === "win32"
     ? (env.PATH ?? env.Path ?? "").split(delimiter).filter(Boolean)
     : ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
@@ -122,14 +601,27 @@ export function serviceEnvVars(env = process.env) {
   return vars;
 }
 
-export function serveArgs({ port, offline }) {
-  return [cliEntry(), "serve", "--port", String(port), ...(offline ? ["--offline"] : [])];
+function serviceRuntime(env = process.env) {
+  const marker = migrationState(migrationDirectory(homePaths(env).root)).marker;
+  if (marker) {
+    const app = join(marker.location[5], "app");
+    const node = privateNode(marker.location[5]);
+    const entry = cliEntry(app);
+    if (existsSync(node) && existsSync(entry)) {
+      return { node, entry, module: pathToFileURL(join(app, "packages", "cli", "src", "service.mjs")).href };
+    }
+  }
+  return { node: process.execPath, entry: cliEntry(), module: import.meta.url };
+}
+
+export function serveArgs({ port, offline }, env = process.env) {
+  return [serviceRuntime(env).entry, "serve", "--port", String(port), ...(offline ? ["--offline"] : [])];
 }
 
 export function renderPlist({ label, port, offline, env = process.env }) {
   const vars = serviceEnvVars(env);
   const log = paths().log;
-  const args = [process.execPath, ...serveArgs({ port, offline })];
+  const args = [serviceRuntime(env).node, ...serveArgs({ port, offline }, env)];
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -161,7 +653,7 @@ export function renderUnit({ port, offline, env = process.env }) {
 Description=Hifabu 控制台与后台守护进程
 
 [Service]
-ExecStart=${[process.execPath, ...serveArgs({ port, offline })].map(q).join(" ")}
+ExecStart=${[serviceRuntime(env).node, ...serveArgs({ port, offline }, env)].map(q).join(" ")}
 ${Object.entries(vars).map(([k, v]) => `Environment=${q(`${k}=${v}`)}`).join("\n")}
 Restart=always
 RestartSec=5
@@ -350,9 +842,9 @@ WScript.Quit(code);
 `;
 }
 
-function renderWindowsLauncher({ args, vars, receipt = null, log = paths().log, temporary = false }) {
-  const code = `import(${JSON.stringify(import.meta.url)}).then(m => m.runWindowsTask())`;
-  return renderHiddenWindowsCommand([process.execPath, "--input-type=module", "--eval", code], {
+function renderWindowsLauncher({ args, vars, receipt = null, log = paths().log, temporary = false, runtime = serviceRuntime() }) {
+  const code = `import(${JSON.stringify(runtime.module)}).then(m => m.runWindowsTask())`;
+  return renderHiddenWindowsCommand([runtime.node, "--input-type=module", "--eval", code], {
     HIFABU_WINDOWS_LAUNCH: JSON.stringify({ args, vars, receipt, log }),
   }, temporary ? 'new ActiveXObject("Scripting.FileSystemObject").DeleteFile(WScript.ScriptFullName);' : "");
 }
@@ -361,7 +853,7 @@ export async function runWindowsTask() {
   const { args, vars, receipt, log } = JSON.parse(process.env.HIFABU_WINDOWS_LAUNCH);
   delete process.env.HIFABU_WINDOWS_LAUNCH;
   delete process.env.HIFABU_WINDOWS_COMMAND;
-  const env = { ...process.env, ...vars };
+  const env = withoutHomeChange({ ...process.env, ...vars });
   const fd = openSync(log, "a");
   const stopFile = receipt ? `${receipt}.${randomUUID()}.stop` : null;
   if (stopFile) env.HIFABU_WINDOWS_STOP_FILE = stopFile;
@@ -526,50 +1018,78 @@ if ($kept.Count -lt @($parts).Count) { 'present' } else { 'absent' }
   }
 }
 
-function deferWindowsUninstall(layout, log) {
-  // Windows locks the executable until this CLI exits. The cleanup process
-  // runs from the system PowerShell and waits before deleting private Node.
-  const payload = Buffer.from(JSON.stringify({ pid: process.pid, ...layout, log }), "utf8").toString("base64");
+function removeWindowsHelperAfterExit(directory) {
   const script = `
 $ErrorActionPreference = 'Stop'
-$layout = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${payload}')) | ConvertFrom-Json
-try {
-  $caller = $null
-  try { $caller = [Diagnostics.Process]::GetProcessById($layout.pid) }
-  catch [ArgumentException] {}
-  if ($null -ne $caller) {
-    if (-not $caller.WaitForExit(30000)) { throw '卸载进程尚未退出' }
-    $caller.Dispose()
-  }
-  foreach ($dir in @($layout.app, $layout.node, $layout.bin, [IO.Path]::Combine($layout.prefix, 'app.prev'))) {
-    for ($attempt = 0; [IO.Directory]::Exists($dir); $attempt++) {
-      try { [IO.Directory]::Delete($dir, $true) }
-      catch [IO.IOException] {
-        if ($attempt -ge 19) { throw }
-        [Threading.Thread]::Sleep(250)
-      }
-    }
-  }
-  if ([IO.Directory]::Exists($layout.prefix) -and [IO.Directory]::GetFileSystemEntries($layout.prefix).Length -eq 0) {
-    [IO.Directory]::Delete($layout.prefix)
-  }
-} catch {
-  $log = if ($layout.log) { $layout.log } else { [IO.Path]::Combine($layout.prefix, 'uninstall.log') }
-  [IO.File]::AppendAllText($log, "[service] windows_uninstall_failed $($_.Exception.Message)" + [Environment]::NewLine)
-  exit 1
-}`;
-  // The launcher also survives --purge, which removes the application state directory.
-  const dir = mkdtempSync(join(tmpdir(), "hifabu-uninstall-"));
-  const launcher = join(dir, "cleanup.js");
+Wait-Process -Id ${process.pid} -ErrorAction SilentlyContinue
+[IO.Directory]::Delete($env:HIFABU_UNINSTALL_TEMP, $true)
+`;
+  const child = spawn(powershell(), ["-NoProfile", "-NonInteractive", "-EncodedCommand", encodedPowerShell(script)], {
+    env: { ...withoutHomeChange(), HIFABU_UNINSTALL_TEMP: directory },
+    detached: true, windowsHide: true, stdio: "ignore",
+  });
+  child.once("error", (err) => console.error(`清理卸载助手失败：${err.message}`));
+  child.unref();
+}
+
+function windowsUninstallHelper(options) {
+  const directory = mkdtempSync(join(tmpdir(), "hifabu-uninstall-"));
+  const node = join(directory, "node.exe");
+  const entry = join(directory, "uninstall.mjs");
   try {
-    writeFileSync(launcher, renderHiddenWindowsCommand(
-      [powershell(), "-NoProfile", "-NonInteractive", "-EncodedCommand", encodedPowerShell(script)], {},
-      'var fs = new ActiveXObject("Scripting.FileSystemObject"); fs.DeleteFolder(fs.GetParentFolderName(WScript.ScriptFullName), true);',
-    ));
-    startWindowsLauncher(launcher, "安排程序文件清理");
+    cpSync(process.execPath, node);
+    writeFileSync(entry, `
+      import { runWindowsUninstall } from ${JSON.stringify(import.meta.url)};
+      await runWindowsUninstall(${JSON.stringify({ purge: options.purge, caller: process.pid, directory })});
+    `);
   } catch (err) {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(directory, { recursive: true, force: true });
     throw err;
+  }
+  return new Promise((resolve, reject) => {
+    const child = spawn(node, ["--no-warnings", entry], {
+      detached: true, windowsHide: true, stdio: ["ignore", "ignore", "ignore", "ipc"],
+      env: withoutHomeChange(options.env ?? process.env),
+    });
+    let delivered = false;
+    child.on("message", ({ line, data, error }) => {
+      if (line) options.log?.(line);
+      if (data || error) {
+        delivered = true;
+        child.disconnect();
+        child.unref();
+        if (error) reject(Object.assign(new Error(error.message), { code: error.code }));
+        else resolve(data);
+      }
+    });
+    child.once("error", reject);
+    child.once("exit", (code) => {
+      if (!delivered) reject(new Error(`Windows 卸载助手退出（${code}）`));
+    });
+  });
+}
+
+export async function runWindowsUninstall({ purge, caller, directory }) {
+  let delivered = false;
+  const send = (message) => { if (process.connected) process.send(message); };
+  const layout = installLayout();
+  const logFile = purge ? join(layout.prefix, "uninstall.log") : paths().log;
+  try {
+    await withChange(process.env, (scope) => uninstallService(scope, {
+      purge,
+      log: (line) => send({ line }),
+    }, async (data) => {
+      send({ data });
+      delivered = true;
+      // The original CLI still has the installed node.exe mapped. The helper
+      // owns both leases until the caller exits and the physical cleanup ends.
+      while (pidAlive(caller)) await sleep(50);
+    }), { log: (line) => send({ line }) });
+  } catch (err) {
+    if (!delivered) send({ error: { code: err.code, message: err.message } });
+    else appendFileSync(logFile, `[service] windows_uninstall_failed ${err.message}\n`);
+  } finally {
+    removeWindowsHelperAfterExit(directory);
   }
 }
 
@@ -594,23 +1114,26 @@ function readPid() {
 }
 
 function detachStart({ port, offline }) {
+  guardChange();
   const existing = readPid();
   if (existing && pidAlive(existing)) return existing;
   mkdirSync(paths().state, { recursive: true, mode: 0o700 });
   const fd = openSync(paths().log, "a", 0o600);
-  const child = spawn(process.execPath, serveArgs({ port, offline }), {
+  const child = spawn(serviceRuntime().node, serveArgs({ port, offline }), {
     detached: true,
     windowsHide: true,
     stdio: ["ignore", fd, fd],
-    env: { ...process.env, ...serviceEnvVars() },
+    env: withoutHomeChange({ ...process.env, ...serviceEnvVars() }),
   });
   child.unref();
   closeSync(fd);
+  guardChange();
   writeFileSync(pidFile(), String(child.pid));
   return child.pid;
 }
 
 async function detachStop() {
+  guardChange();
   const pid = readPid();
   if (pid && pidAlive(pid)) {
     if (process.platform === "win32") {
@@ -622,8 +1145,10 @@ async function detachStop() {
     // Allow the publisher's 10-second inbox drain before forcing termination.
     const end = Date.now() + 12_000;
     while (Date.now() < end && pidAlive(pid)) await sleep(150);
+    guardChange();
     if (pidAlive(pid)) process.kill(pid, "SIGKILL");
   }
+  guardChange();
   rmSync(pidFile(), { force: true });
 }
 
@@ -665,6 +1190,7 @@ async function inspectService(meta) {
 export const status = () => inspectService(readMeta());
 
 async function registerService(meta, env) {
+  guardChange();
   const { label, manager } = meta;
   const file = definitionPath(meta);
   if (file) {
@@ -686,7 +1212,7 @@ async function registerService(meta, env) {
       const value = readEnv(name, env);
       if (value) vars[name] = value;
     }
-    writeFileSync(launcher, renderWindowsLauncher({ args: serveArgs(meta), vars, receipt: taskReceipt(label) }));
+    writeFileSync(launcher, renderWindowsLauncher({ args: serveArgs(meta, env), vars, receipt: taskReceipt(label), runtime: serviceRuntime(env) }));
     registerWindowsTask(label, launcher);
     startWindowsTask(label);
   } else detachStart(meta);
@@ -704,6 +1230,7 @@ async function registerInPlace(meta, env) {
   } catch (err) {
     if (previous) {
       try {
+        guardChange();
         writeFileSync(file, previous);
         if (meta.manager === "systemd") systemctl("daemon-reload");
       } catch (restoreError) {
@@ -715,6 +1242,7 @@ async function registerInPlace(meta, env) {
 }
 
 async function removeRegistration(meta) {
+  guardChange();
   if (meta.manager === "launchd") await launchdBootout(meta.label);
   else if (meta.manager === "systemd") systemctl("disable", "--now", unitName(meta.label));
   else if (meta.manager === "schtasks") {
@@ -723,6 +1251,7 @@ async function removeRegistration(meta) {
   } else await detachStop();
 
   const file = definitionPath(meta);
+  guardChange();
   if (file) rmSync(file, { force: true });
   if (meta.manager === "systemd") systemctl("daemon-reload");
 }
@@ -758,6 +1287,7 @@ async function migrateLabel(prev, next, env) {
     if (registering) await removeRegistration(next).catch((e) => failures.push(e.message));
     if (removingOld && oldFile) {
       try {
+        guardChange();
         if (!existsSync(oldFile)) writeFileSync(oldFile, oldDefinition);
         if (prev.manager === "systemd") {
           systemctl("daemon-reload");
@@ -769,6 +1299,7 @@ async function migrateLabel(prev, next, env) {
     }
     if (removingOld && oldLauncher) {
       try {
+        guardChange();
         writeFileSync(oldLauncher, oldScript);
         registerWindowsTask(prev.label, oldLauncher);
       } catch (e) {
@@ -789,7 +1320,9 @@ async function migrateLabel(prev, next, env) {
 }
 
 /** 注册并启动。已存在则先停再重写（升级走这里）。 */
-export async function install({ port = DEFAULT_PORT, offline = false, waitMs = 30000, env = process.env } = {}) {
+export const install = (options = {}) => withChange(options.env ?? process.env, () => installService(options), { sharedUse: true });
+
+async function installService({ port = DEFAULT_PORT, offline = false, waitMs = 30000, env = process.env } = {}) {
   const label = labelOf(env);
   const manager = detectManager(env);
   const prev = readMeta();
@@ -800,6 +1333,7 @@ export async function install({ port = DEFAULT_PORT, offline = false, waitMs = 3
     result = await migrateLabel(prev, next, env);
   } else {
     if (prev) await stopInternal(prev);
+    guardChange();
     mkdirSync(paths().state, { recursive: true, mode: 0o700 });
     await registerInPlace(next, env);
     writeMeta(next);
@@ -812,6 +1346,7 @@ export async function install({ port = DEFAULT_PORT, offline = false, waitMs = 3
 }
 
 async function stopInternal(meta) {
+  guardChange();
   if (meta.manager === "launchd") await launchdBootout(meta.label);
   else if (meta.manager === "systemd") systemctl("stop", unitName(meta.label));
   else if (meta.manager === "schtasks") await stopWindowsTask(meta.label);
@@ -819,13 +1354,17 @@ async function stopInternal(meta) {
   if (meta.port && !(await waitDown(meta.port))) throw new Error(`后台服务停机后端口 ${meta.port} 仍在响应`);
 }
 
-export async function stop() {
+export const stop = () => withChange(process.env, stopService, { sharedUse: true });
+
+async function stopService() {
   const meta = requireInstalled();
   await stopInternal(meta);
   return status();
 }
 
-export async function start() {
+export const start = () => withChange(process.env, startService, { sharedUse: true });
+
+async function startService() {
   const meta = requireInstalled();
   if (meta.manager === "launchd") {
     if (!launchdLoaded(meta.label).loaded) {
@@ -841,10 +1380,12 @@ export async function start() {
   return status();
 }
 
-export async function restart() {
+export const restart = () => withChange(process.env, restartService, { sharedUse: true });
+
+async function restartService() {
   const meta = requireInstalled();
   await stopInternal(meta);
-  return start();
+  return startService();
 }
 
 /** 从 rc 文件里摘掉带标记的那一段；只动我们自己写的块。 */
@@ -930,11 +1471,56 @@ function purgePublisherData(log) {
   return purged;
 }
 
+function purgeLegacyInstallation(marker, directory, env) {
+  const { legacy, current } = homePathLayouts(homePaths(env).root);
+  const files = [legacy.configFile, legacy.credentials, ...linkedPublisherData(legacy)];
+  if (marker.location[2] === legacy.program && marker.location[5] !== legacy.program) {
+    const bin = join(legacy.program, "bin");
+    if (lstatSync(bin, { throwIfNoEntry: false })?.isDirectory()) {
+      for (const name of ["hifabu", "vk", "biliup", "lark-cli"]) {
+        files.push(join(bin, name), join(bin, name + ".cmd"), join(bin, name + ".exe"));
+      }
+    }
+    if (lstatSync(legacy.program, { throwIfNoEntry: false })?.isDirectory()) {
+      files.push(join(legacy.program, "app"), join(legacy.program, "app.prev"), join(legacy.program, "node"));
+    }
+  }
+  // Do not descend through a symlink for the old configuration or program tree.
+  const configIsLink = lstatSync(legacy.config, { throwIfNoEntry: false })?.isSymbolicLink();
+  const purged = [];
+  for (const file of files) {
+    if (configIsLink && dirname(file) === legacy.config) continue;
+    if ([current.config, current.state, current.program].some((root) => file === root)) continue;
+    guardChange();
+    if (updates.installFileIdentity(file)) {
+      updates.installRemove(file, true);
+      purged.push(file);
+    }
+  }
+  for (const dir of [legacy.config, legacy.state, join(legacy.program, "bin"), legacy.program]) {
+    guardChange();
+    try { rmdirSync(dir); } catch (err) {
+      if (!["ENOENT", "ENOTDIR", "ENOTEMPTY", "EEXIST"].includes(err.code)) throw err;
+    }
+  }
+  guardChange();
+  updates.installRemove(join(directory, "complete.json"));
+  return purged;
+}
+
 /**
  * 卸载服务和程序，并注销这台设备。库、配置和平台登录默认保留；`purge` 才删数据。
  * `serviceOnly` 给安装脚本回滚用，保留设备登录。
  */
-export async function uninstall({ purge = false, serviceOnly = false, log = () => {}, env = process.env } = {}) {
+export function uninstall(options = {}) {
+  const env = options.env ?? process.env;
+  if (process.platform === "win32" && !options.serviceOnly && installLayout(env).installed && !changeScope.getStore()) {
+    return windowsUninstallHelper(options);
+  }
+  return withChange(env, (scope) => uninstallService(scope, options));
+}
+
+async function uninstallService(scope, { purge = false, serviceOnly = false, log = () => {}, env = process.env } = {}, beforeRemoveProgram) {
   const meta = readMeta();
   const label = meta?.label ?? labelOf(env);
   const manager = meta?.manager ?? detectManager(env);
@@ -961,10 +1547,14 @@ export async function uninstall({ purge = false, serviceOnly = false, log = () =
       removed.push(label);
     }
   } else await detachStop();
+  guardChange();
   rmSync(metaFile(), { force: true });
 
   let warning;
   const layout = installLayout(env);
+  const marker = !serviceOnly && purge ? migrationState(scope.change.directory).marker : null;
+  let purged = [];
+  let kept_locks;
   if (process.platform === "win32" && manager === "schtasks") updateWindowsPath(layout.bin, true);
   if (!serviceOnly) {
     // Stop the daemon before logout so an in-flight token refresh cannot restore the login.
@@ -982,30 +1572,39 @@ export async function uninstall({ purge = false, serviceOnly = false, log = () =
     if (logoutCode) {
       warning = { code: logoutCode, message: "这台电脑还留在「我的 Hifabu」里，有空去移除。" };
     }
-    if (process.platform !== "win32") cleanRc(homedir());
-    if (layout.installed && process.platform === "win32") {
-      deferWindowsUninstall(layout, purge ? "" : paths().log);
-      for (const dir of [layout.app, layout.node, layout.bin]) {
-        if (existsSync(dir)) removed.push(dir);
+    return withExclusiveUse(scope, async () => {
+      guardChange();
+      if (process.platform !== "win32") cleanRc(homedir());
+      if (purge) purged = purgePublisherData(log);
+      if (marker) {
+        purged.push(...purgeLegacyInstallation(marker, scope.change.directory, scope.env));
+        kept_locks = ["migration.lock", "use.lock"].map((file) => join(scope.change.directory, file));
       }
-    } else if (layout.installed) {
-      for (const dir of [layout.app, layout.node, layout.bin]) {
-        if (existsSync(dir)) {
-          rmSync(dir, { recursive: true, force: true });
-          removed.push(dir);
+      const programEntries = layout.installed ? [layout.app, layout.node, layout.bin].filter(existsSync) : [];
+      removed.push(...programEntries);
+      const data = result();
+      if (beforeRemoveProgram) await beforeRemoveProgram(data);
+      if (layout.installed) {
+        for (const dir of [...programEntries, join(layout.prefix, "app.prev")]) {
+          guardChange();
+          await retryFile(() => { guardChange(); rmSync(dir, { recursive: true, force: true }); });
+        }
+        try {
+          if (readdirSync(layout.prefix).length === 0) rmdirSync(layout.prefix);
+        } catch {
+          /* 前缀里还有别的东西：留着 */
         }
       }
-      rmSync(join(layout.prefix, "app.prev"), { recursive: true, force: true });
-      try {
-        if (readdirSync(layout.prefix).length === 0) rmdirSync(layout.prefix);
-      } catch {
-        /* 前缀里还有别的东西：留着 */
-      }
-    }
+      return data;
+    }, { force: Boolean(marker) });
   }
 
-  const purged = purge && !serviceOnly ? purgePublisherData(log) : [];
-  return { ok: true, manager, label, removed, purged, kept_data: !purge && !serviceOnly ? dataDirs() : [], ...(warning && { warning }) };
+  return result();
+
+  function result() {
+    return { ok: true, manager, label, removed, purged, kept_data: !purge && !serviceOnly ? dataDirs() : [], ...(warning && { warning }),
+      ...(kept_locks && { kept_locks }) };
+  }
 }
 
 // ---------------------------------------------------------------- 后台自动更新（#217）
@@ -1024,31 +1623,66 @@ const lockFile = () => join(paths().state, "update.lock");
 
 function takeLock() {
   mkdirSync(paths().state, { recursive: true, mode: 0o700 });
+  const file = lockFile();
   try {
-    const pid = Number(readFileSync(lockFile(), "utf8").trim());
+    const pid = Number(readFileSync(file, "utf8").trim());
     if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && pidAlive(pid)) throw new Error("已经有一次更新在进行，等它结束");
   } catch (err) {
     if (err.message.startsWith("已经有")) throw err;
   }
-  writeFileSync(lockFile(), String(process.pid), { mode: 0o600 });
+  writeFileSync(file, String(process.pid), { mode: 0o600 });
+  return file;
 }
 
 function runInstall(script, env, log) {
-  return new Promise((resolve) => {
-    const windows = process.platform === "win32";
-    const child = spawn(windows ? powershell() : "bash",
-      windows ? ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script] : [script],
-      { env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  const windows = process.platform === "win32";
+  const child = spawn(windows ? powershell() : "bash",
+    windows ? ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script] : [script],
+    { env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  let exited = false;
+  const finished = new Promise((resolve) => {
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (d) => (stdout += d));
     child.stderr.on("data", (d) => (stderr += d));
-    child.on("error", (err) => resolve({ code: 1, stdout, stderr: `${stderr}${err.message}` }));
+    child.on("error", (err) => {
+      exited = true;
+      resolve({ code: 1, stdout, stderr: `${stderr}${err.message}` });
+    });
+    child.on("exit", () => { exited = true; });
     child.on("close", (code) => {
       for (const l of `${stdout}${stderr}`.split("\n").filter(Boolean)) log(`  [${basename(script)}] ${l}`);
       resolve({ code, stdout, stderr });
     });
   });
+  return { finished, get exited() { return exited; } };
+}
+
+function preparesBeforeLock(script) {
+  if (script.includes("HIFABU_INSTALL_HANDOFF")) return true;
+  // The Windows publisher wraps the UTF-8 installer in an ASCII entry point.
+  const payload = /\$payload = @'\r?\n([A-Za-z0-9+/=\r\n]+)\r?\n'@/.exec(script)?.[1];
+  return Boolean(payload && Buffer.from(payload, "base64").toString("utf8").includes("HIFABU_INSTALL_HANDOFF"));
+}
+
+async function installerRequested(install, file) {
+  while (!install.exited && !existsSync(file)) await sleep(50);
+  return !install.exited;
+}
+
+async function finishPreparedUpdate(scope, install, options) {
+  guardChange();
+  const handoff = scope.env.HIFABU_INSTALL_HANDOFF;
+  const file = (name) => join(handoff, name);
+  atomicWriteSync(file("granted.json"), JSON.stringify({ id: scope.change.id, options }));
+  if (await installerRequested(install, file("use-requested"))) {
+    await withExclusiveUse(scope, async () => {
+      guardChange();
+      writeFileSync(file("use-granted"), "");
+      await installerRequested(install, file("use-finished"));
+    });
+  }
+  return install.finished;
 }
 
 async function waitHealthy(port, timeoutMs) {
@@ -1062,6 +1696,7 @@ async function waitHealthy(port, timeoutMs) {
 
 /** 新版本起来了却不健康：把旧程序放回去，重新注册并启动服务。 */
 async function restorePrev(layout, previous, env) {
+  guardChange();
   const prev = join(layout.prefix, "app.prev");
   if (!existsSync(prev)) throw new Error("app.prev 不见了，没法自动退回（重新运行安装命令即可）");
   const meta = readMeta();
@@ -1069,9 +1704,12 @@ async function restorePrev(layout, previous, env) {
     await stopInternal(meta);
     await removeRegistration(meta);
   }
-  rmSync(metaFile(), { force: true });
-  rmSync(layout.app, { recursive: true, force: true });
-  await retryFile(() => renameSync(prev, layout.app));
+  await withExclusiveUse(changeScope.getStore(), async () => {
+    guardChange();
+    rmSync(metaFile(), { force: true });
+    rmSync(layout.app, { recursive: true, force: true });
+    await retryFile(() => { guardChange(); renameSync(prev, layout.app); });
+  });
   // Let the restored version write the service template it knows how to read.
   const home = paths().root;
   const { label, port, offline, manager } = previous;
@@ -1101,10 +1739,15 @@ async function restorePrev(layout, previous, env) {
  * 返回 { updated, message, ... }；安装后自检失败时退回旧版本。
  */
 export async function applyUpdate({ log = () => {}, env = process.env, requestId = null } = {}) {
-  const layout = installLayout(env);
+  env = withoutHomeChange(env);
+  const root = homePaths(env).root;
+  const directory = migrationDirectory(root);
+  if (migrationState(directory).journal || existsSync(join(directory, "install.recovery.json"))) {
+    await withChange(env, () => {}, { log });
+  }
+  let layout = installLayout(env);
   if (!layout.installed) throw new Error("这份程序不是用安装命令装出来的（在源码目录里直接跑），没法自动更新：用 git pull");
-  const meta = readMeta();
-  const current = updates.buildInfo();
+  let current = updates.buildInfo({ root: layout.app });
   const downloadFailed = (reason) => {
     const message = `[update] ${reason}，稍后再试`;
     log(message);
@@ -1119,13 +1762,13 @@ export async function applyUpdate({ log = () => {}, env = process.env, requestId
     throw err;
   }
   const { check } = release;
-  if (check.upToDate) return { ok: true, updated: false, message: "已是最新", version: current.version, display: updates.displayVersion(current), commit: current.commit };
+  const upToDate = () => ({ ok: true, updated: false, message: "已是最新", version: current.version,
+    display: updates.displayVersion(current), commit: current.commit });
+  if (check.upToDate) return upToDate();
 
-  const previous = meta ?? { label: labelOf(env), manager: detectManager(env), port: DEFAULT_PORT, offline: false };
-  const { port, offline } = previous;
   let work;
-  const oldLabel = updates.displayVersion(current);
   const failed = (reason, extra = {}) => {
+    const oldLabel = updates.displayVersion(current);
     const rolledBack = extra.restored !== false && !extra.untouched;
     const outcome = extra.untouched ? `继续运行 ${oldLabel}`
       : rolledBack ? `已回到 ${oldLabel}` : `未能恢复 ${oldLabel} 的后台服务`;
@@ -1137,59 +1780,99 @@ export async function applyUpdate({ log = () => {}, env = process.env, requestId
     return { ok: false, updated: false, rolledBack, message, reason, ...extra };
   };
   // 新进程用更新锁识别自动回滚窗口。保留到新版自检或回滚完成，连准备目录失败也要释放。
-  takeLock();
+  const updateLock = takeLock();
   try {
-    work = mkdtempSync(join(layout.prefix, ".update-"));
+    work = mkdtempSync(join(tmpdir(), "hifabu-update-"));
     updates.patchState({ in_progress: { since: Date.now(), to: check.latest } });
     log(`${check.message}，开始更新（${current.version} → ${check.latestVersion}）`);
     const installerName = updates.installerName(process.platform);
     const installer = join(work, installerName);
+    let installerPayload;
     try {
-      writeFileSync(installer, await release.downloadInstaller(process.platform), { mode: 0o600 });
+      installerPayload = await release.downloadInstaller(process.platform);
+      writeFileSync(installer, installerPayload, { mode: 0o600 });
     } catch (err) {
       if (err instanceof updates.ReleaseDownloadError) return downloadFailed(err.message);
       return failed(err.message, { untouched: true });
     }
 
-    const installEnv = {
+    const baseEnv = {
       ...env,
       HIFABU_UPDATE: "1",
       HIFABU_NO_OPEN: "1",
-      HIFABU_PREFIX: layout.prefix,
-      HIFABU_PORT: String(port),
-      HIFABU_OFFLINE: offline ? "1" : "",
-      HIFABU_SERVICE_LABEL: previous.label === LEGACY_LABEL ? DEFAULT_LABEL : previous.label,
-      ...(meta?.manager ? { HIFABU_SERVICE_MANAGER: meta.manager } : {}),
+      HIFABU_HOME: root,
     };
-    const r = await runInstall(installer, installEnv, log);
-    if (r.code !== 0) {
-      // 安装器在失败时自己回滚（旧程序放回、旧服务重新注册）。
-      const why = /原因：(.*)/.exec(r.stderr)?.[1]?.trim() || r.stderr.trim().split("\n").pop() || `${installerName} 退出码 ${r.code}`;
-      if (why.startsWith("下载失败：") && !r.stderr.includes("未能恢复升级前的后台服务")) return downloadFailed(why);
-      return failed(why, r.stderr.includes("未能恢复升级前的后台服务") ? { restored: false } : {});
+    const why = (r) => /原因：(.*)/.exec(r.stderr)?.[1]?.trim() || r.stderr.trim().split("\n").pop() || `${installerName} 退出码 ${r.code}`;
+    let prepared;
+    if (preparesBeforeLock(installerPayload.toString("utf8"))) {
+      baseEnv.HIFABU_INSTALL_HANDOFF = work;
+      baseEnv.HIFABU_INSTALL_UPDATE_PID = String(process.pid);
+      prepared = runInstall(installer, { ...baseEnv, HIFABU_PREFIX: layout.prefix }, log);
+      if (!(await installerRequested(prepared, join(work, "ready")))) {
+        const reason = why(await prepared.finished);
+        return reason.startsWith("下载失败：") ? downloadFailed(reason) : failed(reason, { untouched: true });
+      }
     }
 
-    if (!(await waitHealthy(port, healthTimeoutMs(env)))) {
-      const back = await restorePrev(layout, previous, env).catch((err) => ({ up: false, error: err.message }));
-      return failed(`新版本起来后 ${Math.round(healthTimeoutMs(env) / 1000)} 秒内没通过自检（${HEALTH_PATH}）${back.up ? "" : `；退回时服务也没起来：${back.error ?? "请运行 hifabu service status 看看"}`}`, { restored: Boolean(back.up) });
-    }
+    try {
+      return await withChange(baseEnv, async (scope) => {
+        layout = installLayout(env);
+        if (!existsSync(join(layout.app, "package.json"))) throw installError("下载期间原程序已被卸载");
+        current = updates.buildInfo({ root: layout.app });
+        if (!updates.isReleaseNewer(check.latestVersion, current.version)) return upToDate();
+        const meta = readMeta();
+        const previous = meta ?? { label: labelOf(env), manager: detectManager(env), port: DEFAULT_PORT, offline: false };
+        const { port, offline } = previous;
+        const options = {
+          HIFABU_PREFIX: layout.prefix,
+          HIFABU_PORT: String(port),
+          HIFABU_OFFLINE: offline ? "1" : "",
+          HIFABU_SERVICE_LABEL: previous.label === LEGACY_LABEL ? DEFAULT_LABEL : previous.label,
+          ...(meta?.manager ? { HIFABU_SERVICE_MANAGER: meta.manager } : {}),
+        };
+        const r = prepared ? await finishPreparedUpdate(scope, prepared, options)
+          : await runInstall(installer, { ...scope.env, ...options }, log).finished;
+        if (r.code !== 0) {
+          const reason = why(r);
+          if (reason.startsWith("下载失败：") && !pendingInstall(scope)) return downloadFailed(reason);
+          const back = await recoverInstallation(scope).catch((err) => err);
+          return failed(reason + (back instanceof Error ? `；${back.message}` : ""),
+            back instanceof Error || r.stderr.includes("未能恢复升级前的后台服务") ? { restored: false } : {});
+        }
 
-    rmSync(join(layout.prefix, "app.prev"), { recursive: true, force: true });
-    const now = updates.buildInfo({ root: layout.app });
-    updates.patchState({
-      last_update: { at: Date.now(), from: current.commit, from_version: updates.displayVersion(current), to: now.commit ?? check.latest, version: now.version, display: updates.displayVersion(now), commits: check.commits, notes: check.notes },
-      last_failure: null,
-      last_check_error: null,
-    });
-    const message = `已更新到 ${updates.displayVersion(now)}（数据、账号、登录都保留）`;
-    log(message);
-    return { ok: true, updated: true, message, version: now.version, display: updates.displayVersion(now), commit: now.commit, commits: check.commits, notes: check.notes };
+        const record = pendingInstall(scope);
+        const newPort = record?.next?.port ?? port;
+        if (!(await waitHealthy(newPort, healthTimeoutMs(env)))) {
+          const back = await (record ? recoverInstallation(scope).then(() => ({ up: true }))
+            : restorePrev(layout, previous, scope.env)).catch((err) => ({ up: false, error: err.message }));
+          return failed(`新版本起来后 ${Math.round(healthTimeoutMs(env) / 1000)} 秒内没通过自检（${HEALTH_PATH}）${back.up ? "" : `；退回时服务也没起来：${back.error ?? "请运行 hifabu service status 看看"}`}`, { restored: Boolean(back.up) });
+        }
+
+        guardChange();
+        if (record) commitInstallation(scope, record);
+        else rmSync(join(layout.prefix, "app.prev"), { recursive: true, force: true });
+        const now = updates.buildInfo({ root: layout.app });
+        updates.patchState({
+          last_update: { at: Date.now(), from: current.commit, from_version: updates.displayVersion(current), to: now.commit ?? check.latest, version: now.version, display: updates.displayVersion(now), commits: check.commits, notes: check.notes },
+          last_failure: null,
+          last_check_error: null,
+        });
+        const message = `已更新到 ${updates.displayVersion(now)}（数据、账号、登录都保留）`;
+        log(message);
+        return { ok: true, updated: true, message, version: now.version, display: updates.displayVersion(now), commit: now.commit, commits: check.commits, notes: check.notes };
+      }, { log });
+    } finally {
+      if (prepared && !prepared.exited && !existsSync(join(work, "granted.json"))) {
+        writeFileSync(join(work, "cancelled"), "");
+        await prepared.finished;
+      }
+    }
   } finally {
     try {
       updates.patchState({ in_progress: null });
       if (work) rmSync(work, { recursive: true, force: true });
     } finally {
-      rmSync(lockFile(), { force: true });
+      rmSync(updateLock, { force: true });
     }
   }
 }
@@ -1202,8 +1885,9 @@ export function startDetachedUpdate({ env = process.env, requestId = null, onFai
   const layout = installLayout(env);
   if (!layout.installed) throw new Error("这份程序不是用安装命令装出来的，没法自动更新");
   mkdirSync(paths().state, { recursive: true, mode: 0o700 });
-  const args = [process.execPath, cliEntry(), "update", "--now", ...(requestId ? ["--detached-update", requestId] : [])];
-  const childEnv = { ...process.env, ...serviceEnvVars(env) };
+  const runtime = serviceRuntime(env);
+  const args = [runtime.node, runtime.entry, "update", "--now", ...(requestId ? ["--detached-update", requestId] : [])];
+  const childEnv = withoutHomeChange({ ...process.env, ...serviceEnvVars(env) });
   const message = "已开始更新：服务会短暂重启，几十秒后回来；结果看系统页「设备」里这台电脑的版本";
   if (process.platform === "win32" && readMeta()?.manager === "schtasks") {
     ensureTaskDir();
@@ -1213,7 +1897,7 @@ export function startDetachedUpdate({ env = process.env, requestId = null, onFai
       const value = readEnv(name, env);
       if (value) vars[name] = value;
     }
-    writeFileSync(launcher, renderWindowsLauncher({ args: args.slice(1), vars, temporary: true }));
+    writeFileSync(launcher, renderWindowsLauncher({ args: args.slice(1), vars, temporary: true, runtime }));
     try {
       const pid = startWindowsLauncher(launcher, "启动更新进程");
       return { started: true, pid, message };

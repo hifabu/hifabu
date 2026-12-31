@@ -83,12 +83,15 @@ test("ACC-v3-edit-01：改通用标题，跟通用的平台稿发出去的是新
   assert.deepEqual(view.find((p) => p.platform === "xiaohongshu").ownFields, []);
 });
 
-test("ACC-v3-edit-01：平台字段给 null = 改回跟通用；给值 = 单独写", () => {
+test("ACC-v3-edit-01/09：平台字段给 null 恢复与通用一致，给相同的值仍保留覆盖", () => {
   const f = fixture();
   h["cut.edit"]({ cutId: f.cut().id, rev: f.cut().rev, platforms: { [f.pub.xiaohongshu]: { title: "小红书专属" } } });
   assert.equal(f.copyOf("xiaohongshu").title, "小红书专属");
+  h["cut.edit"]({ cutId: f.cut().id, rev: f.cut().rev, platforms: { [f.pub.xiaohongshu]: { title: "通用标题" } } });
+  assert.deepEqual(f.cut().publishes.find((p) => p.id === f.pub.xiaohongshu).ownFields, ["title"]);
   h["cut.edit"]({ cutId: f.cut().id, rev: f.cut().rev, platforms: { [f.pub.xiaohongshu]: { title: null }, [f.pub.bilibili]: { title: null } } });
   assert.equal(f.copyOf("xiaohongshu").title, "通用标题");
+  assert.deepEqual(f.cut().publishes.find((p) => p.id === f.pub.xiaohongshu).ownFields, []);
   assert.equal(f.copyOf("bilibili").title, "通用标题", "入库时单独写的标题也能改回跟通用");
 });
 

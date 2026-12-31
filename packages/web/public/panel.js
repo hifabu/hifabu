@@ -1107,11 +1107,6 @@ window.VKPanel = function createPanel(state) {
     return out;
   }
 
-  const sumOf = (d) => {
-    const own = FIELDS.filter(([f]) => d.own[f] != null).map(([, n]) => n);
-    return own.length ? `${own.join("、")}是单独写的` : "和通用一样";
-  };
-
   function editHtml(work, cut) {
     const ed = state.ed;
     const one = work.cuts.length === 1;
@@ -1136,26 +1131,25 @@ window.VKPanel = function createPanel(state) {
           `<div data-viserr="${esc(id)}"></div>`
         : "";
       const body = open
-        ? `<div class="eb">${FIELDS.map(([f, n]) => `<div class="fl"><label class="lab" for="p-${esc(id)}-${f}">${n}</label><span class="fs" data-fs="${esc(id)}:${f}"></span>` +
-            `<button class="link" type="button" data-ed="follow" data-arg="${esc(id)}:${f}">改回跟通用</button></div>` +
-            field(id, f, `id="p-${esc(id)}-${f}"${d.own[f] != null ? "" : ' class="fol"'} data-edf="p" data-id="${esc(id)}" data-f="${f}" aria-label="${esc(name)} ${n}"`) +
+        ? `<div class="eb">${FIELDS.map(([f, n]) => `<div class="fl"><label class="lab" for="p-${esc(id)}-${f}">${n}</label>` +
+            `<label class="lab follow"><input type="checkbox" data-edf="follow" data-id="${esc(id)}" data-f="${f}" aria-label="${esc(name)} ${n}与通用一致"${d.own[f] == null ? " checked" : ""}>与通用一致</label></div>` +
+            field(id, f, `id="p-${esc(id)}-${f}" data-edf="p" data-id="${esc(id)}" data-f="${f}" aria-label="${esc(name)} ${n}"`) +
             `<div data-perr="${esc(id)}:${f}"></div>`).join("")}` +
-          `<div class="fl"><label class="lab" for="p-${esc(id)}-at">定时发布的话，什么时候发</label></div>` +
+          `<div class="fl"><label class="lab" for="p-${esc(id)}-at">定时发布时间</label></div>` +
           `<div class="tmr"><input type="datetime-local" id="p-${esc(id)}-at" data-edf="at" data-id="${esc(id)}" value="${esc(d.atText)}"><span class="sub" data-trel="${esc(id)}"></span></div>` +
           `<div data-terr="${esc(id)}"></div>${visibilityField}</div>`
         : "";
       return `<div class="erow"><button class="eh" type="button" data-ed="open" data-arg="${esc(id)}" aria-expanded="${open}">${pfBadge(p.platform)}<span class="nm">${esc(name)}</span>` +
-        `<span class="sm" data-sum="${esc(id)}"></span><span class="tm" data-tsum="${esc(id)}"></span></button>${body}</div>`;
+        `<span class="tm" data-tsum="${esc(id)}"></span></button>${body}</div>`;
     }).join("");
     return `<section class="cp" aria-label="改内容" data-ed-root>` +
       `<div class="cph"><h3>改内容</h3><span class="sub">${one ? "" : esc(cutName)}<span data-dur${one ? "" : ' data-sep="1"'}></span></span>` +
       (langs.length > 1 ? `<span class="seg" role="group" aria-label="改哪个语言版本的文案">${langs.map((v) => `<button type="button" data-ed="lang" data-arg="${esc(v.id)}" aria-pressed="${v.id === ed.vid}">${esc(v.language)}</button>`).join("")}</span>` : "") + `</div>` +
-      `<div class="edc"><div class="edt"><h2>通用文案${langs.length > 1 ? " · " + esc(langOf(ed, ed.vid)) : ""}</h2><span class="sub" data-folnote></span></div>` +
+      `<div class="edc"><h2>通用文案${langs.length > 1 ? " · " + esc(langOf(ed, ed.vid)) : ""}</h2>` +
       FIELDS.map(([f, n]) => `<label class="lab" for="c-${f}">${n}${f === "tags" ? "（用空格分开）" : ""}</label>` +
         (f === "body" ? `<textarea id="c-${f}" data-edf="c" data-f="${f}">${esc(cm[f])}</textarea>` : `<input type="text" id="c-${f}" data-edf="c" data-f="${f}" value="${esc(cm[f])}">`) +
         `<div data-cerr="${f}"></div>`).join("") + `</div>` +
-      `<h2 class="edh2">各平台 · 想让某个平台不一样，点开单独写</h2><div class="rows">${rows}</div>` +
-      `<p class="sub" style="margin:8px 0 0">现在发布还是定时发布，在确认时选。这里只改时间。</p>` +
+      `<h2 class="edh2">各平台文案设置</h2><div class="rows">${rows}</div>` +
       `<div class="cfoot" data-efoot></div></section>`;
   }
 
@@ -1175,11 +1169,7 @@ window.VKPanel = function createPanel(state) {
     if (!ed || !root) return;
     const q = (sel) => root.querySelector(sel);
     const ids = [...ed.pubs.keys()].filter((id) => ed.pubs.get(id).p.versionId === ed.vid);
-    const names = (xs) => xs.map((id) => pfName(ed.pubs.get(id).p.platform)).join("、");
     const errs = errorsOf(ed);
-    const followAll = ids.filter((id) => !FIELDS.some(([f]) => ed.pubs.get(id).own[f] != null));
-    const someOwn = ids.filter((id) => !followAll.includes(id));
-    q("[data-folnote]").textContent = [followAll.length && `${names(followAll)}跟通用走，改这里会一起变`, someOwn.length && `${names(someOwn)}有单独写的，那部分不会变`].filter(Boolean).join("；");
     // 通用字段下面：标题不能空；超过某个跟通用的平台的限制时，说是哪个平台、限多少、现在多少，并给「给<平台>单独写一个」。
     for (const [f] of FIELDS) {
       const box = q(`[data-cerr="${f}"]`);
@@ -1191,23 +1181,20 @@ window.VKPanel = function createPanel(state) {
     for (const id of ids) {
       const d = ed.pubs.get(id);
       const mine = errs.filter((e) => e.id === id);
-      const sm = q(`[data-sum="${CSS.escape(id)}"]`);
-      sm.textContent = sumOf(d);
-      sm.classList.toggle("own", FIELDS.some(([f]) => d.own[f] != null));
       const ts = q(`[data-tsum="${CSS.escape(id)}"]`);
       ts.textContent = mine.length ? "有要处理的" : d.at == null ? "尚未确认发布时间" : when(d.at).text;
       ts.classList.toggle("bad", mine.length > 0);
       ts.classList.toggle("unset", !mine.length && d.at == null);
       if (!ed.open.has(id)) continue;
       for (const [f] of FIELDS) {
-        const own = d.own[f] != null;
-        const fs = q(`[data-fs="${CSS.escape(id)}:${f}"]`);
-        fs.textContent = own ? "单独写的" : "跟通用";
-        fs.classList.toggle("own", own);
-        q(`[data-ed="follow"][data-arg="${CSS.escape(id)}:${f}"]`).hidden = !own;
-        const inp = q(`[data-edf="p"][data-id="${CSS.escape(id)}"][data-f="${f}"]`);
-        inp.classList.toggle("fol", !own);
-        if (!own && document.activeElement !== inp) inp.value = val(ed, id, f);
+        const field = `[data-id="${CSS.escape(id)}"][data-f="${f}"]`;
+        const follows = d.own[f] == null;
+        q(`[data-edf="follow"]${field}`).checked = follows;
+        const inp = q(`[data-edf="p"]${field}`);
+        if (follows) {
+          const value = val(ed, id, f);
+          if (inp.value !== value) inp.value = value;
+        }
         q(`[data-perr="${CSS.escape(id)}:${f}"]`).innerHTML = mine.filter((e) => (e.kind === "own" && e.field === f)).map((e) => `<div class="err">${esc(e.text)}</div>`).join("") + conflictHtml(ed, id, f);
       }
       const rel = q(`[data-trel="${CSS.escape(id)}"]`);
@@ -1239,7 +1226,8 @@ window.VKPanel = function createPanel(state) {
     const error = ed.error ? `<p class="err" data-edit-error role="status" style="flex:1 1 100%;overflow-wrap:anywhere">${esc(ed.error)}</p>` : "";
     foot.innerHTML = error + (ed.ask
       ? `<span class="ask">放弃这 ${n} 处改动？</span><button class="btn" type="button" data-ed="keep">接着改</button><button class="btn" type="button" data-ed="drop">放弃改动</button>`
-      : `<span class="hint">${errs.length ? `<span class="err">还有 ${errs.length} 处要先处理。<button class="link" type="button" data-ed="goerr">带我去</button></span>` : n ? `改了 ${n} 处。${esc(note)}` : "还没有改动。"}</span>` +
+      : (errs.length ? `<span class="hint"><span class="err">还有 ${errs.length} 处要先处理。<button class="link" type="button" data-ed="goerr">带我去</button></span></span>`
+        : n ? `<span class="hint">改了 ${n} 处。${esc(note)}</span>` : "") +
         `<button class="link" type="button" data-ed="cancel">取消</button><button class="btn pri lg" type="button" data-ed="save" ${!n || errs.length || ed.saving ? "disabled" : ""}>${ed.saving ? "正在保存…" : "保存改动"}</button>`);
   }
 
@@ -1333,7 +1321,7 @@ window.VKPanel = function createPanel(state) {
         const mine = prev.own[f];
         const theirs = draft.own[f];
         if (!sameOwn(f, theirs, ownBase(prev, f)) && !sameOwn(f, theirs, mine)) {
-          const shown = theirs ?? `跟通用：${latest.base[draft.p.versionId]?.[f] || "空白"}`;
+          const shown = theirs ?? `与通用一致：${latest.base[draft.p.versionId]?.[f] || "空白"}`;
           addConflict(draft.p.versionId, id, f, shown, () => {
             if (theirs == null) delete draft.own[f];
             else draft.own[f] = theirs;
@@ -1352,7 +1340,6 @@ window.VKPanel = function createPanel(state) {
     if (!ed || actionBlocked() || errorsOf(ed).length || !dirtyCount(ed)) return;
     const n = dirtyCount(ed);
     let pending = payloadOf(ed);
-    const initialGenerics = pending.generics;
     setActionBusy(true);
     ed.error = ""; ed.saving = true; sync();
     let saved = 0;
@@ -1400,9 +1387,8 @@ window.VKPanel = function createPanel(state) {
           }
         }
       }
-      const kept = [...ed.pubs.values()].filter((d) => initialGenerics.some((g) => g.vid === d.p.versionId) && d.ownWas.size).map((d) => pfName(d.p.platform));
       state.ed = null;
-      window.VKShell?.toast(kept.length ? `改好了。${[...new Set(kept)].join("、")}有单独写的，那部分没变` : `改好了 ${n} 处`);
+      window.VKShell?.toast(`改好了 ${n} 处`);
       try {
         await ctx?.reload();
       } catch (err) {
@@ -1498,7 +1484,6 @@ window.VKPanel = function createPanel(state) {
     switch (d.ed) {
       case "lang": ed.vid = d.arg; break;
       case "open": ed.open.has(d.arg) ? ed.open.delete(d.arg) : ed.open.add(d.arg); break;
-      case "follow": { const [id, f] = d.arg.split(":"); delete ed.pubs.get(id).own[f]; ed.srv.delete(id); break; }
       case "own": {
         const [id, f] = d.arg.split(":");
         ed.pubs.get(id).own[f] = ed.common[ed.pubs.get(id).p.versionId][f];
@@ -1587,6 +1572,13 @@ window.VKPanel = function createPanel(state) {
       if (!ed || !kind || actionBusy) return;
       if (kind === "c") ed.common[ed.vid][t.dataset.f] = t.value;
       else if (kind === "p") { ed.pubs.get(t.dataset.id).own[t.dataset.f] = t.value; ed.srv.delete(t.dataset.id); }
+      else if (kind === "follow") {
+        const { id, f } = t.dataset;
+        const { own } = ed.pubs.get(id);
+        if (t.checked) delete own[f];
+        else own[f] = val(ed, id, f);
+        ed.srv.delete(id);
+      }
       else if (kind === "visibility") ed.pubs.get(t.dataset.id).visibility = t.value;
       else if (kind === "at") {
         const x = ed.pubs.get(t.dataset.id);

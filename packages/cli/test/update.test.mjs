@@ -27,6 +27,10 @@ const PLATFORM = `${OS}-${CPU}`;
 const A = "a".repeat(40);
 const B = "b".repeat(40);
 const C = "c".repeat(40);
+const OLD_TAG = "app-v0.4.45";
+const oldSource = spawnSync("git", ["rev-parse", "--verify", OLD_TAG + "^{commit}"],
+  { cwd: ROOT, encoding: "utf8" });
+const OLD_COMMIT = oldSource.status === 0 ? oldSource.stdout.trim() : "d".repeat(40);
 const OLD_SERVICE = "com.versekit.daemon";
 const NEW_SERVICE = "com.hifabu.daemon";
 let homeCount = 0;
@@ -86,10 +90,27 @@ function buildApp(name, version, patch = null) {
   tar(["-czf", join(WORK, `${name}.tar.gz`), "-C", join(WORK, `${name}-src`), "hifabu-main"]);
 }
 
+function buildPreviousRelease() {
+  // The tag is available in full checkouts. CI's shallow checkout uses the same old paths and stamp contract.
+  if (oldSource.status === 0) {
+    const r = spawnSync("git", ["archive", "--prefix=hifabu-main/", "--format=tar.gz", `--output=${join(WORK, "app-0445.tar.gz")}`,
+      OLD_COMMIT, "package.json", "packages", "bin", "scripts/demo-seed.mjs"], { cwd: ROOT, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+  } else {
+    buildApp("app-0445", "0.4.45", (dir) => {
+      const update = join(dir, "packages/core/src/update.mjs");
+      const text = readFileSync(update, "utf8");
+      assert.ok(text.includes("of buildPaths(root)"));
+      writeFileSync(update, text.replace("of buildPaths(root)", "of buildPaths(root).slice(1)"));
+    });
+  }
+}
+
 before(async () => {
   if (posixOnly) return;
   buildFakeNode();
   buildApp("app-1", "0.1.0");
+  buildPreviousRelease();
   buildApp("app-legacy", "0.1.0", useLegacyEntry);
   buildApp("app-2", "9.9.9");
   // 坏包：能起来、/today 是 200，但 /api/now 一直报错——install.sh 自己发现不了，要靠更新后的自检。
@@ -115,6 +136,7 @@ before(async () => {
   base = `http://127.0.0.1:${server.address().port}`;
   releases = Object.fromEntries([
     ["app-1", "0.1.0", A],
+    ["app-0445", "0.4.45", OLD_COMMIT],
     ["app-legacy", "0.1.0", A, legacyTemplate()],
     ["app-2", "9.9.9", B],
     ["app-bad", "10.0.0", C],
@@ -168,7 +190,7 @@ async function newHome(t, extra = {}) {
   delete env.VK_HOME;
   delete env.HIFABU_PREFIX;
   delete env.VERSEKIT_PREFIX;
-  return { home, port, env, scope, prefix: join(home, ".versekit") };
+  return { home, port, env, scope, prefix: join(home, ".hifabu") };
 }
 
 const sh = (h, cmd, args, opts = {}) =>
@@ -298,6 +320,60 @@ async function installV1(h) {
   assert.equal(r.code, 0, r.stdout + r.stderr);
 }
 
+test("ACC-brand-12 从 0.4.45 升级和失败回滚都沿用旧目录", { skip: posixOnly, timeout: 120000 }, async (t) => {
+  const h = await newHome(t);
+  const prefix = join(h.home, ".versekit");
+  const configDir = join(h.home, ".config", "versekit");
+  const stateDir = join(h.home, ".local", "state", "versekit");
+  const maker = join(h.home, ".local", "state", "hifabu", "maker");
+  const db = join(stateDir, "vk.db");
+  const oldStamp = join(prefix, "app", ".versekit-build.json");
+  const newStamp = join(prefix, "app", ".hifabu-build.json");
+  mkdirSync(configDir, { recursive: true });
+  writeFileSync(join(configDir, "config.json"), "{}");
+  mkdirSync(prefix);
+  mkdirSync(maker, { recursive: true });
+  writeFileSync(join(maker, "keep.txt"), "maker data");
+  h.prefix = prefix;
+  servedRelease = "app-0445";
+  const installed = await sh(h, "bash", [INSTALL_SH]);
+  assert.equal(installed.code, 0, installed.stdout + installed.stderr);
+  rmSync(newStamp);
+  assert.equal(appVersion(h), "0.4.45");
+  const group = await hifabu(h, "group", "add", "旧目录保留");
+  assert.equal(group.code, 0, group.stderr);
+
+  const assertLegacyData = async () => {
+    assert.equal(await status(h.port, "/api/now"), 200);
+    assert.match((await hifabu(h, "group", "list")).stdout, /旧目录保留/);
+    assert.ok(existsSync(db));
+    assert.ok(!existsSync(join(h.home, ".hifabu")));
+    assert.ok(!existsSync(join(h.home, ".config", "hifabu")));
+    assert.deepEqual(readdirSync(dirname(maker)), ["maker"]);
+    assert.equal(readFileSync(join(maker, "keep.txt"), "utf8"), "maker data");
+    assert.ok(!existsSync(join(stateDir, "update.lock")));
+    assert.ok(!existsSync(join(prefix, "app.prev")));
+  };
+  servedRelease = "app-bad";
+  const failed = await hifabu(h, "update", "--now");
+  assert.equal(failed.code, 1, failed.stdout + failed.stderr);
+  assert.equal(json(failed).rolledBack, true);
+  assert.match(json(failed).reason, /没通过自检/);
+  assert.equal(appVersion(h), "0.4.45");
+  assert.equal(JSON.parse(readFileSync(oldStamp, "utf8")).commit, OLD_COMMIT);
+  assert.ok(!existsSync(newStamp));
+  await assertLegacyData();
+
+  servedRelease = "app-2";
+  const upgraded = await hifabu(h, "update", "--now");
+  assert.equal(upgraded.code, 0, upgraded.stdout + upgraded.stderr);
+  assert.equal(json(upgraded).commit, B);
+  assert.equal(appVersion(h), "9.9.9");
+  assert.deepEqual(readFileSync(oldStamp), readFileSync(newStamp));
+  await assertLegacyData();
+  t.diagnostic(oldSource.status === 0 ? `0.4.45 tag ${OLD_COMMIT}` : "0.4.45 offline compatibility fixture");
+});
+
 for (const manager of ["launchd", "systemd"]) {
   test(`ACC-brand-06 ${manager}：自检失败恢复旧服务，通过后只保留新服务和原数据`, { skip: posixOnly, timeout: 120000 }, async (t) => {
     const h = await newHome(t, { HIFABU_SERVICE_LABEL: OLD_SERVICE });
@@ -321,8 +397,8 @@ for (const manager of ["launchd", "systemd"]) {
     }
 
     const loginFiles = [
-      join(h.home, ".config/versekit/credentials/test-session.json"),
-      join(h.home, ".local/state/versekit/browser/test-account/Default/Cookies"),
+      join(h.home, ".config/hifabu/credentials/test-session.json"),
+      join(h.home, ".local/state/hifabu/browser/test-account/Default/Cookies"),
     ];
     loginFiles.forEach((file, i) => {
       mkdirSync(dirname(file), { recursive: true });
@@ -493,10 +569,10 @@ for (const manager of ["launchd", "systemd"]) {
 // These cases exercise successive operations on the same installation.
 let main;
 
-test("ACC-update-01 装好的程序知道自己是哪个提交：app/.versekit-build.json 与 vk version（版本 + 短提交号 + 安装时间）", { skip: posixOnly, timeout: 120000 }, async () => {
+test("ACC-update-01 装好的程序知道自己是哪个提交：app/.hifabu-build.json 与 vk version（版本 + 短提交号 + 安装时间）", { skip: posixOnly, timeout: 120000 }, async () => {
   main = await newHome(null);
   await installV1(main);
-  const stamp = JSON.parse(readFileSync(join(main.prefix, "app/.versekit-build.json"), "utf8"));
+  const stamp = JSON.parse(readFileSync(join(main.prefix, "app/.hifabu-build.json"), "utf8"));
   assert.equal(stamp.commit, A);
   assert.equal(stamp.version, "0.1.0");
   assert.match(stamp.installed_at, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
@@ -604,7 +680,7 @@ test("ACC-update-09 离线服务的 CLI 与 HTTP 返回同一条排队提示，�
   await installV1(fixture);
   const seeded = await sh(fixture, vkOf(fixture), ["demo", "seed"], { env: { VK_HOME: fixture.home } });
   assert.equal(seeded.code, 0, seeded.stdout + seeded.stderr);
-  const database = new DatabaseSync(join(fixture.home, ".local/state/versekit/vk.db"));
+  const database = new DatabaseSync(join(fixture.home, ".local/state/hifabu/hifabu.db"));
   const row = database.prepare(`SELECT p.id, p.state FROM publish p JOIN account a ON a.id=p.account_id WHERE a.platform='bilibili' LIMIT 1`).get();
   assert.ok(row, "预置的 B 站平台稿");
   const source = `http://127.0.0.1:${fixture.port}/api/update`;
@@ -659,7 +735,7 @@ test("ACC-update-08 启动更新子进程失败时给 CLI 人话、留事件并�
 test("ACC-release-03 校验后用正式版安装器升级，数据保留，系统页读取该版 CHANGELOG", { skip: posixOnly, timeout: 180000 }, async () => {
   const added = await vk(main, "group", "add", "保留我");
   assert.equal(added.code, 0, added.stdout + added.stderr);
-  const cred = join(main.home, ".config/versekit/credentials/keep.txt");
+  const cred = join(main.home, ".config/hifabu/credentials/keep.txt");
   writeFileSync(cred, "secret");
   const rcBefore = readFileSync(join(main.home, ".zshrc"), "utf8");
 
@@ -727,7 +803,7 @@ test("ACC-update-04 新包故意坏掉（起得来、/api 不通过自检）：�
   // 回到了旧版本，服务照常可用
   assert.equal(appVersion(main), "9.9.9");
   assert.ok(!existsSync(join(main.prefix, "app.prev")));
-  assert.equal(JSON.parse(readFileSync(join(main.prefix, "app/.versekit-build.json"), "utf8")).commit, B);
+  assert.equal(JSON.parse(readFileSync(join(main.prefix, "app/.hifabu-build.json"), "utf8")).commit, B);
   assert.equal(await status(main.port), 200);
   assert.equal(await status(main.port, "/api/now"), 200, "旧版本的 /api 是好的");
   assert.equal(json(await vk(main, "service", "status")).running, true);
@@ -814,7 +890,7 @@ test("ACC-update-03 后台服务自己更新：启动后检查，空闲就更新
   await installV1(h);
   assert.equal(appVersion(h), "0.1.0");
   // 等启动检查做完（已是最新）再发布新版，机器忙时它可能很晚才跑。
-  const logFile = join(h.home, ".local/state/versekit/vk.log");
+  const logFile = join(h.home, ".local/state/hifabu/hifabu.log");
   let updateState;
   await waitFor(
     async () => {
@@ -839,7 +915,7 @@ test("ACC-update-03 后台服务自己更新：启动后检查，空闲就更新
     }
     await sleep(500);
   }
-  const log = existsSync(join(h.home, ".local/state/versekit/vk.log")) ? readFileSync(join(h.home, ".local/state/versekit/vk.log"), "utf8") : "";
+  const log = existsSync(join(h.home, ".local/state/hifabu/hifabu.log")) ? readFileSync(join(h.home, ".local/state/hifabu/hifabu.log"), "utf8") : "";
   assert.ok(done, `后台没有自己更新成功。日志：\n${log.slice(-1500)}`);
   assert.match(log, /\[update\] 有新版本.*空闲，开始更新/);
   assert.equal(json(await vk(h, "version", "--json")).commit, B);

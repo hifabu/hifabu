@@ -5,10 +5,10 @@
 
 import { readEnv } from "./env.mjs";
 import { atomicWriteSync, isWindowsFileBusy, readStateFileSync } from "./atomic-file.mjs";
-import { paths } from "./index.mjs";
+import { homePaths } from "./home-paths.mjs";
 
 export function readConfig() {
-  const p = paths();
+  const p = homePaths();
   try {
     return JSON.parse(readStateFileSync(p.configFile));
   } catch (err) {
@@ -18,7 +18,7 @@ export function readConfig() {
 }
 
 export function writeConfig(config) {
-  const p = paths();
+  const p = homePaths();
   atomicWriteSync(p.configFile, JSON.stringify(config, null, 2) + "\n");
   return config;
 }

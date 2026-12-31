@@ -18,7 +18,7 @@ delete process.env.HIFABU_BROWSER_POOL;
 const driver = await import("../src/index.mjs");
 const { accountProfile, accountPort, evidencePath, poolLimit } = driver;
 
-const STATE = join(HOME, ".local", "state", "versekit");
+const STATE = join(HOME, ".local", "state", "hifabu");
 
 test("账号 profile 互相隔离，且都在 state/browser/<accountId> 下", () => {
   const a = accountProfile("acc_a");

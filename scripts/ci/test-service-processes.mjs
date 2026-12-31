@@ -1,3 +1,4 @@
+import { daemonReadyPaths } from "../../packages/core/src/home-paths.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync, readdirSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -61,10 +62,12 @@ export function testServiceProcesses(dirs, actions = ["serve"]) {
     }
     const ready = new Map();
     for (const home of homes) {
-      try {
-        const { pid } = JSON.parse(readFileSync(join(home, ".local", "state", "versekit", "daemon.json"), "utf8"));
-        ready.set(pid, home);
-      } catch (err) { if (err.code !== "ENOENT") throw err; }
+      for (const file of daemonReadyPaths(home)) {
+        try {
+          const { pid } = JSON.parse(readFileSync(file, "utf8"));
+          ready.set(pid, home);
+        } catch (err) { if (err.code !== "ENOENT") throw err; }
+      }
     }
     return windowsProcessCommands().flatMap(({ ProcessId: pid, CommandLine }) => {
       const match = CommandLine.match(/(?:^|\s)(?:"([^"]*[\\/](?:hifabu|vk)\.mjs)"|([^\s"]*[\\/](?:hifabu|vk)\.mjs)) (serve|update)(?:\s|$)/i);

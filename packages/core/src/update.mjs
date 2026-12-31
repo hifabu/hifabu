@@ -12,7 +12,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
+import { APP_ROOT, buildPaths, homePaths } from "./home-paths.mjs";
 import { open, getMeta, emit } from "./index.mjs";
 import { readConfig, updateConfig } from "./config.mjs";
 
@@ -46,31 +47,33 @@ export function hasLocalUpdateSource() {
 
 // ---------------------------------------------------------------- 我是哪个提交
 
-const APP_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const FULL_SHA = /^[0-9a-f]{40}$/;
 
 export const shortCommit = (sha) => (sha ? String(sha).slice(0, 7) : null);
 
 /**
- * 装好的程序自己知道自己是哪个提交：install.sh 在换上新程序之前把 `.versekit-build.json` 写进程序目录
+ * 装好的程序自己知道自己是哪个提交：install.sh 在换上新程序之前把 `.hifabu-build.json` 写进程序目录
  * （提交号来自 tarball 里被 export-subst 替换过的 install.sh，或 HIFABU_APP_COMMIT）。
  * 在源码仓库里跑（开发）没有这个文件，退回 `git rev-parse HEAD`，再不行就是「未知」。
  */
 export function buildInfo({ root = APP_ROOT } = {}) {
   let pkg = {};
   try {
-    pkg = JSON.parse(readFileSync(`${root}package.json`, "utf8"));
+    pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   } catch {
     /* 没有就没有 */
   }
   let stamp = null;
-  try {
-    stamp = JSON.parse(readFileSync(`${root}.versekit-build.json`, "utf8"));
-  } catch {
-    /* 没有就没有 */
+  for (const file of buildPaths(root)) {
+    try {
+      stamp = JSON.parse(readFileSync(file, "utf8"));
+      if (stamp) break;
+    } catch {
+      // An existing installation may only have the legacy stamp.
+    }
   }
   let commit = FULL_SHA.test(stamp?.commit ?? "") ? stamp.commit : null;
-  if (!commit && !stamp && existsSync(`${root}.git`)) {
+  if (!commit && !stamp && existsSync(join(root, ".git"))) {
     const r = spawnSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" });
     if (r.status === 0 && FULL_SHA.test(r.stdout.trim())) commit = r.stdout.trim();
   }
@@ -512,7 +515,7 @@ export function createManualUpdate({ apply, platformLabel, log, now = Date.now, 
 function installedReleaseNotes(build) {
   if (!build.fromInstall) return null;
   try {
-    const release = JSON.parse(readFileSync(`${APP_ROOT}release-manifest.json`, "utf8"));
+    const release = JSON.parse(readFileSync(join(APP_ROOT, "release-manifest.json"), "utf8"));
     return release.schema === "hifabu.release/1" && release.version === build.version &&
       release.commit === build.commit && typeof release.notes === "string" ? release.notes : null;
   } catch {
@@ -532,6 +535,7 @@ export function statusView({ now = Date.now() } = {}) {
     short: b.short,
     installedAt: b.installedAt,
     installed: b.fromInstall,
+    homePathConflict: homePaths().conflict,
     auto: cfg.auto,
     intervalHours: cfg.intervalHours,
     lastCheckAt: s.last_check_at ?? null,

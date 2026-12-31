@@ -95,7 +95,7 @@ test("经 vk.mjs 运行 serve：同一个进程监听，收到信号后的退出
       if (status !== 200) await sleep(100);
     }
     assert.equal(status, 200, output);
-    const ready = JSON.parse(readFileSync(join(home, ".local", "state", "versekit", "daemon.json"), "utf8"));
+    const ready = JSON.parse(readFileSync(join(home, ".local", "state", "hifabu", "daemon.json"), "utf8"));
     assert.equal(ready.pid, child.pid, "转发文件不能另起子进程");
     assert.deepEqual(testServiceProcesses([home]).map(({ pid, entry, action }) => ({ pid, entry, action })), [{ pid: child.pid, entry, action: "serve" }]);
     child.kill("SIGTERM");

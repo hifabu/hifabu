@@ -157,7 +157,7 @@ test("没有适配器的平台会在第一条发布时明确报错，而不是�
     const run = db().prepare("SELECT state, last_error, attempts FROM run WHERE target_id=?").get(publishId);
     assert.match(run.last_error, /没有 weibo 适配器/);
     assert.ok(run.attempts >= 1);
-    assert.ok(existsSync(join(HOME, ".local", "state", "versekit", "vk.db")));
+    assert.ok(existsSync(join(HOME, ".local", "state", "hifabu", "hifabu.db")));
   } finally {
     await daemon.close();
   }

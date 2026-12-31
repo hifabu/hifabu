@@ -21,7 +21,16 @@ main() {
     if [ "${source%/*}" = "$source" ]; then template="./deploy/hifabu/install-template.sh"; fi
     [ -f "$template" ] || { printf '安装失败：旧更新程序的源码包缺少安装模板。\n' >&2; return 1; }
     export HIFABU_SOURCE_COMMIT="$APP_COMMIT_STAMP"
-    exec bash "$template" "$@"
+    local prefix="${HIFABU_PREFIX-${VERSEKIT_PREFIX:-}}" node layout
+    node="${prefix:+$prefix/node/bin/node}"
+    if [ -z "$node" ]; then node="$(command -v node || true)"; fi
+    [ -x "$node" ] || { printf '安装失败：找不到旧更新程序的 Node。\n' >&2; return 1; }
+    layout="$("$node" --no-warnings --input-type=module -e '
+      import { pathToFileURL } from "node:url";
+      const { installerPathDefaults } = await import(pathToFileURL(process.argv[1]));
+      console.log(JSON.stringify(installerPathDefaults()));
+    ' "$(dirname "$template")/../../packages/core/src/home-paths.mjs")"
+    exec bash "$template" "$layout" "$@"
   fi
 
   printf '安装地址已改为 hifabu.com/download\n'

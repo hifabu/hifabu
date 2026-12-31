@@ -138,22 +138,14 @@ test("ACC-release-05: 下载页全部动态字段取自清单、包含 §3.1 全
   assert.doesNotMatch(htmlA, /<details class="verify" open/);
   assert.match(htmlA, /href="versions\/"/);
   assert.match(htmlA, /href="\.\.\/account"/);
-  assert.match(htmlA, /旧名，之后会改/);
+  assert.match(htmlA, /已有安装继续使用原来的目录/);
+  for (const path of ["~/.hifabu", "~/.config/hifabu", "~/.local/state/hifabu"]) assert.ok(uninstall.includes(path));
 
-  // 3) 页面上不出现 VerseKit 和独立的 vk（路径里的 .versekit/versekit 除外）
+  // 3) 页面上不出现 VerseKit 和独立的 vk
   const text = visibleText(htmlA);
   assert.doesNotMatch(text, /VerseKit/);
   assert.doesNotMatch(text, /\bvk\b/i);
-  const withoutLegacyPaths = text
-    .replaceAll("%USERPROFILE%\\.versekit", "")
-    .replaceAll("~/.versekit/node", "")
-    .replaceAll("~/.versekit/app", "")
-    .replaceAll("~/.versekit/bin", "")
-    .replaceAll("~/.versekit", "")
-    .replaceAll("~/.config/versekit", "")
-    .replaceAll("~/.local/state/versekit/", "")
-    .replaceAll("~/.local/state/versekit", "");
-  assert.doesNotMatch(withoutLegacyPaths, /versekit/i);
+  assert.doesNotMatch(text, /versekit/i);
 
   // formatBytes 边界
   assert.deepEqual(formatBytes(512), { en: "512 B", zh: "512 B" });

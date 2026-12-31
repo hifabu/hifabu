@@ -39,7 +39,7 @@ const asnDb = () =>
     { cidr: "13.0.2.0/24", data: asn("JP", "Vultr Holdings", "vultr.com") },
   ]);
 
-const GEO = join(HOME, ".local", "state", "versekit", "geo");
+const GEO = join(HOME, ".local", "state", "hifabu", "geo");
 const installDbs = () => {
   mkdirSync(GEO, { recursive: true });
   writeFileSync(join(GEO, egress.GEO_FILES.city), cityDb());

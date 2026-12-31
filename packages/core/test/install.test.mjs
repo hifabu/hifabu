@@ -160,7 +160,7 @@ async function newHome(t, extra = {}) {
 const sh = (h, cmd, args, opts = {}) =>
   h.scope.run(cmd, args, { cwd: opts.cwd, env: { ...h.env, ...opts.env } });
 const install = (h, opts) => sh(h, "bash", [INSTALL_SH], opts);
-const vkOf = (h) => join(h.home, ".versekit", "bin", "vk");
+const vkOf = (h) => join(h.home, ".hifabu", "bin", "vk");
 
 const status = (port, path = "/today") =>
   new Promise((resolve) => {
@@ -173,14 +173,16 @@ const status = (port, path = "/today") =>
     req.end();
   });
 
-const markerCount = (file) => (readFileSync(file, "utf8").match(/# >>> versekit >>>/g) ?? []).length;
+const markerCount = (file) => (readFileSync(file, "utf8").match(/# >>> hifabu >>>/g) ?? []).length;
 
 test("ACC-brand-05 安装器兼容旧环境变量，新变量即使为空也优先", { skip: posixOnly, timeout: 120000 }, async (t) => {
   const h = await newHome(t);
   const data = join(h.home, "data");
+  const prefix = join(h.home, "custom program");
   delete h.env.HIFABU_PORT;
   Object.assign(h.env, {
     VK_HOME: data,
+    HIFABU_PREFIX: prefix,
     VERSEKIT_PORT: String(h.port),
     VERSEKIT_SERVICE_MANAGER: "invalid",
     VERSEKIT_APP_SHA256: "invalid",
@@ -189,7 +191,9 @@ test("ACC-brand-05 安装器兼容旧环境变量，新变量即使为空也优�
   const r = await install(h);
   assert.equal(r.code, 0, r.stdout + r.stderr);
   assert.equal(await status(h.port), 200);
-  assert.ok(existsSync(join(data, ".local/state/versekit/vk.db")));
+  assert.ok(existsSync(join(data, ".local/state/hifabu/hifabu.db")));
+  assert.ok(existsSync(join(prefix, "bin", "hifabu")));
+  assert.ok(!existsSync(join(h.home, ".hifabu")));
   assert.equal(r.stderr.match(/VK_HOME 已改名为 HIFABU_HOME/g)?.length, 1, r.stderr);
   assert.equal(r.stderr.match(/VERSEKIT_PORT 已改名为 HIFABU_PORT/g)?.length, 1, r.stderr);
   assert.doesNotMatch(r.stderr, /(?:VERSEKIT_SERVICE_MANAGER|VERSEKIT_APP_SHA256) 已改名/);
@@ -207,23 +211,24 @@ test("ACC-release-02 / ACC-install-01/02/05：正式版全新安装只装 Node �
   assert.equal(r.code, 0, r.stdout + r.stderr);
   t.diagnostic(r.stdout.trim());
   assert.deepEqual(hits.slice(start), ["/deps/node.tar.gz", `/${FIRST}/app.tar.gz`]);
-  assert.match(r.stdout, /后台服务 com\.versekit\.test\.[^：]+：.*控制台.*排期.*日志：.*vk\.log\n▸ 注册后台服务/);
+  assert.match(r.stdout, /后台服务 com\.versekit\.test\.[^：]+：.*控制台.*排期.*日志：.*hifabu\.log\n▸ 注册后台服务/);
 
   const lines = r.stdout.trim().split("\n");
   assert.equal(lines.at(-1), `装好了，控制台地址 http://127.0.0.1:${main.port}，终端可以关了`, r.stderr);
 
-  const prefix = join(main.home, ".versekit");
+  const prefix = join(main.home, ".hifabu");
   for (const f of ["node/bin/node", "app/packages/cli/src/hifabu.mjs", "app/packages/cli/src/vk.mjs", "bin/hifabu", "bin/vk"]) assert.ok(existsSync(join(prefix, f)), `缺 ${f}`);
   assert.equal(readFileSync(join(prefix, "app/release-manifest.json"), "utf8"), releases[FIRST][`/${FIRST}/manifest.json`]);
-  assert.ok(existsSync(join(main.home, ".local/state/versekit/vk.db")), "vk init 应该建库");
+  assert.deepEqual(readFileSync(join(prefix, "app/.hifabu-build.json")), readFileSync(join(prefix, "app/.versekit-build.json")));
+  assert.ok(existsSync(join(main.home, ".local/state/hifabu/hifabu.db")), "vk init 应该建库");
   assert.equal(await status(main.port), 200);
 
   // 服务描述落盘，且是离线模式（HIFABU_OFFLINE=1）
-  const meta = JSON.parse(readFileSync(join(main.home, ".local/state/versekit/service.json"), "utf8"));
+  const meta = JSON.parse(readFileSync(join(main.home, ".local/state/hifabu/service.json"), "utf8"));
   assert.equal(meta.manager, "detach");
   assert.equal(meta.offline, true);
   assert.equal(meta.port, main.port);
-  assert.match(readFileSync(join(main.home, ".local/state/versekit/vk.log"), "utf8"), /离线模式/);
+  assert.match(readFileSync(join(main.home, ".local/state/hifabu/hifabu.log"), "utf8"), /离线模式/);
 
   // PATH 那一行：带标记、只有一段
   const rc = join(main.home, ".zshrc");
@@ -243,13 +248,15 @@ test("ACC-release-02 / ACC-install-03：旧地址按 latest.json 升级，保留
   const vk = vkOf(main);
   const added = await sh(main, vk, ["group", "add", "保留我"]);
   assert.equal(added.code, 0, added.stdout + added.stderr);
-  const cred = join(main.home, ".config/versekit/credentials/keep.txt");
+  const cred = join(main.home, ".config/hifabu/credentials/keep.txt");
   writeFileSync(cred, "secret");
   const before = JSON.parse((await sh(main, vk, ["service", "status"])).stdout).pid;
 
-  const prefix = join(main.home, ".versekit");
-  const stamp = join(prefix, "app/.versekit-build.json");
-  writeFileSync(stamp, readFileSync(stamp, "utf8").replace(/^  "release":.*\n/m, ""));
+  const prefix = join(main.home, ".hifabu");
+  const stamp = join(prefix, "app/.hifabu-build.json");
+  for (const name of [stamp, join(prefix, "app/.versekit-build.json")]) {
+    writeFileSync(name, readFileSync(name, "utf8").replace(/^  "release":.*\n/m, ""));
+  }
   for (const name of ["biliup", "lark-cli"]) writeFileSync(join(prefix, "bin", name), "old version", { mode: 0o755 });
 
   currentVersion = SECOND;
@@ -259,24 +266,24 @@ test("ACC-release-02 / ACC-install-03：旧地址按 latest.json 升级，保留
   t.diagnostic(r.stdout.trim());
   assert.match(r.stdout, /^安装地址已改为 hifabu\.com\/download/);
   assert.match(r.stdout, /已升级 0\.1\.0\+aaaaaaa → 9\.9\.9/);
-  assert.match(readFileSync(join(main.home, ".local/state/versekit/vk.log"), "utf8"), /\[release\.transition\] 已改为从 hifabu\.com 获取正式版本/);
+  assert.match(readFileSync(join(main.home, ".local/state/hifabu/hifabu.log"), "utf8"), /\[release\.transition\] 已改为从 hifabu\.com 获取正式版本/);
   for (const name of ["biliup", "lark-cli"]) {
     assert.equal((await sh(main, join(prefix, "bin", name), [])).stdout.trim(), `${name}-release`);
   }
   assert.equal(r.stdout.trim().split("\n").at(-1), `装好了，控制台地址 http://127.0.0.1:${main.port}，终端可以关了`);
 
-  assert.equal(JSON.parse(readFileSync(join(main.home, ".versekit/app/package.json"), "utf8")).version, "9.9.9");
+  assert.equal(JSON.parse(readFileSync(join(main.home, ".hifabu/app/package.json"), "utf8")).version, "9.9.9");
   assert.equal(readFileSync(cred, "utf8"), "secret");
   assert.match((await sh(main, vk, ["group", "list"])).stdout, /保留我/);
   assert.equal(markerCount(join(main.home, ".zshrc")), 1);
   assert.equal(await status(main.port), 200);
   const after = JSON.parse((await sh(main, vk, ["service", "status"])).stdout).pid;
   assert.notEqual(after, before, "升级要重启服务");
-  assert.ok(!existsSync(join(main.home, ".versekit/app.prev")), "升级成功后不留旧程序");
+  assert.ok(!existsSync(join(main.home, ".hifabu/app.prev")), "升级成功后不留旧程序");
 });
 
 test("ACC-release-02：升级后 release-manifest.json 原样换成本次发版清单", { skip: posixOnly }, () => {
-  const installed = readFileSync(join(main.home, ".versekit/app/release-manifest.json"), "utf8");
+  const installed = readFileSync(join(main.home, ".hifabu/app/release-manifest.json"), "utf8");
   assert.equal(installed, releases[SECOND][`/${SECOND}/manifest.json`]);
   assert.notEqual(installed, releases[FIRST][`/${FIRST}/manifest.json`]);
 });
@@ -298,12 +305,12 @@ test("ACC-install-04：vk service uninstall 默认保留数据，并拆掉服务
   const r = await sh(main, vkOf(main), ["service", "uninstall"]);
   assert.equal(r.code, 0, r.stdout + r.stderr);
   assert.equal(await status(main.port), null, "服务应该停了");
-  assert.ok(!existsSync(join(main.home, ".local/state/versekit/service.json")));
-  for (const d of ["app", "node", "bin"]) assert.ok(!existsSync(join(main.home, ".versekit", d)), `${d} 应该被删掉`);
+  assert.ok(!existsSync(join(main.home, ".local/state/hifabu/service.json")));
+  for (const d of ["app", "node", "bin"]) assert.ok(!existsSync(join(main.home, ".hifabu", d)), `${d} 应该被删掉`);
   assert.equal(markerCount(join(main.home, ".zshrc")), 0);
   // 数据还在
-  assert.ok(existsSync(join(main.home, ".local/state/versekit/vk.db")));
-  assert.ok(existsSync(join(main.home, ".config/versekit/credentials/keep.txt")));
+  assert.ok(existsSync(join(main.home, ".local/state/hifabu/hifabu.db")));
+  assert.ok(existsSync(join(main.home, ".config/hifabu/credentials/keep.txt")));
 });
 
 test("ACC-sitefix-03：卸载注销设备，断网时仍卸载并在末尾提示手动移除", { skip: posixOnly, timeout: 60000 }, async (t) => {
@@ -325,7 +332,7 @@ test("ACC-sitefix-03：卸载注销设备，断网时仍卸载并在末尾提示
     const h = await newHome(t);
     const installed = await install(h);
     assert.equal(installed.code, 0, installed.stdout + installed.stderr);
-    const credential = join(h.home, ".config/versekit/credentials/hifabu-machine.json");
+    const credential = join(h.home, ".config/hifabu/credentials/hifabu-machine.json");
     writeFileSync(credential, JSON.stringify({
       origin: `http://127.0.0.1:${cloud.address().port}`,
       refreshToken, checkedAt: Date.now(), expiresAt: Date.now() + 3600_000,
@@ -365,9 +372,9 @@ test("ACC-install-04：--purge 先列出要删的目录，再删数据", { skip:
   const r = await sh(h, vkOf(h), ["service", "uninstall", "--purge"]);
   assert.equal(r.code, 0, r.stdout + r.stderr);
   const listed = r.stderr + r.stdout;
-  assert.ok(listed.includes(join(h.home, ".config/versekit")) && listed.includes(join(h.home, ".local/state/versekit")), "要先把目录列出来");
-  assert.ok(!existsSync(join(h.home, ".config/versekit")));
-  assert.ok(!existsSync(join(h.home, ".local/state/versekit")));
+  assert.ok(listed.includes(join(h.home, ".config/hifabu")) && listed.includes(join(h.home, ".local/state/hifabu")), "要先把目录列出来");
+  assert.ok(!existsSync(join(h.home, ".config/hifabu")));
+  assert.ok(!existsSync(join(h.home, ".local/state/hifabu")));
 });
 
 test("ACC-release-02：任一文件 SHA-256 不符就停止，首次失败无残留", { skip: posixOnly, timeout: 60000 }, async (t) => {
@@ -378,8 +385,8 @@ test("ACC-release-02：任一文件 SHA-256 不符就停止，首次失败无残
     breakPath = undefined;
     assert.equal(r.code, 1, r.stdout + r.stderr);
     assert.ok(r.stderr.includes(`${path.split("/").at(-1)} 的 SHA-256 校验不通过`), r.stderr);
-    assert.ok(!existsSync(join(h.home, ".versekit")));
-    assert.ok(!existsSync(join(h.home, ".local/state/versekit/service.json")));
+    assert.ok(!existsSync(join(h.home, ".hifabu")));
+    assert.ok(!existsSync(join(h.home, ".local/state/hifabu/service.json")));
     assert.ok(!existsSync(join(h.home, ".zshrc")));
     assert.equal(await status(h.port), null);
     if (path.endsWith("app.tar.gz")) t.diagnostic(r.stderr.trim());
@@ -395,7 +402,7 @@ test("ACC-release-02：版本指针与 SHA256SUMS 的清单哈希不一致，拒
   assert.equal(r.code, 1, r.stdout + r.stderr);
   assert.match(r.stderr, /SHA256SUMS 中 manifest\.json 的 SHA-256 与 latest\.json 不符（期望 [0-9a-f]{64}，实际 0{64}）/);
   assert.deepEqual(hits.slice(start), ["/latest.json", `/${FIRST}/SHA256SUMS`, `/${FIRST}/manifest.json`]);
-  assert.ok(!existsSync(join(h.home, ".versekit")));
+  assert.ok(!existsSync(join(h.home, ".hifabu")));
 });
 
 test("ACC-release-02：测试下载源需要显式打开测试开关", { skip: posixOnly }, async (t) => {
@@ -410,7 +417,7 @@ test("ACC-release-02：测试下载源需要显式打开测试开关", { skip: p
 test("ACC-release-02：已有组件的校验失败保留旧程序、组件和服务", { skip: posixOnly, timeout: 120000 }, async (t) => {
   const h = await newHome(t);
   assert.equal((await install(h)).code, 0);
-  const prefix = join(h.home, ".versekit");
+  const prefix = join(h.home, ".hifabu");
   const lark = join(prefix, "bin/lark-cli");
   writeFileSync(lark, "keep lark", { mode: 0o755 });
   breakPath = "/deps/lark-cli.tar.gz";
@@ -497,7 +504,7 @@ fi
         assert.equal(offsets.length, 6);
         assert.deepEqual(offsets.slice(0, 2), [0, halfway]);
         assert.ok(offsets.slice(1).every((offset, i) => offset > offsets[i]));
-        assert.ok(!existsSync(join(h.home, ".versekit")));
+        assert.ok(!existsSync(join(h.home, ".hifabu")));
       }
       assert.equal(readFileSync(retryLog, "utf8"), "2\n".repeat(retrySleeps), "每次下载重试前应请求等待 2 秒");
     });
@@ -508,11 +515,11 @@ test("ACC-release-02：旧更新器传入本地源码包，保留 app.prev 且�
   const h = await newHome(t);
   assert.equal((await install(h)).code, 0);
   const previousPath = readFileSync(join(h.home, ".zshrc"), "utf8");
-  const prefix = join(h.home, ".versekit");
+  const prefix = join(h.home, ".hifabu");
   const source = join(WORK, "source.tar.gz");
   const start = hits.length;
   const r = await sh(h, "bash", [join(WORK, "source-src/hifabu-main/install.sh")], {
-    env: { VERSEKIT_UPDATE: "1", VERSEKIT_APP_URL: pathToFileURL(source).href, VERSEKIT_APP_COMMIT: B },
+    env: { VERSEKIT_UPDATE: "1", VERSEKIT_PREFIX: prefix, VERSEKIT_APP_URL: pathToFileURL(source).href, VERSEKIT_APP_COMMIT: B },
   });
   assert.equal(r.code, 0, r.stdout + r.stderr);
   const previous = JSON.parse(readFileSync(join(prefix, "app.prev/package.json"), "utf8")).version;
@@ -556,7 +563,7 @@ test("ACC-install-02：macOS 用 LaunchAgent（RunAtLoad + KeepAlive），卸载
     const text = readFileSync(plist, "utf8");
     assert.match(text, /<key>RunAtLoad<\/key><true\/>/);
     assert.match(text, /<key>KeepAlive<\/key><true\/>/);
-    assert.match(text, /\.versekit\/bin/, "服务 PATH 要含 ~/.versekit/bin");
+    assert.match(text, /\.hifabu\/bin/, "服务 PATH 要含 ~/.hifabu/bin");
     const loaded = spawnSync("launchctl", ["print", `gui/${process.getuid()}/${label}`], { encoding: "utf8" });
     assert.equal(loaded.status, 0, "launchctl print 应显示已加载");
     assert.equal(await status(h.port), 200);

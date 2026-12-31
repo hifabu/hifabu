@@ -88,7 +88,7 @@ test("ACC-xhscol-01 vk serve --offline 启动时取消旧的小红书采集", as
   let exited;
   try {
     execFileSync(process.execPath, [VK, "init"], { env, stdio: "ignore" });
-    db = new DatabaseSync(join(home, ".local", "state", "versekit", "vk.db"));
+    db = new DatabaseSync(join(home, ".local", "state", "hifabu", "hifabu.db"));
     db.exec(`INSERT INTO work (id, title, asset_path, created_at)
                VALUES ('w1', '旧作品', '/tmp/a.mp4', 1);
              INSERT INTO account (id, platform, handle, created_at)

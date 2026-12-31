@@ -110,7 +110,7 @@ test("ACC-deliver-03 / ACC-direct-09: CLI 断网或无可用中转仍保留原�
   const proxyUrl = `http://127.0.0.1:${proxy.address().port}`;
 
   await cli("init");
-  const daemonFile = join(home, ".local", "state", "versekit", "daemon.json");
+  const daemonFile = join(home, ".local", "state", "hifabu", "daemon.json");
   async function serve() {
     const child = spawn(process.execPath, [VK, "serve", "--offline", "--port", "0"], { env, stdio: ["ignore", "ignore", "pipe"] });
     const exited = once(child, "exit");

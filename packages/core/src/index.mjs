@@ -1,10 +1,9 @@
 // Core: paths, database, and the two things every other package needs — a handle and an id.
 // Everything that writes goes through here; adapters and channels never touch the file directly.
 
-import { readEnv } from "./env.mjs";
+import { homePaths } from "./home-paths.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { existsSync, mkdirSync, readFileSync, chmodSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID, createHash } from "node:crypto";
@@ -24,20 +23,8 @@ export const DEFAULT_LANGUAGE = "default";
 
 /** All state lives under one root so a test can point it elsewhere. */
 export function paths() {
-  const home = readEnv("HIFABU_HOME") ?? homedir();
-  const config = join(home, ".config", "versekit");
-  const state = join(home, ".local", "state", "versekit");
-  return {
-    root: home,
-    config,
-    state,
-    configFile: join(config, "config.json"),
-    db: join(state, "vk.db"),
-    socket: join(state, "vk.sock"),
-    log: join(state, "vk.log"),
-    browserProfile: join(state, "browser"),
-    credentials: join(config, "credentials"),
-  };
+  const { root, config, state, configFile, db, socket, log, browserProfile, credentials } = homePaths();
+  return { root, config, state, configFile, db, socket, log, browserProfile, credentials };
 }
 
 export function ensureDirs() {
@@ -62,7 +49,7 @@ let cache = { path: null, write: null, read: null };
  * Open the database.
  *
  * `readonly: true` must never create a file: `hifabu doctor` runs before `hifabu init` and a doctor run
- * that leaves an empty `vk.db` behind would make `isInitialised()` lie forever after. So a
+ * that leaves an empty database behind would make `isInitialised()` lie forever after. So a
  * read-only open checks the file first and otherwise refuses with the sentence the person needs.
  */
 export function open({ readonly = false } = {}) {
@@ -76,7 +63,7 @@ export function open({ readonly = false } = {}) {
     return cache.write;
   }
   if (cache.write) return cache.write;
-  if (!existsSync(p.db)) throw new Error("还没有初始化：先运行 vk init");
+  if (!existsSync(p.db)) throw new Error("还没有初始化：先运行 hifabu init");
   if (!cache.read) cache.read = new DatabaseSync(p.db, { readOnly: true });
   return cache.read;
 }

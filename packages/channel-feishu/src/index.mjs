@@ -7,12 +7,13 @@
 // 通道只做三件事：发一条卡片消息、更新一张卡片、把点按钮事件交回去。
 // 它不读数据库、不认识事件类型、不拼业务文案——那些在 core 里。
 
+import { programPaths } from "../../core/src/home-paths.mjs";
 import { readEnv } from "../../core/src/env.mjs";
 import { componentBinary, componentUnavailable } from "../../core/src/components.mjs";
 import { spawn, spawnSync, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { existsSync, readFileSync, unlinkSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { beginRegistration, pollRegistration, RegistrationError } from "./registration.mjs";
 
@@ -22,7 +23,7 @@ const bin = () => {
   if (process.platform === "win32") return componentBinary("lark-cli") ?? "lark-cli.exe";
   const configured = readEnv("HIFABU_LARK_BIN");
   if (configured) return configured;
-  const own = join(readEnv("HIFABU_PREFIX") || join(homedir(), ".versekit"), "bin", "lark-cli");
+  const own = join(programPaths().bin, "lark-cli");
   return existsSync(own) ? own : "lark-cli";
 };
 const LARK_TIMEOUT = 25e3;

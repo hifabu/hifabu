@@ -12,6 +12,7 @@
 // 驱动只保证「绝不为同一账号开第二个实例」，不做业务加锁。
 // 兼容壳 PROFILE / PORT / openTab() 固定走 default 账号，旧调用方一行都不用改。
 
+import { homePaths } from "../../core/src/home-paths.mjs";
 import { readEnv } from "../../core/src/env.mjs";
 import { AdapterError } from "../../core/src/errors.mjs";
 import { spawn, execFile, execFileSync } from "node:child_process";
@@ -19,7 +20,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { readFile, readlink, rm } from "node:fs/promises";
 import { createServer } from "node:net";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 
@@ -64,17 +65,12 @@ export const POOL_LIMIT = poolLimit();
 
 // ------------------------------------------------------------------ 路径与端口
 
-function stateRoot() {
-  // 与 core.paths() 的 state 目录保持一致；驱动不 import core，避免基础包反向依赖。
-  return join(readEnv("HIFABU_HOME") ?? homedir(), ".local", "state", "versekit");
-}
-
 function browserRoot() {
-  return join(stateRoot(), "browser");
+  return homePaths().browserProfile;
 }
 
 function evidenceRoot() {
-  return join(stateRoot(), "evidence");
+  return join(homePaths().state, "evidence");
 }
 
 /**

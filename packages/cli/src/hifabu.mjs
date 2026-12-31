@@ -16,6 +16,7 @@ import { basename, dirname, extname, join, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { paths, migrate, getMeta, isInitialised, emit, retireBilibiliCaptionFollowups, cancelQueuedXiaohongshuCollections } from "../../core/src/index.mjs";
 import { COMMANDS, findCommand, parseArgs } from "../../core/src/commands.mjs";
+import { homePaths } from "../../core/src/home-paths.mjs";
 import { loadAdapters, buildHandlers, checkAccount, notifyLogin } from "../../core/src/adapters.mjs";
 import { createCoreHandlers, isLocalRelay, qrLoginCapability } from "../../core/src/handlers.mjs";
 import { createPublisherInbox } from "../../core/src/publisher-inbox.mjs";
@@ -1199,7 +1200,7 @@ async function cmdServe() {
     // 端口以守护进程自己写下的为准：它可能比我们先起、跑在别的端口上。
     let running = wanted;
     try {
-      running = JSON.parse(readFileSync(join(paths().state, "daemon.json"), "utf8")).port ?? wanted;
+      running = JSON.parse(readFileSync(homePaths().daemonReady, "utf8")).port ?? wanted;
     } catch {
       /* 老版本没有这个文件 */
     }
@@ -1251,7 +1252,7 @@ async function cmdServe() {
       emit({ type: "delivery.failed", severity: "warn", payload: { id, errorCode, message: reason, nextStep }, dedupeKey: `delivery:${id}:failed` });
     },
   });
-  const makerData = join(paths().root, ".local", "state", "hifabu", "maker");
+  const makerData = homePaths().makerState;
   const makerInbox = createMakerInbox({
     dataDir: makerData, pointerPath: join(paths().state, "inbox.json"), offline, remember: false, pidAlive,
   });

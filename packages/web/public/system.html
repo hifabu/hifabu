@@ -1192,7 +1192,8 @@
     const side = waiting && !busy ? notesButton() + updateButton()
       : checkInVersionRow() ? notesButton() + checkButton() : "";
     const notes = (!behind || waiting) && notesBody() ? `<div class="pub-row"><div class="grow">${notesBody()}</div></div>` : "";
-    return pubRow(u ? `版本 ${esc(versionOf(u))}` : "版本", status + pending + result, side) + notes;
+    const homeWarning = u?.homePathConflict ? '<div class="say" role="status">新旧目录里都有发布机数据。这台发布机继续使用旧目录，两边的数据均保留。</div>' : "";
+    return pubRow(u ? `版本 ${esc(versionOf(u))}` : "版本", status + pending + result + homeWarning, side) + notes;
   }
 
   function autoRow() {

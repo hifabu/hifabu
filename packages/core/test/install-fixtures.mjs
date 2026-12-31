@@ -1,3 +1,4 @@
+import { renderInstallerPaths } from "../../../deploy/hifabu/publish-release.mjs";
 // Simulate the P1 download layout with the real P2 template and local artifacts.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -138,7 +139,7 @@ export function fakeRelease(base, { version, commit, platform, app, node, compon
     notes: "离线测试版本（含 '引号'）。",
   };
   const encoded = JSON.stringify(manifest, null, 2);
-  const script = source.replace("@HIFABU_RELEASE_MANIFEST@", () => `'${encoded.replaceAll("'", "'\\''")}'`);
+  const script = renderInstallerPaths(source).replace("@HIFABU_RELEASE_MANIFEST@", () => `'${encoded.replaceAll("'", "'\\''")}'`);
   return {
     "/latest.json": JSON.stringify({ version, manifest: `${version}/manifest.json`, sha256: sha(encoded + "\n") }),
     [`/${version}/manifest.json`]: encoded + "\n",

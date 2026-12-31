@@ -163,8 +163,9 @@ async function fixture(t, trace) {
     }
     const spawn = cp.spawn;
     function holdInstallerOutput(script, stdio) {
+      // Windows libuv ends non-detached children when the updater exits.
       const holder = spawn(process.execPath, [${JSON.stringify(holderScript)}, script, outputHolder + ".ready"],
-        { stdio, windowsHide: true });
+        { stdio, detached: true, windowsHide: true });
       holder.on("error", (error) => mark?.("output holder error " + error.message));
       holder.unref();
       if (holder.pid) fs.writeFileSync(outputHolder + ".pid", String(holder.pid));
@@ -218,6 +219,11 @@ async function fixture(t, trace) {
       if (point === "busy-cleanup" && /[\\\\/]\\.install-[a-f\\d-]+$/i.test(file)) {
         mark?.("remove stage EBUSY");
         throw Object.assign(new Error("模拟备份中的 Node 正在运行"), { code: "EBUSY" });
+      }
+      if (outputHolder && role === "updater" && typeof file === "string" && basename(file).startsWith("hifabu-update-")) {
+        const pid = Number(fs.readFileSync(outputHolder + ".pid", "utf8"));
+        process.kill(pid, 0);
+        mark?.("remove update directory with output holder alive pid=" + pid);
       }
       return remove(file, options);
     };

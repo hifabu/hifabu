@@ -123,6 +123,10 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {}, o
     },
     coverModalOpen: () => Boolean(site.modal),
     coverModalGone: () => !site.modal,
+    coverStepState: () => {
+      if (!site.faults.coverSteps || !site.modal || clock.t < site.modal.stepsAt) return "";
+      return site.modal.step === "portrait" ? "active" : "inactive";
+    },
     coverEditorState: ({ doneTexts, previousSources } = {}) => {
       if (!site.modal) return doneTexts ? { closed: true } : null;
       const source = modalPreview();
@@ -145,13 +149,14 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {}, o
   const pointTable = {
     findLeaf: (texts) => {
       if (page.T.coverEdit.includes(texts[0])) return site.path === PATH.publish && site.faults.noCoverEntry !== true ? "coverEdit" : null;
-      if (page.T.coverPortrait.includes(texts[0])) return site.modal ? "portraitTab" : null;
+      if (page.T.coverPortrait.includes(texts[0])) return site.modal && !site.faults.coverSteps ? "portraitTab" : null;
       return null;
     },
     findWorksTab: () => site.path === PATH.manage && !site.faults.noWorksTab ? "worksTab" : null,
     findTitleInput: () => (site.path === PATH.publish ? "title" : null),
     descriptionEditor: () => (hasDescriptionEditor() ? "desc" : null),
     findCoverArea: () => (site.path === PATH.publish && site.faults.noCoverEntry !== true ? "coverArea" : null),
+    findCoverStep: () => (site.modal && clock.t >= site.modal.stepsAt ? "portraitStep" : null),
     findCoverControl: ({ texts, icon }) => {
       if (!site.modal) return null;
       if (texts.includes("完成")) return clock.t >= site.modal.readyAt ? "coverDone" : null;
@@ -164,6 +169,7 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {}, o
     findRecommendCover: () => (site.faults.coverRequired ? "recommend" : null),
     findButton: (texts) => {
       if (site.path !== PATH.publish) return null;
+      if (texts.includes("暂不设置")) return site.modal?.promptingOther ? "skipOther" : null;
       if (texts.includes("发布")) return site.faults.noPublishButton ? null : "publish";
       return null;
     },
@@ -175,11 +181,21 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {}, o
       log("open works");
     },
     coverEdit: () => {
-      site.modal = { file: null, readyAt: Infinity, previewAt: Infinity, processingUntil: Infinity };
+      site.modal = { file: null, readyAt: Infinity, previewAt: Infinity, processingUntil: Infinity,
+        step: site.faults.coverStartStep ?? "landscape", stepsAt: clock.t + (site.faults.coverStepsDelay ?? 0), stepClicks: 0 };
       log("open cover modal");
     },
     coverArea: () => clickTable.coverEdit(),
     portraitTab: () => {},
+    portraitStep: () => {
+      site.modal.stepClicks += 1;
+      log("click portrait step");
+      if (site.modal.stepClicks > (site.faults.ignoredStepClicks ?? 0)) site.modal.step = "portrait";
+    },
+    skipOther: () => {
+      log("skip other cover");
+      closeWithCover();
+    },
     title: () => {
       site.form.focus = "title";
     },
@@ -193,6 +209,7 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {}, o
       if (site.faults.coverNeverCloses || site.coverDoneClicks.length <= (site.faults.ignoredCoverClicks ?? 0)) return;
       if (modalPreview() === "data:old-preview" || clock.t < site.modal.processingUntil) return;
       if (site.faults.coverNeedsConfirm) site.modal.awaitingConfirmation = true;
+      else if (site.faults.coverPromptsOther) site.modal.promptingOther = true;
       else closeWithCover();
     },
     confirm: () => {
@@ -296,7 +313,7 @@ export function createSim({ clockStart = Date.now(), evidenceDir, faults = {}, o
           site.modal.readyAt = clock.t + (site.faults.coverButtonDelay ?? 0);
           site.modal.previewAt = clock.t + (site.faults.modalPreviewDelay ?? 1000);
           site.modal.processingUntil = clock.t + (site.faults.coverProcessingDelay ?? 0);
-          log("upload cover");
+          log(site.faults.coverSteps ? `upload cover: ${site.modal.step}` : "upload cover");
         } else throw new Error("未知的上传控件表达式");
       },
       screenshot: async () => Buffer.from("simulated-screenshot"),

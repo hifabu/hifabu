@@ -45,7 +45,7 @@ const LOGIN_DETAIL = "抖音登录过期：到系统页点「在发布机上打�
 const CHECK_WORKS = "请到抖音「内容管理 → 作品」核对这条是否已发出";
 
 /** 独立调用的视频上传上限 20 分钟，进发布页和发布判定各 3 分钟。 */
-export const TIMEOUTS = Object.freeze({ upload: 20 * 60e3, publishPage: 3 * 60e3, publish: 3 * 60e3, element: 30e3, coverModal: 5e3, coverDone: 15e3, coverClose: 10e3, coverPreview: 10e3 });
+export const TIMEOUTS = Object.freeze({ upload: 20 * 60e3, publishPage: 3 * 60e3, publish: 3 * 60e3, element: 30e3, coverModal: 5e3, coverDone: 15e3, coverClose: 10e3, coverPreview: 10e3, coverStep: 10e3 });
 /** 话题输入后等建议列表稳定再打空格（规则 8）；动画级过渡等待（driver-api §4 允许）。 */
 export const SETTLE = Object.freeze({ topicMs: 700, afterTopicMs: 300, afterClickMs: 900, pollMs: 2000, coverPollMs: 500 });
 
@@ -428,10 +428,19 @@ export function createAdapter({
     const { tab } = ctx;
     const end = now() + TIMEOUTS.coverClose;
     let confirmed = false;
+    let skipped = false;
     for (;;) {
       checkAbort(signal);
       if (await tab.eval(page.coverModalGone)) return true;
       if (now() >= end) return false;
+      // 只设了一种封面时，抖音会另弹一层劝你再设另一种；要传的竖封面已经设好，选「暂不设置」。
+      if (!skipped) {
+        const skip = await pointOrNull(tab, page.findButton, page.T.coverSkipOther);
+        if (skip) {
+          await tab.click(skip);
+          skipped = true;
+        }
+      }
       // 有些页面在「完成」后还会要求二次确认，仍在封面弹窗的范围内找。
       if (!confirmed) {
         const point = await pointOrNull(tab, page.findCoverControl, { texts: page.T.confirm });
@@ -442,6 +451,39 @@ export function createAdapter({
       }
       await sleep(SETTLE.coverPollMs);
     }
+  }
+
+  /**
+   * 弹窗分「设置横封面 / 设置竖封面」两步，打开时停在哪一步不固定。
+   * 确认真的停在竖封面才往下走：停在横封面时上传，竖图会被裁成横图。
+   */
+  async function selectPortraitStep({ tab }, signal) {
+    const appearBy = now() + TIMEOUTS.coverModal;
+    let state = await tab.eval(page.coverStepState, page.T.coverPortrait);
+    while (!state && now() < appearBy) { // 弹窗外框先出来，分步条可能晚一点才渲染。
+      checkAbort(signal);
+      await sleep(SETTLE.coverPollMs);
+      state = await tab.eval(page.coverStepState, page.T.coverPortrait);
+    }
+    if (!state) { // 没有分步条的旧版弹窗：沿用按文案点一下的做法。
+      const portrait = await pointOrNull(tab, page.findLeaf, page.T.coverPortrait);
+      if (portrait) {
+        await tab.click(portrait);
+        await sleep(SETTLE.afterClickMs);
+      }
+      return;
+    }
+    const end = now() + TIMEOUTS.coverStep;
+    while (state !== "active") {
+      checkAbort(signal);
+      if (now() >= end) throw new AdapterError("flaky_ui", "抖音封面弹窗切不到「设置竖封面」，没有上传封面");
+      await tab.eval(page.removeOverlays).catch(() => 0);
+      const step = await pointOrNull(tab, page.findCoverStep, page.T.coverPortrait);
+      if (step) await tab.click(step);
+      await sleep(SETTLE.afterClickMs);
+      state = await tab.eval(page.coverStepState, page.T.coverPortrait);
+    }
+    await sleep(SETTLE.coverPollMs); // 切换后上传格会重画，等它稳定再取控件。
   }
 
   async function setCover(ctx, cover, signal, rememberDialog) {
@@ -463,14 +505,14 @@ export function createAdapter({
     }
     if (!opened) throw new AdapterError("flaky_ui", "抖音封面弹窗打不开：入库封面没有设上，页面可能改版了");
 
-    const portrait = await pointOrNull(tab, page.findLeaf, page.T.coverPortrait);
-    if (portrait) {
-      await tab.click(portrait);
-      await sleep(SETTLE.afterClickMs);
-    }
+    rememberDialog((await tab.eval(page.coverEditorState))?.dom);
+    await selectPortraitStep(ctx, signal);
     const snapshot = await tab.eval(page.coverEditorState);
     if (!snapshot) throw new AdapterError("flaky_ui", "上传封面前抖音封面弹窗已关闭");
     rememberDialog(snapshot.dom);
+    if (await tab.eval(page.coverStepState, page.T.coverPortrait) === "inactive") {
+      throw new AdapterError("flaky_ui", "抖音封面弹窗没有停在「设置竖封面」，没有上传封面");
+    }
     await uiStep("上传封面", () => tab.upload(page.COVER_INPUT_EXPR, [cover]));
     const verifiedSources = new Set();
     let closed = false;

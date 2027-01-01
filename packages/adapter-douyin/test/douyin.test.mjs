@@ -450,6 +450,38 @@ test("ACC-dy-cover-01 等弹窗预览就绪、重试完成、轮询发布页封�
   }
 });
 
+test("ACC-dy-cover-01 弹窗默认停在横封面时，确认切到竖封面才上传", async (t) => {
+  for (const [name, faults, clicks] of [
+    ["打开就停在横封面", {}, 1],
+    ["打开就停在竖封面，不用再点", { coverStartStep: "portrait" }, 0],
+    ["分步条 2 秒后才渲染", { coverStepsDelay: 2000 }, 1],
+    ["前两次点击没有切过去", { ignoredStepClicks: 2 }, 3],
+    ["点完成后又弹出设置另一种封面的提示", { coverPromptsOther: true }, 1],
+  ]) {
+    await t.test(name, async () => {
+      const { adapter, sim, input } = setup({ cover: COVER, faults: { coverSteps: true, ...faults } });
+      const out = await adapter.publish(input());
+      assert.equal(out.state, "published");
+      assert.equal(out.notes, undefined);
+      const { log } = sim.site;
+      assert.equal(log.filter((line) => line === "click portrait step").length, clicks);
+      assert.deepEqual(log.filter((line) => line.startsWith("upload cover")), ["upload cover: portrait"]);
+      assert.equal(log.includes("skip other cover"), faults.coverPromptsOther === true);
+    });
+  }
+});
+
+test("ACC-dy-cover-01 一直切不到竖封面时不往横封面里传图，照常发布并留原因", async () => {
+  const { adapter, sim, input } = setup({ cover: COVER, faults: {
+    coverSteps: true, ignoredStepClicks: Infinity, coverDismissWith: "cancel",
+  } });
+  const out = await adapter.publish(input());
+  assert.equal(out.state, "published");
+  assert.match(out.notes[0], /^封面没设上：.*切不到「设置竖封面」/);
+  assert.ok(!sim.site.log.some((line) => line.startsWith("upload cover")));
+  assert.equal(sim.site.works.length, 1);
+});
+
 test("ACC-dy-cover-02 依次取消、关闭、点图标和 Esc 仍关不掉，留现场并停止发布", async () => {
   const { adapter, sim, pub } = setup({ cover: COVER, faults: { coverNeverCloses: true } });
   const err = await rejects(buildHandlers([validateAdapter(adapter)]).publish({ id: `run_${pub}`, target_id: pub }), "flaky_ui");
@@ -1128,6 +1160,12 @@ test("ACC-dy-cover-01/02 Chrome 回环封面弹窗识别上传格、画布与无
     await tab.waitFor(page.uploadState, [page.T.reupload, page.T.uploadFailed], { timeout: 5000 });
     await tab.click(await tab.point(page.findLeaf, page.T.coverEdit));
     assert.equal(await tab.eval(() => document.querySelectorAll("#modal img").length), 0);
+    await tab.waitFor(page.coverStepState, [page.T.coverPortrait], { timeout: 5000 });
+    assert.equal(await tab.eval(page.coverStepState, page.T.coverPortrait), "inactive", "默认停在横封面");
+    await tab.click(await tab.point(page.findLeaf, page.T.coverPortrait));
+    assert.equal(await tab.eval(page.coverStepState, page.T.coverPortrait), "inactive", "底部同名按钮不算切换");
+    await tab.click(await tab.point(page.findCoverStep, page.T.coverPortrait));
+    assert.equal(await tab.eval(page.coverStepState, page.T.coverPortrait), "active");
     const initial = await tab.eval(page.coverEditorState);
     assert.deepEqual(initial.sources, [], "空画布没有预览");
     const ready = (previousSources = initial.sources) => tab.eval(page.coverEditorState, { doneTexts: page.T.coverDone, previousSources });

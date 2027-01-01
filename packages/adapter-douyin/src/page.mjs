@@ -48,6 +48,7 @@ export const T = {
   coverEdit: ["编辑封面", "选择封面", "设置封面", "Edit cover", "Select cover", "Set cover"],
   coverPortrait: ["设置竖封面", "Portrait cover"],
   coverDone: ["完成", "Done"],
+  coverSkipOther: ["暂不设置", "Not now"],
   coverCancel: ["取消", "Cancel"],
   coverClose: ["关闭", "Close"],
   coverConfirm: ["是否确认应用此封面？", "Apply this cover?"],
@@ -264,6 +265,27 @@ export function coverModalOpen() {
 
 export function coverModalGone() {
   return !document.querySelector("div.dy-creator-content-modal")?.getClientRects().length;
+}
+
+/**
+ * 封面弹窗顶部的「设置横封面 / 设置竖封面」分步条里，文案对应的那一步。
+ * 弹窗底部有个同名按钮，所以只认分步条里的元素，不按文案取最后一个。
+ */
+export function findCoverStep(texts) {
+  const modal = document.querySelector("div.dy-creator-content-modal");
+  if (!modal?.getClientRects().length) return null;
+  return [...modal.querySelectorAll('[class*="step-"]')].find((element) => element.getClientRects().length &&
+    [...element.classList].some((name) => name.startsWith("step-")) && texts.includes((element.innerText || "").trim())) ?? null;
+}
+
+/** 分步条里这一步是不是当前步骤："active" / "inactive"；弹窗里没有这一步时是空串。 */
+export function coverStepState(texts) {
+  const modal = document.querySelector("div.dy-creator-content-modal");
+  if (!modal?.getClientRects().length) return "";
+  const step = [...modal.querySelectorAll('[class*="step-"]')].find((element) => element.getClientRects().length &&
+    [...element.classList].some((name) => name.startsWith("step-")) && texts.includes((element.innerText || "").trim()));
+  if (!step) return "";
+  return [...step.classList].some((name) => name.startsWith("step-active")) ? "active" : "inactive";
 }
 
 /** 读取上传格或编辑画布。AI 推荐与胶片条使用各自的预览。 */

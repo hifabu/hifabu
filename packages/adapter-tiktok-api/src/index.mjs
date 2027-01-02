@@ -252,10 +252,26 @@ async function uploadChunks({ file, uploadUrl, size, plan, signal, onStep }) {
   }
 }
 
+/**
+ * 发布中的一次状态查询。上传和处理可能比访问令牌活得久，每次查询前重新取；
+ * 平台仍说令牌无效时换一个新的重查一次（只读请求，重查不会重复投稿）。
+ */
+async function queryStatus({ credentialRef, publishId, signal }) {
+  const query = (token) => callApi("/v2/post/publish/status/fetch/", { token, json: { publish_id: publishId }, signal });
+  const { token } = await ensureAccessToken(credentialRef, { signal });
+  try {
+    return await query(token);
+  } catch (err) {
+    // classifyError 不单独带平台错误码，只能认它写进说明里的那一段。
+    if (err.code !== "auth" || !err.message.includes("（access_token_invalid")) throw err;
+    return query((await ensureAccessToken(credentialRef, { signal, rejected: token })).token);
+  }
+}
+
 /** 轮询 status/fetch 直到终态。draft 的终态是 SEND_TO_USER_INBOX，直发的终态是 PUBLISH_COMPLETE。 */
-async function pollStatus({ token, publishId, draft, signal, onStep }) {
+async function pollStatus({ credentialRef, publishId, draft, signal, onStep }) {
   for (let i = 0; i < MAX_POLLS; i++) {
-    const data = await callApi("/v2/post/publish/status/fetch/", { token, json: { publish_id: publishId }, signal });
+    const data = await queryStatus({ credentialRef, publishId, signal });
     const status = data.status;
     onStep?.(`TikTok 处理中（${status ?? "?"}）`);
     if (status === "FAILED") {
@@ -346,7 +362,7 @@ async function publish({ publishId, asset, copy: givenCopy = null, dryRun = fals
   try {
     check();
     await uploadChunks({ file: asset, uploadUrl: init.upload_url, size, plan, signal, onStep });
-    done = await pollStatus({ token, publishId: init.publish_id, draft: settings.draft, signal, onStep });
+    done = await pollStatus({ credentialRef: row.credential_ref, publishId: init.publish_id, draft: settings.draft, signal, onStep });
   } catch (err) {
     if (err.tiktokProcessingFailed) {
       submissions.reject(publishId, reservation);

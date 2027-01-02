@@ -21,7 +21,7 @@
 |---|---|---|
 | **发布机网页** | `packages/web/public/system.html:447-522, 1138-1175` 仅在「系统 → 设备」读取 `/api/cloud/status` 并显示「没登录」「在这台电脑上做片、发布都不需要登录…」；`packages/web/public/shell.js:1-561` 与 `today.html` / `works.html` / `work.html` / `data.html` 无任何 Hifabu 登录判断；`packages/core/src/daemon.mjs:648-770` 的 `createDispatcher` 仅校验本机回环地址（`:654-657`），无登录校验 | **否** |
 | **发布机 CLI** | `packages/cli/src/hifabu.mjs:3167-3210` 的 `dispatch()` 与 `packages/cli/src/client.mjs:79-105` 的 `call()`/`send()` 无登录校验。多数业务命令经本机 IPC 发给守护进程 `createDispatcher`；其中 `cmdNow`（`hifabu.mjs:151-162`）直接调 `statusSnapshot()` 读 SQLite、`cmdDemo`（`:1479-1488`）直接写演示数据，均绕过守护进程；`cmdInit`/`cmdDoctor`/`cmdSelfCheck`/`cmdServe`/`cmdService`/`cmdVersion`/`cmdCommands` 直接在本机执行。仅云端专用子路径检查登录：`uploadSample`（`packages/core/src/stats-push.mjs:27-30`）、`publisherInbox`（`packages/core/src/publisher-inbox.mjs:21, 309`）、`statsPush`（`stats-push.mjs:365-373`）、`relayConnection`（`packages/cli/src/cloud.mjs:430-462`） | **否**（仅云端传输/样本/统计子路径检查） |
-| **制作机插件与 CLI** | `packages/cli/src/maker.mjs:1054-1057` 定义 `makerConnection()`，未登录抛 `cloud_login_required`，但分散在各 handler 内调用（`work.push`、`delivery.*`、`group.list`、`delivery.retarget`、`stats.feedback` 见 `packages/cli/src/maker-stats.mjs:68`、`user-feedback.send|list|show` 见 `packages/cli/src/maker-feedback.mjs`）。`scan`（`maker.mjs:1203`）、`project.prepare`（`:1214`）、`status`（`:1208`）、`user-feedback.preview`（`plugins/hifabu/skills/user-feedback/SKILL.md:19`）均不要求登录；`HIFABU_DEVICE_TOKEN` 只对少数命令做准备（`maker.mjs:1166-1167`） | **部分**（本地扫描/准备/状态/反馈预览未拦） |
+| **制作机插件与 CLI** | `packages/cli/src/maker.mjs:1056-1060` 定义 `makerConnection()`，未登录抛 `cloud_login_required`，但分散在各 handler 内调用（`work.push`、`delivery.*`、`group.list`、`delivery.retarget`、`stats.feedback` 见 `packages/cli/src/maker-stats.mjs:68`、`user-feedback.send|list|show` 见 `packages/cli/src/maker-feedback.mjs`）。`scan`（`maker.mjs:1193`）、`project.prepare`（`:1206`）、`status`（`:1198`）、`user-feedback.preview`（`plugins/hifabu/skills/user-feedback/SKILL.md:19`）均不要求登录；`HIFABU_DEVICE_TOKEN` 只对少数命令做准备（`maker.mjs:1166-1167`） | **部分**（本地扫描/准备/状态/反馈预览未拦） |
 | **飞书通道与手机审批页** | `packages/channel-feishu/src/index.mjs:1-627`、`packages/core/src/daemon.mjs:1320-1378`（`deliverAll`、`ensureChannels`）与 `packages/core/src/notify.mjs:420-505, 922`（`executeAction`、`handleCardEvent`，后者直接处理翻页/表单等视图动作并读 `work.show`）无 Hifabu 登录校验；手机审批页 `/a/<token>`（`packages/core/src/daemon.mjs:460-520`）同样无 Hifabu 登录校验 | **否** |
 | **守护进程、定时发布与中转拉取** | `packages/core/src/daemon.mjs:1182-1380`（`runDaemon`，含 `:1310-1315` `startRelayPuller` 直接调 `handlers["relay.pull"]()`）、`packages/core/src/runner.mjs:43-74, 207, 433-630`（`createRunner`、`claim`、`execute`、`loop`）与 `packages/core/src/scheduler.mjs:75-115`（`startCheckSweeper`、`startLoginChecker`、`startEgressWatcher`）无 Hifabu 登录校验；非 `--offline` 模式下自动领取排期发布、体检、采集与中转拉取 | **否** |
 
@@ -32,14 +32,14 @@
    - **制作机**：`<dataDir>/device.json`（`persistMachineToken: false`，`refreshToken` 优先存 macOS 钥匙串服务名 `hifabu` 或 Linux Secret Service，失败回退 `0600` 文件；支持环境变量 `HIFABU_DEVICE_TOKEN`；`packages/cli/src/cloud.mjs:118-228, 242`）。
    - **同机两份凭据**：同一台电脑同时装发布机与制作机插件时，两者使用各自独立的凭据文件（`hifabu-machine.json` 与 `device.json`），各登录一次、互不代替。
 2. **续期机制与撤销发现延迟**：
-   - 制作机或未启用 `publisherInbox` 时：`scheduleRefresh()` 在 `expiresAt - 60_000` 触发 `renew()`（`cloud.mjs:289-294, 364-396`），调云端 `device.refresh`（`packages/cloud/src/device-flow.mjs:45-57`、`packages/cloud/src/control-store.mjs:227-237`）换取新 `machineToken`。
-   - 发布机（`publisherInbox && role === "executor"`）：`scheduleRefresh()` 直接返回（`cloud.mjs:290`），改由守护进程 30 秒心跳（`daemon.mjs:1294-1298`）触发 `inbox.beat()` → `register()`（`publisher-inbox.mjs:280-315`），但只在 `inboxHash` 变化或 `at >= device.refreshAt`（`expiresAt - 60_000`）时才调 `refresh()` → `renew()`。因此**未打开系统页时，网站撤销设备最迟约在一个令牌周期（1 小时）内发现**；打开系统页时由 `cloud.status` 每 60 秒（`statusCheckMs`，`cloud.mjs:13, 706`）触发核对，约 60 秒内发现。
+   - 制作机或未启用 `publisherInbox` 时：`scheduleRefresh()` 在 `expiresAt - 60_000` 触发 `renew()`（`cloud.mjs:306-309, 363-396`），调云端 `device.refresh`（`packages/cloud/src/device-flow.mjs:45-57`、`packages/cloud/src/control-store.mjs:227-237`）换取新 `machineToken`。
+   - 发布机（`publisherInbox && role === "executor"`）：`scheduleRefresh()` 直接返回（`cloud.mjs:309`），改由守护进程 30 秒心跳（`daemon.mjs:1294-1298`）触发 `inbox.beat()` → `register()`（`publisher-inbox.mjs:280-315`），但只在 `inboxHash` 变化或 `at >= device.refreshAt`（`expiresAt - 60_000`）时才调 `refresh()` → `renew()`。因此**未打开系统页时，网站撤销设备最迟约在一个令牌周期（1 小时）内发现**；打开系统页时由 `cloud.status` 每 60 秒（`statusCheckMs`，`cloud.mjs:13, 706`）触发核对，约 60 秒内发现。
    - 续期遇到非 `device_inactive` 错误（网络断、5xx、超时、429、非 JSON）：置 `reachable = false`，30 秒后重试（`cloud.mjs:389-393`），**不删除本地凭据**。
    - **时钟偏差限制**：`cloud.mjs:350, 369, 579` 均要求 `expiresAt > Date.now() + 60_000`（令牌 TTL 为 1 小时），电脑时间快 59 分钟以上会导致登录和续期失败且只报笼统错误；`packages/core/src/doctor.mjs` 当前既不探测 `hifabu.com` 也不检查时钟差。
 3. **失效与撤销**：
    - 网站「退出这台」（`device.revoke`，`packages/cloud/src/server.mjs:399-403`、`control-store.mjs:257-259`）或本机注销（`device.revoke.self`，`server.mjs:405-410`）将 `device.revoked_at` 置非空；删除账号在 `isDeleting(userId)` 阶段即阻断（`device-flow.mjs:38`），随后 `finishAccountDeletion`（`server.mjs:421-438`、`control-store.mjs:291-296`）级联删除用户与设备。
    - 云端 `device.refresh` / `activeMachine` 对已撤销或删号中的设备统一返回 **`401 device_inactive`**（`device-flow.mjs:38, 46-48`）。
-   - 本机 `renew()` 收到 `err.code === "device_inactive"` 时调用 `clearCredential(data)` 删除本地凭据并触发 `onSignOut()` / `onPublisherIdentityChange()`（`cloud.mjs:384-388`）；`statsAccess().query` 收到 `device_inactive` 同样清除凭据（`cloud.mjs:501`）；`packages/core/src/stats-push.mjs:208-216` 收到 401 已会先调 `connection.refresh()` 进而触发清凭据（**不改 `stats-push.mjs`**）。
+   - 本机 `renew()` 收到 `err.code === "device_inactive"` 时调用 `clearCredential(data)` 删除本地凭据并触发 `onSignOut()` / `onPublisherIdentityChange()`（`cloud.mjs:384-388`）；`statsAccess().query` 收到 `device_inactive` 同样清除凭据（`cloud.mjs:501`）；`packages/core/src/stats-push.mjs:208-216` 收到 401 已会先调 `connection.refresh()` 进而触发清凭据（撤销与续期处理不需要改 `stats-push.mjs`（评论开关对它的改动见 `ACC-login-required-11`））。
    - **本地读取异常问题**：`cloud.mjs:67-73` 的 `readCredential` 将所有读取异常统一抛为 `cloud_credential_unreadable`，且 `cloud.login`（`:675-678`）先调 `currentCredential()` 会在损坏文件上直接抛错。
 
 ### 0.3 退出登录（`cloud.logout`）当前会发生什么
@@ -139,7 +139,7 @@
 | 能力 / 命令 | 所在位置 | 放行方式 | 理由 |
 |---|---|---|---|
 | **登录、状态与退出** (`cloud.login`, `cloud.status`, `cloud.logout`) | `commands.mjs:1353-1388`、`maker.mjs` | `auth: "public"` | 不放行就无法登录、无法查看等待允许/失败原因、无法清理损坏凭据重登 |
-| **制作机状态查看** (`status`) | `MAKER_COMMANDS`、`maker.mjs:1208` | `auth: "public"` | 未登录时只返回「这台电脑还没登录 Hifabu」，不含业务数据 |
+| **制作机状态查看** (`status`) | `MAKER_COMMANDS`、`maker.mjs:1198` | `auth: "public"` | 未登录时只返回「这台电脑还没登录 Hifabu」，不含业务数据 |
 | **初始化** (`init`) | `commands.mjs:19`、`hifabu.mjs:101` | `auth: "public"`（本机 CLI） | 安装脚本 `install.sh`/`install.ps1` 初始化必需 |
 | **后台服务管理与卸载** (`service`：`status`/`start`/`stop`/`restart`/`install`/`uninstall [--purge]`) | `commands.mjs:35`、`hifabu.mjs:1353`、`service.mjs` | `auth: "public"` | 用户必须能在未登录时查看服务状态、启停、卸载或 `--purge` 清理本机数据 |
 | **软件更新与更新状态** (`update`, `update.status`，含后台自动更新) | `commands.mjs:714, 726`、`hifabu.mjs:1433`、`daemon.mjs:1303` | `auth: "public"` | 登录流程有缺陷时必须能在未登录下升级修复；外壳与系统页需轮询 `GET /api/update` |
@@ -165,7 +165,7 @@
 
 ### 3.2 撤销检测时效、开机续期与运维注意
 
-- **撤销与删号生效时效**：发布机未开系统页时，最迟在一个令牌周期（**1 小时**）内生效；打开系统页时约 **60 秒**内生效。不为此缩短周期；`stats-push.mjs` 不改。
+- **撤销与删号生效时效**：发布机未开系统页时，最迟在一个令牌周期（**1 小时**）内生效；打开系统页时约 **60 秒**内生效。不为此缩短周期；撤销与续期处理不需要改 `stats-push.mjs`（评论开关对它的改动见 `ACC-login-required-11`）。
 - **守护进程启动首检**：守护进程启动时，若本地凭据存在且 `machineToken` 已过期，先尝试向 `hifabu.com` 续期一次（10 秒超时）再开始领任务；连不上按 `logged_in` 处理，返回 `device_inactive` 则清凭据进入 `logged_out`。
 - **运维注意（云端备份还原）**：若云端将 `control.db` 还原到旧备份，备份时间点之后接入的机器会收到 `device_inactive` 并自动登出；还原前须评估。
 
@@ -229,7 +229,7 @@
 ### 4A.3 `accounts.json` 归属登记、封存与中断恢复
 
 1. **归属确定时机与规则**（在守护进程读取任何业务数据之前完成）：
-   - 读取机器级 `<config>/accounts.json`（一经写入不自动改变，退出、撤销、卸载不带 `--purge` 均保留）；若 `accounts.json` 存在但读不出，按「读不到」处理，**不认领、不建新目录**。
+   - 读取机器级 `<config>/accounts.json`（一经写入不自动改变，退出、撤销、卸载不带 `--purge` 均保留）；若 `accounts.json` 存在但读不出，按「读不到」处理，**不认领、不建新目录**。升级时 `hifabu-machine.json` 存在但读不到，同样**不写归属、也不记封存**，读回后再定。
    - 若 `accounts.json` 尚不存在，原子写入且**不覆盖已有文件**（如 `linkSync`）：
      - **已登录的升级机器**：扁平目录归当前 `hifabu-machine.json` 的 `accountId`；
      - **扁平目录没有业务数据**（没有账号组、作品、平台账号、平台凭据和浏览器资料，空库算没有）：归第一个登录的账号；
@@ -261,7 +261,7 @@
 | 制作机本地存储 | 现有位置（`文件:行`） | 隔离方式 |
 |---|---|---|
 | 收件与改期缓存 | `inbox-<accountId>-*.json`（`maker-inbox.mjs:105, 456`） | 已按 `accountId` 隔离且退出清理，保持不变 |
-| 队列与投递回执、交付历史、统计缓存 | `queue/`（`maker.mjs:31, 1068`）、`deliveries.json`（`:895`）、`stats/`（`:1044`） | 归属账号原地；其他账号在 `<dataDir>/accounts/<accountId>/` |
+| 队列与投递回执、交付历史、统计缓存 | `queue/`（`maker.mjs:31, 1068`）、`deliveries.json`（`:895`）、`stats/`（`:1044`） | 归属账号原地；其他账号在 `<dataDir>/accounts/<accountId>/`（统计缓存退出登录时照现状删除，重登后重新取） |
 | 项目偏好、暂存素材、首帧目录 | `projects/<id>.json`（`maker.mjs:74, 891`）、`staging/`（`:127`）、`first-frame/<投递号>`（`:497`） | 归属账号原地；其他账号在 `<dataDir>/accounts/<accountId>/` |
 | 上传错误日志 | `uploader-errors.jsonl`（`maker.mjs:727`） | 机器级，**只记错误码**，不记标题或账号名 |
 | 用户反馈本地草稿 | `user-feedback/`（`maker-feedback.mjs:95, 102`） | 已登录草稿按账号隔离；**未登录草稿存机器级暂存区，只能凭当次返回的草稿号发送，不自动归给任何账号，不出现在任何列表里** |
@@ -279,41 +279,67 @@
 
 ### 4B.1 产品与数据边界
 
-- **照常同步、不加开关**：账号名、账号组、作品标题、播放/点赞/收藏/分享/涨粉/留存/流量来源等作品表现数据，登录后照常同步到 `hifabu.com`。
+- **照常同步、不加开关**：账号名、账号组、作品标题、播放/点赞/收藏/分享/涨粉/留存/流量来源等作品表现数据（含评论**条数**），登录后照常同步到 `hifabu.com`。
 - **评论文字默认不上传**：
-  - 发布机本机照常采集（`ACC-data-10`）并在「数据」页单条作品显示评论（`ACC-bi-05`），不受影响；
+  - 发布机本机照常采集（`ACC-data-10`）并在「数据」页单条作品显示评论（`ACC-bi-05`），发布机本机的 `stats feedback --comments` 也照常读本机库，均不受开关影响；
   - 评论同步开关**按 Hifabu 账号分别记录**，默认关闭，**升级上来的已有账号同样默认关闭**；
-  - 用户可在发布机「系统」页（及等价 CLI 命令，走 `commands.mjs` 一次定义）主动打开或关闭。
+  - 用户可在发布机「系统」页（及等价 CLI 命令，走 `commands.mjs` 一次定义）主动打开或关闭。开关只对发布机身份（`executor`）开放。
 
 ### 4B.2 源码改动点（云端、发布机、制作机）
 
-1. **云端唯一状态源与旧版发布机防写入（`packages/cloud/src/`）**：
-   - `stats.sql` 新增增量表 `stat_preference`（`user_id TEXT PRIMARY KEY, comments_sync INTEGER NOT NULL DEFAULT 0 CHECK (comments_sync IN (0, 1)), updated_at INTEGER NOT NULL` STRICT，不升 `user_version`，同 `stat_deletion` 模式）；缺行即 `0`（默认关）。
-   - `commands.mjs`（`CLOUD_COMMANDS`）新增 `stats.comments.set`（`POST /api/stats/comments-sync`，`roles: ["executor"]`，`permission: "machine"`，参数 `{ enabled: "boolean" }`）；`stats.push` 与 `stats.query` 响应体均附带布尔字段 `commentsSync`。
-   - **如何识别用户已明确打开**：只有发布机在用户主动操作后调用 `stats.comments.set({ enabled: true })`，云端才将该 `user_id` 的 `comments_sync` 置为 `1`。
-   - **旧版发布机继续上传时服务端不再收**：旧版发布机（`packages/core/src/stats-push.mjs:114-117`）仍会在 `stats.push` 携带 `comments` 数组。`stats-store.mjs:300-307` 在处理 `batch.comments` 前先查 `stat_preference.comments_sync`：为 `0` 时**不写入 `stat_comment`**、不推进 `stat_version`，对每条评论记录返回 `"accepted"`（防止旧版发布机反复重试或报 400）。
-   - **已有评论删除与备份保留期**：
-     - **存量清理（云端上线触发）**：新版 `openStatsStore` 建表后执行一次性幂等清理，删除所有 `comments_sync != 1` 账号在 `stat_comment` 中的既有行并推进对应用户的 `stat_version`（使制作机旧缓存失效）；
-     - **关闭开关即时删除**：调用 `stats.comments.set({ enabled: false })` 时，云端在同一事务内将 `comments_sync` 置 `0`、执行 `DELETE FROM stat_comment WHERE user_id = ?` 立即删掉该账号全部已上传评论并推进 `stat_version`；
-     - **备份中何时消失（如实说明）**：`packages/cloud/src/backup.mjs:13-20` 每日备份 `stats.db`，保留窗口为 `retentionMs = 13d + 5m`（最长 **14 天**，`pruneBackups` 自动滚动删除）。已删除的评论在线上数据库立即清除，在历史每日备份中随 14 天滚动清理自然消失。
-2. **发布机侧（`packages/core/src/`、`packages/web/public/system.html`）**：
-   - `commands.mjs` 新增本机命令 `stats.comments.sync`（或 get/set，CLI 与 HTTP 派生），系统页放开关（按账号目录 `config.json` 缓存并同步云端；未配置或升级默认 `false`）。
-   - `packages/core/src/stats-push.mjs:114-117`：仅当当前账号 `commentsSync === true` 时才生成 `comments` 候选项上传；为 `false` 时跳过，作品指标照常上传。
-   - **打开/关闭执行顺序**：先调云端 `stats.comments.set` 成功后再落本地状态，失败报错不假装成功；关闭或重新打开时清本地 `pushed_hash` 里 `comments:*` 记录（关闭防残留，再打开时自动补传本机已有评论）。
-3. **制作机插件侧（`packages/cli/src/maker-stats.mjs`、`packages/core/src/stats-feedback.mjs`）**：
-   - `stats.query`（`stats-store.mjs:339-342`）在 `commentsSync === false` 时返回 `commentsSync: false` 且 `post.comments = null`。
-   - **明确提示而非说成没有评论**：`maker-stats.mjs:76-85` 与 `stats-feedback.mjs:241-261` 在用户带 `--comments` 查询且 `commentsSync === false` 时，明确输出「评论没有同步，可在发布机系统页打开」，不得说成「没有评论」或「还没有作品数据」。
-   - **清理插件本机缓存里的旧评论**：① 任意查询收到云端 `commentsSync === false` 时，立即清理本机 `stats/` 缓存目录中含评论的缓存文件（或抹去已缓存响应中的 `comments` 字段并重写）；② 读到缺少 `commentsSync` 字段的旧格式缓存且本次带 `--comments` 时，不得直接展示旧评论，须向云端核对（离线时提示连上 Hifabu 核对评论同步状态）。
+1. **云端是唯一事实源（`packages/cloud/src/`）**：
+   - `stats.sql` 在 `-- Additive tables` 段新增 `stat_preference`（`user_id TEXT PRIMARY KEY, comments_sync INTEGER NOT NULL DEFAULT 0 CHECK (comments_sync IN (0, 1)), updated_at INTEGER NOT NULL` STRICT，不升 `user_version`，同 `stat_deletion` 模式）；缺行即关。
+   - **`commentsSyncAt`**：即 `updated_at`，**只在开关值变化时**改写；缺行时为 `null`。发布机与插件比较 `(commentsSync, commentsSyncAt)` 这一对值，所以「两次回执之间关了又开」也能被发现（只比开关值会漏掉，云端已删的评论就不再补传）。
+   - `CLOUD_COMMANDS` 新增 `stats.comments.set`（`POST /api/stats/comments-sync`，参数 `{ enabled: "boolean" }`）与只读的 `stats.comments.get`（`GET` 同一路径），均为 `roles: ["executor"]`、`permission: "machine"`。`server.mjs:557` 会把所有 `machine` 权限命令交给 `statsApi`，而 `statsApi` 按命令名查 `limits` 计次（`stats-store.mjs:16-19`），这两个命令**不计入也不新增限流**；设备撤销 `401`、删号中 `409`、角色不对 `403` 照现有规则。
+   - **反向代理白名单**：`deploy/hifabu/nginx-account.conf.snippet` 现在只放行 `stats/(?:push|query)`，须加上 `comments-sync`，否则线上开关接口到不了服务；`deploy/hifabu/verify.mjs` 加一条核对。
+   - `stats.push` 回执、`stats.query` 的**所有**响应（含 `notModified` 与每一页）都带 `commentsSync` 和 `commentsSyncAt`。
+   - **开关写入**：`stats.comments.set` 只要改变了开关值（打开或关闭），就在同一事务内推进该账号的 `stat_version`；值没变不推、不改 `updated_at`。关闭时在同一事务内 `DELETE FROM stat_comment WHERE user_id = ?`。删除评论的连接开 `PRAGMA secure_delete = ON`（现在只有维护模式开，`stats-store.mjs:63`），删掉的文字不留在数据库空闲页里。
+   - **关闭状态下的上传**：旧版发布机（`stats-push.mjs:114-117`）仍会携带 `comments`。照常校验字段，然后在写 `stat_comment`（`stats-store.mjs` 的 `writers.comments`）之前查开关：关时**不写入**、不推 `stat_version`，逐条返回 `"accepted"`（防止旧版反复重试）。删除记录照常处理。
+   - **读取**：关时 `stats.query` 一律返回 `post.comments = null`。
+   - **存量清理**：`openStatsStore` 建表后执行幂等清理，删除所有开关不为开的账号的 `stat_comment` 行，有删除的账号推进 `stat_version`。每次启动都可重复执行。
+   - **删号**：`stat_preference` 列入 `userTables`（`stats-store.mjs` 里写死的名单），删号及恢复时重放删号记录后，该账号在此表没有行。
+   - **备份恢复**（`backup.mjs` `restoreBackup`）：现在恢复时只重放删号记录（`replayDeletions`），用户关开关前的评论和「打开」状态会一起回来。改为：**从备份恢复后，先把所有账号的评论开关置为关、清空已存评论，再对外服务；用户需要重新打开。** 实现上在 `replacePair` 之前对待换入的 `stats.db` 做（没有删号记录时也要做）：所有账号 `comments_sync = 0`、`updated_at` = 恢复时刻，清空 `stat_comment`，并把每个有作品数据的账号的 `stat_version` 置为恢复时刻的毫秒时间戳（备份里的版本号是旧的，直接加一可能撞上插件缓存过的版本号而回 `notModified`）。恢复只走这条命令；手工拷库文件绕过了这一步，不是受支持的恢复方式。
+   - **备份中何时消失**：每日备份保留期 `retentionMs = 13d + 5m`，加一天一次的清理，副本最长 **14 天**。**前提**：每日备份任务持续成功运行——`pruneBackups` 总会保留最新的一份 daily（超期后只重放删号记录，不删评论），备份停摆期间那一份会一直留着。运维手工拷贝或主机快照不在此承诺内。
+   - **云端回退**：回退到不认 `stat_preference` 的旧版云端期间，评论会照旧被保存；重新升级后启动清理删掉未打开账号的行。
+2. **发布机侧（`packages/core/src/`、`packages/cli/src/cloud.mjs`、`packages/web/public/system.html`）**：
+   - `commands.mjs` 新增本机命令 `stats.comments.sync`（查看与开关，CLI 与 HTTP 派生）；`cloud.mjs` 的 `publisherStatsAccess()` 增加调云端两个接口的方法。
+   - 本机只存缓存：记在现有 `meta` 的 `stats.push.state` 里（不改表结构）。该记录在账号或凭据变化时由 `resetStatsPush`（`store.mjs:6173`）整体清掉，所以不会把上一个账号的开关带给下一个账号（单 6 先于按账号分目录发版时也成立）。缺省为关。
+   - **云端 `comments_sync` 是唯一事实源**：发布机每次收到 `stats.push` 回执（含空批次和只报删除的批次），先记完本次回执，再用其中的 `commentsSync`（缺这个字段按 `false`）覆盖本地缓存；系统页打开时向云端核对一次（`stats.comments.get`）。本地值只要发生变化（本机操作或另一台发布机操作；值指 `(commentsSync, commentsSyncAt)`），就删除 `meta` 里 `stats.push.record.comments.*` 记录（**只删这一类**，不调 `resetStatsPush`，本次回执刚记的账号、作品、明细记录保留）；变为打开时同时重新扫描并补传本机 90 天内的评论。断网或云端报错时不假装开关成功。
+   - 重新扫描要置现有的 `scanNeeded` 并触发一次推送，否则指标没变时不会扫描（`stats-push.mjs` `synchronize`）。早于本机最近一次开关操作发出的请求，其回执里的开关值忽略。
+   - `stats-push.mjs:114-117`：仅当缓存 `commentsSync === true` 时才生成 `comments` 候选项；作品指标照常上传。
+   - 开关操作：先调云端成功后再落本地缓存；超时等结果不明时提示「没能确认」，下次向云端核对为准。离线或连不上时系统页显示上次核对到的值并注明未能核对。
+3. **制作机插件侧（`packages/cli/src/maker-stats.mjs`、`packages/core/src/stats-feedback.mjs`、`plugins/hifabu/`）**：
+   - `download()` 现在只保留 `version`、`posts`、`accounts`，须把 `commentsSync`、`commentsSyncAt` 存进缓存；`notModified` 响应里的这两个值也要写回缓存。分页中途任一页为 `false` 就按 `false`。
+   - **带 `--comments` 的查询**联网时不走「缓存 1 小时内直接用」，总是带 `ifVersion` 向云端核对一次；连不上或被限流时照现有规则用缓存并说明截至时间。
+   - **明确提示而非说成没有评论**：`commentsSync === false` 且带 `--comments` 时输出「评论没有同步，可在发布机系统页打开」。该提示只用于制作机；`stats-feedback.mjs` 是两端共用的，发布机本机查询不受影响。
+   - **清理本机旧评论**：任意查询收到 `commentsSync === false`，或 `commentsSyncAt` 与缓存里的不同，立即清掉 `stats/` 下其他缓存文件里的评论字段；缺少 `commentsSync` 字段的旧格式缓存不直接展示评论（离线时提示连上 Hifabu 核对）。
+   - **已知边界**：离线时插件无法得知开关后来被关掉，可能显示本机缓存里此前取到的评论（缓存截至时间照常注明）。
+   - 现有缺陷须在同一单修掉：`maker-stats.mjs` 在删号中的分支调用了 `rmSync` 但没有导入（只导入了 `mkdirSync`），该分支清不掉缓存。
+   - `plugins/hifabu/lib/maker-stats.mjs` 是生成文件，用 `scripts/build-maker-client.mjs` 重新生成；`skills/feedback/SKILL.md` 与插件 README 写明评论要先在发布机打开同步。
+
+**评论数据的存放与读取清单**（实现时逐项核对）：
+
+| 位置 | 内容 | 开关关闭时 |
+|---|---|---|
+| 云端 `stats.db` `stat_comment` | 评论文字 | 不写入、即时删除、查询不返回 |
+| 云端备份（`daily`、`before-restore`、`damaged`） | 历史副本 | 随保留期消失（前提见上）；恢复时清空 |
+| 云端日志与错误回执 | 只有错误码和字段名 | 不含评论文字 |
+| 发布机 `hifabu.db` `post_comment` | 本机采集的评论 | 保留，本机页面和 CLI 照常读 |
+| 发布机 `meta` `stats.push.record.comments.*` | 只有内容哈希 | 开关值变化时删除 |
+| 发布机日志与失败事件 | 类别、平台、作品号、字段名 | 不含评论文字 |
+| 诊断样本（`samples.mjs` `redact`） | `comment`/`text`/`content` 等字段的字符串一律掩码为长度；当前已不再新取样本 | 不受开关影响 |
+| 制作机插件 `stats/` 缓存 | 查询到的评论 | 按上文清理；退出登录整个删除 |
 
 ### 4B.3 发版先后顺序、新旧组合与是否可独立先发版
 
-- **严格发版顺序**：① **先上线云端 + 同步更新隐私政策**（上线即默认关闭、清理存量 `stat_comment`、静默拦截旧发布机上传的评论、返回 `commentsSync: false`）；② **再发发布机与制作机插件**（两者互不强依赖）。
+- **严格发版顺序**：① **先上线云端（含反向代理配置）+ 同步更新隐私政策**（上线即默认关、清理存量、丢弃旧版发布机传来的评论）；② **再发发布机与制作机插件**（两者互不强依赖）。
 - **新旧组合核对**：
-  - 新云端 + 旧发布机：旧发布机发来的 `comments` 被新云端静默忽略不入库（回 `accepted` 不报错），指标照常同步；
-  - 新云端 + 旧插件：`stat_version` 推进令旧缓存失效，重查无旧评论；插件升级后给出明确提示并清理旧评论缓存；
-  - 旧云端 + 新发布机（不推荐顺序，仍须容错）：新发布机默认不上传评论；用户点开开关时调新接口 404 明确报错，不假装成功。
+  - 新云端 + 旧发布机：旧版发来的 `comments` 关时丢弃（回 `accepted`），开时照常保存；指标照常同步。旧版不能操作开关。
+  - 一新一旧两台发布机：关闭期间旧版传过的评论已被它记为「已上传」，之后打开时，旧版负责的账号要等评论内容变化或该机升级后才补传。
+  - 新云端 + 旧插件：旧插件在缓存满 1 小时并联网重查后不再显示旧评论；此前或离线时仍可能显示本机缓存里的旧评论。旧插件不会提示「评论没有同步」。
+  - 旧云端 + 新发布机/新插件（不推荐顺序，仍须容错）：回执缺字段按关处理，不上传评论；点开开关时接口 404，明确报错，不假装成功。
 - **能否不等「必须登录」先独立发版：可以，且建议允许独立先发**。
-  - **依据**：① 作品数据与评论同步本来就只发生在已登录 Hifabu 账号的发布机和制作机之间，与「未登录门槛」「`accounts.json` 目录隔离」「换号重启」零代码耦合；② 提前独立上线可更早实现「默认不上传评论、清理服务端既有评论」的隐私收敛；③ 后续上线「必须登录」与换号隔离时，该开关天然按 Hifabu 账号隔离（云端按 `user_id`、本机按账号 `config.json`），零返工。
+  - **依据**：① 评论同步本来就只发生在已登录 Hifabu 账号的发布机和制作机之间，不依赖「未登录门槛」「目录归属」「换号重启」；② 提前上线可更早实现默认不保存评论、清理服务端既有评论；③ 后续上线换号隔离时无需返工（云端按 `user_id`，本机缓存随账号库且换凭据即清）。
 
 ---
 
@@ -338,20 +364,29 @@
 
 ## 6. 发版顺序、新旧版本搭配、已知限制与回退办法
 
-### 6.1 隐私政策、服务条款与官网文案先行（按版本号 `<V>` 区分新旧）
+### 6.1 隐私政策、服务条款与官网文案先行
 
-确定首个带登录门槛的版本号 `<V>` 后，先上线并无缓存核对，再发软件：
+两部分分开上线，页首都另加中英文「最近更新：`<日期>`」行；保留既有 `Effective` 行与 `feedback-policy-version`（`feedback-privacy.test.mjs` 原样通过）。
 
-- **隐私政策（`site/privacy/index.html`）**：保留既有 `Effective` 行与 `feedback-policy-version`（`feedback-privacy.test.mjs` 原样通过），页首另加中英文「最近更新：`<日期>`（账号登录要求）」行：
+**A. 评论说明（不按 `<V>` 区分，随单 6 和单 1 中先上线的一个发布）**。单 6 先发时只改评论相关句子，不需要先定 `<V>`。现有 §4「along with comment text stripped of commenter information / 以及去掉评论者信息的评论文字」及「comments for 90 days / 评论自采集起保留 90 天」按下文改写（打开后保存的仍是去掉评论者信息的文字，保留 90 天）：
+
+> Comment text is not stored on our servers by default. It is stored only if you turn it on in the publishing computer's System settings, and turning it off deletes stored comments immediately (backups expire within 14 days). Publishing computers that have not been updated may still send comment text; we discard it without storing it.
+>
+> 评论文字默认不保存到我们的服务器。只有你在发布机「系统」页主动打开后才会保存；关闭后已保存的评论会立即删除（备份中的副本最多保留 14 天）。尚未更新的发布机仍可能发来评论文字，我们收到后直接丢弃、不保存。
+
+「14 天」的运维前提见 §4B.2：每日备份持续成功。
+
+**B. 登录要求（按首个带登录门槛的版本号 `<V>` 区分新旧，确定 `<V>` 后先上线并无缓存核对，再发软件）**
+
+- **隐私政策（`site/privacy/index.html`）**：
   - 开头：
     > Starting with version `<V>`, Hifabu requires you to sign in to a Hifabu account. Earlier versions can be used on one computer without an account; in that case nothing is sent to us.
     >
     > 从 `<V>` 版起，使用 Hifabu 需要登录 Hifabu 账号。更早的版本在一台电脑上使用时可以不登录，这种情况下不会向我们发送任何数据。
-  - §1 补明发布机登录后上报的数据项：
-    > Once you sign in on your publishing computer, we receive its name, IP address and approximate location, your account group names and account display names, and your posts’ titles and performance data. Comment text is not uploaded by default; it is synced only if you turn it on in the publishing computer's System settings, and turning it off deletes synced comments immediately (backups expire within 14 days). Your videos and platform logins are not part of this.
+  - §1 补明发布机登录后上报的数据项（评论文字见 A）：
+    > Once you sign in on your publishing computer, we receive its name, IP address and approximate location, your account group names and account display names, and your posts’ titles and performance data. Your videos and platform logins are not part of this.
     >
-    > 在发布机登录后，我们会收到这台电脑的名字、IP 地址和大致位置、账号组名和账号显示名，以及作品标题和表现数据。评论文字默认不上传，只有你在发布机「系统」页主动打开后才会同步；关闭后已上传的评论会立即删除（备份中的副本最多保留 14 天）。成片和各平台登录信息不在其中。
-  - §4 同步改写原「along with comment text stripped of commenter information / 以及去掉评论者信息的评论文字」一句，写明评论文字默认不上传，仅在用户主动打开同步开关后上传（保留 90 天，关闭即删，备份最多保留 14 天）。
+    > 在发布机登录后，我们会收到这台电脑的名字、IP 地址和大致位置、账号组名和账号显示名，以及作品标题和表现数据。成片和各平台登录信息不在其中。
 - **服务条款（`site/terms/index.html`）**：保留 `off by default` 对中转服务器的说明；§3 改为：
   > Starting with version `<V>`, you need a Hifabu account to use Hifabu. Transfer through our relay server remains off until it is turned on for your account.
   >
@@ -360,7 +395,7 @@
 ### 6.2 同一版本出厂约束、新旧搭配与已知限制
 
 - **同一版本出厂红线**：单 2（核心拦截+三态容错+排期保护+原地目录归属+重启切换+跨号风控）、单 3（控制台登录门槛页）、单 4（制作机统一拦截与本机隔离）可分 PR 合入主干，但**必须在同一个发布版本 `<V>` 里一起出厂，缺任一项不得发版**。单 1 必须在 `<V>` 发版前完成线上部署与无缓存核对。
-- **云端无需改代码**：复用现有 `device.link.*`、`device.refresh`、`device.revoke*` 接口。
+- **登录门槛部分云端无需改代码（评论开关的云端改动见 §4B）**：复用现有 `device.link.*`、`device.refresh`、`device.revoke*` 接口。
 - **新旧搭配**：旧云端 + 新发布机/新插件、新发布机 + 旧插件、旧发布机 + 新插件、以及旧更新器升级到 `<V>`（`/api/now` 返回 200 + `ok: false` 最小正文）均兼容。
 - **三条已知限制（须明确记录）**：
   1. **降级限制**：**升级当场的自动回退完全不受影响**（那时只有一个账号，扁平目录原地未动，`restorePrev` 换回旧版程序后可直接正常使用原数据）。但**第二个账号用过这台电脑后，不支持降级到 `<V>` 之前**：旧版没有登录门槛与 `accounts.json`，会直接读取扁平目录（原账号数据）并用当前登录的账号上报。
@@ -374,6 +409,7 @@
 - **严禁后门**：绝不增加 `HIFABU_SKIP_LOGIN=1` 类跳过登录的全局环境变量。
 - **测试夹具与断言保护**：
   1. 提供写回环地址 `0600` 凭据的测试夹具（或直接给 `createDispatcher`/`runDaemon` 注入 `authGate`）；PR 逐个列出改过的测试文件；除显式断言旧免登录文案外不删、不改原有业务断言。
+  - 单 6 另有一类：默认关会让现有默认上传、读取评论的测试变红（`stats-push.test.mjs` 约 101–142 行、`cloud/test/stats.test.mjs`、`maker-stats.test.mjs`）。处理办法：**夹具先打开评论开关，原断言不删不改；默认关另加用例**。精确比较整个回执或响应的断言（如 `{ notModified: true }`）只补上新字段 `commentsSync`、`commentsSyncAt`，PR 逐处列出。
   2. 原先验证「无账号凭据时的行为」（自建中转、零 `hifabu.com` 请求、`config.json` 令牌）的测试保留原场景（在闸门之下直接测内部模块，或另加已登录版本，两者均绿）。
   3. `packages/core/test/consistency.test.mjs:101` 更新免登录文案断言时，保留「其余页面不写『这台电脑』」断言。
   4. **`--offline` 验收**：在干净目录下对本机假账号服务走真实 `cloud.login` 流程（离线模式允许回环地址，`cloud.mjs:270`），不手写凭据、不加跳过开关。
@@ -387,11 +423,11 @@
 | 单号 | 名称 | 口径编号 | 涉及文件 | 不可动 | 依赖 | 出厂与 `ACC-arch-09` |
 |---|---|---|---|---|---|---|
 | **单 1** | 隐私政策、服务条款、官网与文档先行更新 | `ACC-login-required-01` | `site/privacy/index.html`、`site/terms/index.html`、`site/index.html`、`site/en/index.html`、`site/download/template.html`、`README.md`、`docs/BLUEPRINT.md`、`docs/PRD.md`、`docs/adr-0005-saas-architecture.md`、`docs/design/TIKTOK-CLOUD-AUTH-2027-01-02.md`、静态核对测试 | 不改 `feedback-policy-version` 与既有 `Effective` 行；保留 `off by default` 对传片的说明；不改产品代码 | 先定版本号 `<V>` | 先于 `<V>` 上线 · 无需 `ACC-arch-09` |
-| **单 2** | 发布机统一拦截、三态容错、排期保护、原地归属与换号重启隔离、自建中转与跨号风控 | `ACC-login-required-02`, `03`, `04`, `05`, `06`, `10`, `12`, `13` | `packages/core/src/commands.mjs`、`home-paths.mjs`、`index.mjs`、`config.mjs`、`daemon.mjs`、`notify.mjs`、`runner.mjs`、`scheduler.mjs`、`events.mjs`、`doctor.mjs`、`handlers.mjs`、`store.mjs`、`route-salt.mjs`、`packages/adapter-youtube/src/quota.mjs`、`packages/channel-feishu/src/index.mjs`、`packages/cli/src/hifabu.mjs`、`cloud.mjs`、`service.mjs`、测试夹具与受影响测试 | 不改 `HEALTH_PATH`（保持 `/api/now`）；不改 `handlers.canClaimPublish`；不改 `stats-push.mjs`；不搬旧目录、不改库内路径、不改表结构；不加跳过登录环境变量 | 无（发版等单 1） | **与单 3、单 4 同版出厂** · **需 `ACC-arch-09`** |
+| **单 2** | 发布机统一拦截、三态容错、排期保护、原地归属与换号重启隔离、自建中转与跨号风控 | `ACC-login-required-02`, `03`, `04`, `05`, `06`, `10`, `12`, `13` | `packages/core/src/commands.mjs`、`home-paths.mjs`、`index.mjs`、`config.mjs`、`daemon.mjs`、`notify.mjs`、`runner.mjs`、`scheduler.mjs`、`events.mjs`、`doctor.mjs`、`handlers.mjs`、`store.mjs`、`route-salt.mjs`、`packages/adapter-youtube/src/quota.mjs`、`packages/channel-feishu/src/index.mjs`、`packages/cli/src/hifabu.mjs`、`cloud.mjs`、`service.mjs`、测试夹具与受影响测试 | 不改 `HEALTH_PATH`（保持 `/api/now`）；不改 `handlers.canClaimPublish`；撤销与续期处理不需要改 `stats-push.mjs`（评论开关对它的改动见 `ACC-login-required-11`）；不搬旧目录、不改库内路径、不改表结构；不加跳过登录环境变量 | 无（发版等单 1） | **与单 3、单 4 同版出厂** · **需 `ACC-arch-09`** |
 | **单 3** | 发布机控制台全页登录门槛、数据目录显示、封存提示与退出提示 | `ACC-login-required-07` | `packages/web/public/shell.js`、`system.html`、`today.html`、`api.js`、`docs/design/` 任务书与设计页、`packages/core/test/consistency.test.mjs`、`scripts/design-accept.mjs` | 不新增接口算退出条数；不做封存认领按钮；登录页不露原账号标题/账号名/邮箱；界面不出现命令行；保留 `consistency.test.mjs`「其余页面不写『这台电脑』」断言；先写任务书过 `design:check` | 单 2 | **与单 2、单 4 同版出厂** · 无需 `ACC-arch-09` |
 | **单 4** | 制作机插件与 CLI 统一登录拦截及本机原地登记隔离 | `ACC-login-required-08`, `14` | `packages/cli/src/maker.mjs`、`maker-feedback.mjs`、`maker-stats.mjs`、`plugins/hifabu/skills/user-feedback/SKILL.md`、`plugins/hifabu/skills/handoff/`、`packages/cli/test/maker*.test.mjs` | 放行 `cloud.*` 与 `status`；未登录草稿不自动认领；`.hifabu/project.json` 保持项目级；不搬既有 `queue/`；不改直连与中转协议 | 单 2 | **与单 2、单 3 同版出厂** · 无需 `ACC-arch-09` |
 | **单 5（后续单）** | 账号服务请求支持环境变量代理 | `ACC-login-required-09` | `packages/cloud/src/transport.mjs`（复用 `packages/adapter-tiktok-api/src/proxy.mjs`）、对应单测 | 回环地址直连不走代理；不改 `ADR-0008` 平台发布代理路由 | **触发条件**：需支持仅靠 `HTTPS_PROXY`/`HTTP_PROXY` 上网且无系统透明代理的用户登录，或收到代理环境登录失败反馈时启动 | 独立发版 · 无需 `ACC-arch-09` |
-| **单 6（可独立先发）** | 评论文字默认不上传、云端清理与发布机/插件同步开关 | `ACC-login-required-11` | `packages/core/src/commands.mjs`、`stats-push.mjs`、`stats-feedback.mjs`、`packages/cloud/src/stats.sql`、`stats-store.mjs`、`stats-api.mjs`、`packages/web/public/system.html`、`packages/cli/src/maker-stats.mjs`、隐私政策评论段与对应单测 | 账号名/账号组/标题/播放等作品数据照常同步不加开关；发布机本机采集与显示评论不变；不升 `stats.db` 的 `user_version`；先上云端与隐私页再发客户端 | 无（可独立先于单 2–4 发版） | 独立发版（云端先行） · **需 `ACC-arch-09`** |
+| **单 6（可独立先发）** | 评论文字默认不上传、云端清理与发布机/插件同步开关 | `ACC-login-required-11` | `packages/core/src/commands.mjs`、`stats-push.mjs`、`stats-feedback.mjs`、`store.mjs`、`handlers.mjs`、`packages/cli/src/cloud.mjs`、`maker-stats.mjs`、`packages/cloud/src/stats.sql`、`stats-store.mjs`、`stats-api.mjs`、`server.mjs`、`backup.mjs`、`deploy/hifabu/nginx-account.conf.snippet`、`verify.mjs`、`packages/web/public/system.html`、`plugins/hifabu/lib/maker-stats.mjs`、`lib/hifabu.mjs`、`skills/feedback/SKILL.md`、`README.md`、`CHANGELOG.md`（生成文件按 `scripts/build-maker-client.mjs` 重新生成）、隐私政策评论段、官网与 `docs/BLUEPRINT.md` 中涉及评论回传的说法、对应单测 | 账号名/账号组/标题/播放等作品数据照常同步不加开关；发布机本机采集与显示评论不变；不升 `stats.db` 的 `user_version`；先上云端与隐私页再发客户端 | 无（可独立先于单 2–4 发版） | 独立发版（云端先行） · **需 `ACC-arch-09`** |
 
 ---
 

@@ -1,7 +1,7 @@
 # TikTok 内置授权（云端代办 OAuth）技术方案
 
 - **日期**：2027-01-02（架构复核后修订）
-- **状态**：草稿（已含所有者 2027-01-02 已定三项与架构复核修订；尚有 1 项待所有者决定，见 §12.2；本次不写产品代码）
+- **状态**：草稿（已含所有者 2027-01-02 的各项决定与架构复核修订；本次不写产品代码）
 - **目标**：用户不用在 TikTok 开发者后台建应用、不用手填 `client_key` / `client_secret`，点授权就能连接并发布 TikTok。
 - **所有者已定边界（不再讨论）**：TikTok 应用的 `client_secret` 只放云端账号服务，不随安装包下发，不进仓库、日志、接口响应或错误信息；`client_key` 可以公开。
 - **不在本次范围**：工单 #1376（取消 TikTok 网页版）不在本次实现范围内，两者关系见 §9.4。
@@ -108,7 +108,7 @@ PKCE（`packages/adapter-tiktok-api/src/pkce.mjs:1-22`，`code_challenge = hex(S
 | 3. 不设调用次数限制（所有者 2027-01-02 定） | 云端不按账号、设备或 IP 限次数；TikTok 自己返回的 `429` 不做退避重试，直接透传并标 `token_unused: true` | 没有平台规定或滥用证据 | 否 |
 | 4. 严禁泄露与缓存 | 响应固定 `Cache-Control: no-store`（`server.mjs:210`）；云端与 nginx 日志绝不记录请求体、响应体、`code`、`code_verifier`、`access_token`、`refresh_token`、`client_secret`（`nginx-account.conf.snippet:5` `access_log off`） | 防止凭据落盘泄露 | 否 |
 
-**滥用止损方式（待所有者决定，详见 §12.2）**：现状 `device.revoke` 仅允许当前会话撤销自己的设备（`packages/core/src/commands.mjs:1604-1609`、`server.mjs:399`），活动日志不记账号/设备（`packages/cloud/src/activity-log.mjs:120-130`），且任何 Google 账号均可自行注册并配对 `executor`（`packages/cloud/src/control-store.mjs:189-200`）。因此所有者目前无法「撤销别人设备」来止损，只能整体清空 secret 或删号（删号后对方仍可重注册）。是否新增「所有者按 Hifabu 账号停用内置 TikTok 授权」待所有者拍板。
+**滥用止损方式（已定按账号停用，详见 §12.2）**：现状 `device.revoke` 仅允许当前会话撤销自己的设备（`packages/core/src/commands.mjs:1604-1609`、`server.mjs:399`），活动日志不记账号/设备（`packages/cloud/src/activity-log.mjs:120-130`），且任何 Google 账号均可自行注册并配对 `executor`（`packages/cloud/src/control-store.mjs:189-200`）。因此所有者目前无法「撤销别人设备」来止损，只能整体清空 secret 或删号（删号后对方仍可重注册）。是否新增「所有者按 Hifabu 账号停用内置 TikTok 授权」待所有者拍板。
 
 ---
 
@@ -319,7 +319,7 @@ PKCE（`packages/adapter-tiktok-api/src/pkce.mjs:1-22`，`code_challenge = hex(S
 ### 9.3 回退办法
 
 - **最快止损**：清空服务器 `cloud.env` 中的 TikTok secret 并重启 `hifabu-cloud.service`，立即关闭云端代办（`503 tiktok_cloud_not_configured`）；自填凭证用户和其他功能零影响。注意：内置授权用户已签发的 `access_token` 在过期前（约 2 小时，以 `expires_in` 为准）仍可继续发布，到期后续期被拒。
-- **云端代码回退**：因无任何数据库 schema 改动（若 §12.2 选 A 则仅新增可空列/新表，遵守先加后减），直接将 `/opt/hifabu-cloud/current` 切回上一版本并重启（`docs/deploy-cloud.md:26`），视需要还原 nginx 备份。
+- **云端代码回退**：因无任何数据库 schema 改动（按 §12.2 仅新增一张表，遵守先加后减），直接将 `/opt/hifabu-cloud/current` 切回上一版本并重启（`docs/deploy-cloud.md:26`），视需要还原 nginx 备份。
 - **发布机回退**：旧版发布机不认识内置来源：未过期的 `access_token` 仍会被使用（含发布，最长约 2 小时，以 `expires_in` 为准，`auth.mjs:186`），到期后续期在 `requireClientCredentials()`（`auth.mjs:197`）报缺应用凭证，账号不因此标过期；因为抛错发生在写 `.refresh.json`（`auth.mjs:204`）之前，令牌文件和续期记录不受影响，升回新版即可续。例外：旧版上配有环境变量凭证时会用该应用续期而失败，需重新授权；切换时删掉的自填 secret 回退后不会回来。要立即停用内置授权的令牌，回退前在系统页退出这些账号。
 
 ### 9.4 与工单 #1376（取消网页版）的关系
@@ -332,12 +332,12 @@ PKCE（`packages/adapter-tiktok-api/src/pkce.mjs:1-22`，`code_challenge = hex(S
 ## 10. 架构验收六问（对照 `ADR-0005` §13）
 
 1. **新的读写走的是 `ctx.db` 吗？有没有新开库的地方？**
-   云端代办默认无状态，不新开库、不建表、不写磁盘；仅经 `control-store.mjs` 的 `store.activeMachine()` 只读校验设备身份（若 §12.2 选 A，则在现有 `control.db` 内增表/字段，不另开库）。发布机仍走现有 `packages/core/src/store.mjs`（`open()` + `inTransaction()`）与 `credentialPath()`。
+   云端代办默认无状态，不新开库、不建表、不写磁盘；仅经 `control-store.mjs` 的 `store.activeMachine()` 只读校验设备身份（唯一例外是 §12.2 的停用记录，在现有 `control.db` 内加一张新表，不另开库）。发布机仍走现有 `packages/core/src/store.mjs`（`open()` + `inTransaction()`）与 `credentialPath()`。
 2. **新命令的 `permission` 是什么？制作机和发布机各能不能调？**
    - 云端 `tiktok.oauth.config` / `tiktok.oauth.exchange` / `tiktok.oauth.refresh`：`permission: "device"`，`roles: ["executor"]`。发布机可调，制作机（`maker`）与未登录请求均拒绝。
    - 本机 `account.tiktok.use-builtin`：`localOnly: true, remote: false`（与 `account.credentials`、`account.youtube.use-builtin` 一致，制作机/飞书卡片/远端不可调）。
 3. **表结构改动是「先加」吗？旧版本的发布机还能跑吗？**
-   默认方案云端与发布机均**无数据库表结构改动**（若 §12.2 选 A，亦仅先加不减）。发布机仅在 `config.json` 的 `pending_credentials` 过渡结构和凭证 JSON 中增加向后兼容的可选字段（`mode` / `client_source` / `client_key`）。旧版发布机照常运行。
+   默认方案云端与发布机均**无数据库表结构改动**（§12.2 的新表除外，只加不减）。发布机仅在 `config.json` 的 `pending_credentials` 过渡结构和凭证 JSON 中增加向后兼容的可选字段（`mode` / `client_source` / `client_key`）。旧版发布机照常运行。
 4. **新列是列还是 JSON？为什么？有没有该建没建的索引？**
    默认无新表新列；凭证文件内新增的 `client_source` 和 `client_key` 不参与数据库检索，放在凭证 JSON 中即可。
 5. **失败留现场了吗（`error_code` + 人话 + 事件）？**
@@ -358,7 +358,7 @@ PKCE（`packages/adapter-tiktok-api/src/pkce.mjs:1-22`，`code_challenge = hex(S
 |---|---|---|---|---|---|
 | **单 0（可先做）** | 修复发布与回读途中 TikTok `access_token` 到期误标过期（自填与内置共用） | `packages/adapter-tiktok-api/src/index.mjs`（`pollStatus`）、`packages/adapter-tiktok-api/src/auth.mjs`（含 `:13` 注释「365 天」改「180 天」）、对应单测 | `ACC-tiktok-cloud-14` | 无（不依赖云端，可先行合入） | 强推理模型 |
 | **单 1** | 隐私政策更新与线上核对清单 | `site/privacy/index.html`、`site/index.html`、`site/en/index.html`、`docs/deploy-cloud.md`、静态隐私测试 | `ACC-tiktok-cloud-09` | 方案定稿 | 轻量/标准模型 |
-| **单 2** | 云端 TikTok OAuth 代办接口、ADR-0005 修订与部署脚本 | `docs/adr-0005-saas-architecture.md`（修订 §1 `:22`、§7 `:245`、§12 `:317`）、`packages/core/src/commands.mjs`（`CLOUD_COMMANDS`）、`packages/core/src/routes.mjs`（如需）、`packages/cloud/src/tiktok-oauth.mjs`（新建）、`server.mjs`、`serve.mjs`、`activity-log.mjs`、`deploy/hifabu/nginx-account.conf.snippet`、`deploy.sh`、`cloud.env.example`、`verify.mjs`、`docs/deploy-cloud.md`、`packages/cloud/test/tiktok-oauth.test.mjs`、`packages/core/test/hifabu-deploy.test.mjs`（若 §12.2 选 A，另加文件见 §12.2） | `ACC-tiktok-cloud-01`–`03`、`10` | 方案定稿与 §12.2 确认（上线开放前需单 1 线上核对通过） | 强推理模型（鉴权、安全边界、部署回滚） |
+| **单 2** | 云端 TikTok OAuth 代办接口、ADR-0005 修订与部署脚本 | `docs/adr-0005-saas-architecture.md`（修订 §1 `:22`、§7 `:245`、§12 `:317`）、`packages/core/src/commands.mjs`（`CLOUD_COMMANDS`）、`packages/core/src/routes.mjs`（如需）、`packages/cloud/src/tiktok-oauth.mjs`（新建）、`server.mjs`、`serve.mjs`、`activity-log.mjs`、`deploy/hifabu/nginx-account.conf.snippet`、`deploy.sh`、`cloud.env.example`、`verify.mjs`、`docs/deploy-cloud.md`、`packages/cloud/test/tiktok-oauth.test.mjs`、`packages/core/test/hifabu-deploy.test.mjs`，另加 §12.2 所列文件 | `ACC-tiktok-cloud-01`–`03`、`10` | 方案定稿（上线开放前需单 1 线上核对通过） | 强推理模型（鉴权、安全边界、部署回滚） |
 | **单 3** | 发布机适配器、传输层透传、内核凭证切换与续期状态机 | `packages/cloud/src/transport.mjs`、`packages/adapter-tiktok-api/src/settings.mjs`、`auth.mjs`、`api.mjs`、`index.mjs`、`packages/core/src/commands.mjs`（`account.tiktok.use-builtin`）、`config.mjs`（或 `settings.mjs` 整体替换过渡配置）、`handlers.mjs`、`store.mjs`、`adapters.mjs`（M10 暂停时长）、`packages/cli/src/hifabu.mjs`、`cloud.mjs`、`service.mjs`（核对卸载/退出路径）、对应单测、mock 并发/崩溃测试与真实旧版回退测试 | `ACC-tiktok-cloud-02`、`04`–`06`、`08`、`11`–`13` | 单 2 接口契约（可按契约并行开发，合入后联调） | 强推理模型（`ACC-tiktok-api-11` 事务、`ACC-net-route-10` 锁与恢复、`ACC-login-alert-05`） |
 | **单 3b** | 内置授权续期遇云端短时故障保持排队、不消耗发布重试次数 | `packages/core/src/runner.mjs`、`packages/core/src/adapters.mjs`、`packages/adapter-tiktok-api/src/auth.mjs`、对应单测 | `ACC-tiktok-cloud-15` | 单 3 | 强推理模型 |
 | **单 4** | 系统页与发布确认面板（无 key 授权、切换入口、未过审提示） | `docs/design/` 任务书、`packages/web/public/system.html`、`panel.js`、`work.html`、页面测试、`npm run design:check` | `ACC-tiktok-cloud-07`、`08` | 单 3 | 标准/前端模型（先任务书后代码） |
@@ -386,14 +386,14 @@ PKCE（`packages/adapter-tiktok-api/src/pkce.mjs:1-22`，`code_challenge = hex(S
 3. 隐私政策按 §7.2 的方向修改，先上线再开放功能。
 4. 协调器按隐私承诺定：云端不做令牌缓存，续期响应丢失时按 §3.2 处理。
 
-### 12.2 待所有者决定（1 项：滥用止损方式）
+### 12.2 滥用止损方式（所有者 2027-01-02 定：选项 A）
 
 现状 `device.revoke` 只能撤销当前登录账号自己的设备（`packages/core/src/commands.mjs:1604-1609`），活动日志不记账号和设备（`packages/cloud/src/activity-log.mjs:120-130`），且任何 Google 账号可自行注册并配对 `executor`（`packages/cloud/src/control-store.mjs:189-200`）。有人滥用共用的 TikTok 应用时，所有者目前无法定位或单点撤销对方设备，只能清空 secret（停掉全体内置用户的续期）或删账号（对方可重新注册）。
 
-请所有者二选一：
-- **选项 A**：不加次数限制不变；新增「所有者按 Hifabu 账号停用/恢复内置 TikTok 授权」和最小活动日志定位。**需如实说明：按账号停用挡不住对方换一个 Google 账号重新注册（没有邀请码），它解决的是「单独停掉一个账号而不影响其他人」。**
-  - 最小口径（选 A 后分别追加到 `ACC-tiktok-cloud-03` 与 `ACC-tiktok-cloud-09`）：
+所有者选定选项 A，口径已并入 `ACC-tiktok-cloud-03` 与 `ACC-tiktok-cloud-09`，随单 2 实现；隐私页说明随单 1。
+- **选项 A（已选）**：不加次数限制不变；新增「所有者按 Hifabu 账号停用/恢复内置 TikTok 授权」和最小活动日志定位。**需如实说明：按账号停用挡不住对方换一个 Google 账号重新注册（没有邀请码），它解决的是「单独停掉一个账号而不影响其他人」。**
+  - 最小口径（已写入）：
     - `ACC-03` 追加：所有者（`permission: "owner"`）可按 Hifabu 账号停用和恢复内置 TikTok 授权，命令在 `CLOUD_COMMANDS` 定义一次，「管理」页有对应按钮。停用后该账号任何 executor（含重新配对的）调用三个接口返回 `403 tiktok_cloud_blocked`（`token_unused: true`），发布机按配置类错误处理、账号不标过期；该账号其他功能和自填凭证不受影响；已签发的 `access_token` 到期前仍有效。活动日志为每次 `exchange`/`refresh` 记账号 id、设备 id、结果码，不记 `code`、`verifier`、令牌或 secret，保留期沿用现有日志设置。
     - `ACC-09` 追加：隐私页写明内置 TikTok 授权的换取和续期记录 Hifabu 账号 id、设备 id 和结果，保留期同服务日志。
   - 涉及文件（在单 2 原清单上加）：`packages/core/src/commands.mjs`（新增一条 owner 命令，仿 `relay.grant.set`，`:1620`）、`packages/cloud/src/control-store.mjs` 与 `schema.sql`（新表，用 `CREATE TABLE IF NOT EXISTS` 方式补建，同 `deviceInboxSchema`，`control-store.mjs:61-67`，**不升 `user_version`** 以保旧版云端可回退）、`server.mjs`、`account-page.mjs`（`adminPage`，改页面前先写任务书）、`activity-log.mjs`、`tiktok-oauth.mjs`、`deploy/hifabu/nginx-account.conf.snippet`（`admin/users/...` 正则增加新路径）、`packages/core/test/hifabu-deploy.test.mjs`。
-- **选项 B**：接受现状，不做按账号停用和审计定位，明确只靠整体关闭（清空 secret）或删账号止损（不扩大本次范围）。
+- **选项 B（未选）**：接受现状，不做按账号停用和审计定位，明确只靠整体关闭（清空 secret）或删账号止损（不扩大本次范围）。

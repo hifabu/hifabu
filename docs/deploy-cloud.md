@@ -135,6 +135,41 @@ cloud_backup restore "$backup_id" --confirm && systemctl start hifabu-cloud.serv
 3. 在无痕窗口打开公开页面，逐项核对中英文的收集范围、用途、人工查看和 AI 告知、存放地点、保留期、撤回和删除、每日备份范围、公开问题单边界和生效日期。核对原有删号承诺和账号数据备份保留说明。
 4. 留存公开地址、部署提交、已核验的生效版本、生效日期、UTC 核对时间及每项内容的核对结果。全部通过后，把该版本用于后续提交入口的配置核对。页面缺少标识、返回旧内容或与配置版本不一致时，保持新提交、回复和补传关闭。
 
+### 上线并核对 TikTok 内置授权的说明
+
+内置 TikTok 授权开放前，隐私页和中英文首页须一起上线并核对。全部通过后，所有者才能在服务器录入 `HIFABU_TIKTOK_CLIENT_KEY` 和 `HIFABU_TIKTOK_CLIENT_SECRET`。以下步骤由协调器执行。
+
+1. 从已审阅的提交按静态站发布流程部署这三个文件到 seoul-vps：
+
+   | 仓库文件 | 服务器文件 | 公开地址 |
+   |---|---|---|
+   | `site/privacy/index.html` | `/var/www/hifabu/privacy/index.html` | `https://hifabu.com/privacy/` |
+   | `site/index.html` | `/var/www/hifabu/index.html` | `https://hifabu.com/` |
+   | `site/en/index.html` | `/var/www/hifabu/en/index.html` | `https://hifabu.com/en/` |
+
+2. 在已审阅提交的检出目录里，不走缓存取回公开页面并逐一比对。
+
+   ```bash
+   (
+     set -e
+     page="$(mktemp)"
+     trap 'rm -f "$page"' EXIT
+     check() {
+       curl --fail --silent --show-error -H 'Cache-Control: no-cache' --output "$page" "$2"
+       cmp "$1" "$page"
+     }
+     check site/privacy/index.html https://hifabu.com/privacy/
+     check site/index.html https://hifabu.com/
+     check site/en/index.html https://hifabu.com/en/
+   )
+   ```
+
+   如返回旧版，清除该路径的 CDN 缓存后重新请求。
+3. 在无痕窗口核对中英文内容：
+   - 隐私页有「最近更新」行；令牌经 Cloudflare 与账号服务转发、只在当次请求内处理、不保存、不记日志；自填凭证和其他平台不经过 `hifabu.com`；换取和续期记录账号 id、设备 id 和结果，保留期同服务日志；因滥用停用内置授权时，停用状态保存到恢复使用或 Hifabu 账号删除为止。
+   - 两个首页写明内置授权开放后，授权信息经我们的服务器中转且我们不保存，桌面和手机宽度下排版正常。
+4. 记录公开地址、部署提交、UTC 核对时间和结果。任一页面不一致时，不录入密钥。
+
 ### 分步开放用户反馈
 
 以下操作由协调器执行，开发机只跑本页开头的离线检查。联验使用演示账号、演示截图和假时钟。公开证据只记提交号、配置版本和核对结果。

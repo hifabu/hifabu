@@ -144,7 +144,7 @@ PKCE（`packages/adapter-tiktok-api/src/pkce.mjs:1-22`，`code_challenge = hex(S
    - 若请求发出后结果不明，`.refresh.json` 保持 `pending`：`auto` 模式下停止自动续期并提示重新授权；`legacy` 模式下最多再试一次（`recoveries < 1`，跨进程和重启有效，`auth.mjs:199-204`）。
    - **云端不做令牌缓存（协调器按隐私承诺定）**：坚持云端零留存；2 小时有效期下持续活跃账号的续期频次高于 24 小时口径，预检已消除停机类误判，余下仅请求途中断连场景。
 4. **2 小时有效期带来的两项衍生处理**：
-   - **发布与回读途中 `access_token` 到期（所有来源均有，单列前置单 0，不依赖云端）**：现状 `packages/adapter-tiktok-api/src/index.mjs:289` 仅在发布开头取一次令牌（只保证剩余 > 5 分钟），若上传（最长 1 小时）加处理超过剩余时间，`status/fetch` 报 `access_token_invalid` 经 `adapters.mjs:761` 误把好账号标成过期。改为每次 `status/fetch` 前重新调用 `ensureAccessToken`，查询仍报 `access_token_invalid` 时重读凭证后重试一次（只读查询，不重发 `init` 和上传）；续期暂时失败不标账号过期，重读重试后仍 `access_token_invalid` 时稿件按 `result_unconfirmed` 处理、账号不标过期（`ACC-tiktok-cloud-14`）。不建议放大 5 分钟续期余量，否则需剩一半寿命就续、过于频繁。
+   - **发布与回读途中 `access_token` 到期（所有来源均有，单列前置单 0，不依赖云端）**：现状 `packages/adapter-tiktok-api/src/index.mjs:289` 仅在发布开头取一次令牌（只保证剩余 > 5 分钟），若上传（最长 1 小时）加处理超过剩余时间，`status/fetch` 报 `access_token_invalid` 经 `adapters.mjs:761` 误把好账号标成过期。改为每次 `status/fetch` 前重新调用 `ensureAccessToken`，查询报 `access_token_invalid` 时重读凭证，令牌没换过就在凭证锁内续期一次，再重查一次（只读查询，不重发 `init` 和上传）；续期暂时失败不标账号过期；续期后重查仍 `access_token_invalid` 时照 `ACC-tiktok-api-04` 标需要重新登录。两种情况稿件都按 `result_unconfirmed` 处理（`ACC-tiktok-cloud-14`）。不建议放大 5 分钟续期余量，否则需剩一半寿命就续、过于频繁。
    - **云端短时故障保持排队（单列为单 3 之后的独立单 3b）**：现有 `packages/core/src/runner.mjs:20-21, 420-430` 对 `network_unreachable` 最多试 3 次（间隔 1 分钟、5 分钟），云端停机超约 6 分钟时需续期的定时稿会失败。在单 3 之后单列一单，复用 `runner.mjs:400-418` 不消耗重试次数的延后机制：内置授权续期因云端临时不可用（预检失败或明确未使用）而未发起发布的稿，保持排队、不消耗发布重试次数，云端恢复后自动继续（排除已发出且结果不明、在 `auto` 下已停续期的稿，`ACC-tiktok-cloud-15`）。
 
 ### 3.3 与 `ACC-net-route-10`、`ACC-tiktok-api-07` 及 `ADR-0008` 的关系（冲突点显式列出）

@@ -8,11 +8,12 @@
 //   · 后台自动更新只在空闲时发生；手动更新只等正在发布的稿件。
 
 import { readEnv } from "./env.mjs";
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { join } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, resolve } from "node:path";
+import { atomicWriteSync, retryFileSync } from "./atomic-file.mjs";
 import { APP_ROOT, buildPaths, homePaths } from "./home-paths.mjs";
 import { open, getMeta, emit } from "./index.mjs";
 import { readConfig, updateConfig } from "./config.mjs";
@@ -25,6 +26,196 @@ export const SOON_MS = 15 * 60e3;
 export const LOGIN_STALE_MS = 5 * 60e3;
 export const MANUAL_UPDATE_WAIT_MS = 30 * 60e3;
 const STATE_KEY = "update.state";
+
+const installRecordName = "install.recovery.json";
+const installEntries = /^(?:app(?:\.prev)?|node|bin\/(?:hifabu|vk|biliup|lark-cli)(?:\.(?:cmd|exe))?)$/;
+const installId = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
+const cleanupName = /^install\.cleanup-([a-f\d-]+)\.json$/i;
+const recoveryError = (message) => Object.assign(new Error(message), { code: "install_recovery_failed" });
+const recordFile = (directory) => join(directory, installRecordName);
+const cleanupFile = (directory, id) => join(directory, `install.cleanup-${id}.json`);
+
+function realInstallPath(path) {
+  try {
+    return realpathSync.native(path);
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
+    return join(realInstallPath(dirname(path)), basename(path));
+  }
+}
+
+// Beside the program entries, even when the prefix itself is a mount point or link.
+export const installStage = (prefix, id) => join(realInstallPath(prefix), `.install-${id}`);
+
+function validStage({ version, id, prefix, stage }) {
+  if (!installId.test(id ?? "") || typeof prefix !== "string" || !isAbsolute(prefix) ||
+      resolve(prefix) !== prefix || parse(prefix).root === prefix) return false;
+  if (version === 1) return stage === join(dirname(prefix), `.${basename(prefix)}.install-${id}`);
+  return version === 2 && stage === installStage(prefix, id);
+}
+
+export function syncInstallDirectory(directory) {
+  let fd;
+  try {
+    fd = openSync(directory, "r");
+    fsyncSync(fd);
+  } catch (err) {
+    if (!["EINVAL", "ENOTSUP", "EOPNOTSUPP", "EBADF", "ENOSYS"].includes(err.code) &&
+        !(process.platform === "win32" && ["EACCES", "EPERM", "EISDIR"].includes(err.code))) throw err;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+export function syncInstallTree(path) {
+  const info = lstatSync(path);
+  if (info.isDirectory()) {
+    for (const child of readdirSync(path)) syncInstallTree(join(path, child));
+    syncInstallDirectory(path);
+  } else if (info.isFile()) {
+    const fd = openSync(path, process.platform === "win32" ? "r+" : "r");
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+  }
+}
+
+export function saveInstallRecovery(directory, record) {
+  atomicWriteSync(recordFile(directory), JSON.stringify(record) + "\n", { flush: true });
+  syncInstallDirectory(directory);
+}
+
+export function installFileIdentity(path) {
+  const info = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  return info ? String(info.ino) : null;
+}
+
+function validIdentity(identity, version) {
+  return typeof identity === "string" && (version === 1 ? /^\d+(?::\d+)?$/ : /^\d+$/).test(identity);
+}
+
+export function matchesInstallIdentity(path, recorded) {
+  // A record written before the format change may still have the old device number.
+  return installFileIdentity(path) === (recorded === null ? null : recorded.split(":").at(-1));
+}
+
+export function installMove(from, to) {
+  retryFileSync(() => renameSync(from, to));
+  syncInstallDirectory(dirname(to));
+  if (dirname(from) !== dirname(to)) syncInstallDirectory(dirname(from));
+}
+
+export function installRemove(path, recursive = false) {
+  if (!installFileIdentity(path)) return;
+  retryFileSync(() => rmSync(path, { recursive, force: true }));
+  syncInstallDirectory(dirname(path));
+}
+
+function validInstallService(service, version) {
+  return service === null || Boolean(service && typeof service.label === "string" &&
+    basename(service.label) === service.label &&
+    typeof service.offline === "boolean" && Number.isInteger(service.port) && service.port > 0 && service.port <= 65535 &&
+    (service.definition === undefined || validIdentity(service.definition, version)) &&
+    ["launchd", "systemd", "schtasks", "detach"].includes(service.manager));
+}
+
+export function readInstallRecovery(directory, home) {
+  const file = recordFile(directory);
+  if (!installFileIdentity(file)) return null;
+  let record;
+  try {
+    const info = lstatSync(file);
+    if (!info.isFile() || info.nlink !== 1) throw new Error("记录须为普通文件");
+    record = JSON.parse(readFileSync(file, "utf8"));
+  } catch (err) {
+    throw recoveryError(`安装恢复记录无法读取：${err.message}（${file}）`);
+  }
+  const { version, prefix, stage, marker, entries, phase, previous, next, servicePhase } = record ?? {};
+  if (!validStage(record ?? {}) ||
+      !["changing", "committed"].includes(phase) ||
+      ![null, "stopping", "registering", "restoring"].includes(servicePhase) ||
+      !validInstallService(previous, version) || !validInstallService(next, version) ||
+      ![home.current.state, home.legacy.state].some((state) => marker === join(state, "install.in-progress")) ||
+      !Array.isArray(entries) || new Set(entries.map((item) => item?.original)).size !== entries.length ||
+      entries.some((item) => {
+        const original = item?.name;
+        return !installEntries.test(original ?? "") || item.original !== join(prefix, original) ||
+          item.backup !== join(stage, "backup", original) ||
+          !(item.before === null || validIdentity(item.before, version));
+      })) throw recoveryError(`安装恢复记录内容不符，已保留现场（${file}）`);
+  return record;
+}
+
+export function installRestorePlan(record) {
+  return record.entries.map((item) => {
+    const original = lstatSync(item.original, { bigint: true, throwIfNoEntry: false });
+    const backup = lstatSync(item.backup, { bigint: true, throwIfNoEntry: false });
+    if (backup && item.before !== null && matchesInstallIdentity(item.backup, item.before) &&
+        backup.dev === statSync(dirname(item.original), { bigint: true, throwIfNoEntry: false })?.dev) {
+      return { item, remove: Boolean(original), restore: true };
+    }
+    if (!backup && item.before !== null && matchesInstallIdentity(item.original, item.before)) return { item, remove: false, restore: false };
+    if (!backup && item.before === null) return { item, remove: Boolean(original), restore: false };
+    throw Object.assign(recoveryError(`安装备份对不上，已保留现场：${item.original}（备份 ${item.backup}）`),
+      { missingInstallBackup: true });
+  });
+}
+
+export function clearInstallRecovery(directory, record) {
+  installRemove(record.marker);
+  installRemove(recordFile(directory));
+}
+
+// Written before creating the stage and retained after unlinking the recovery record.
+// This also covers an interruption before the install has a complete backup plan.
+export function trackInstallStage(directory, { version, id, prefix, stage, prefixCreated, binCreated }) {
+  const file = cleanupFile(directory, id);
+  if (!existsSync(file)) {
+    atomicWriteSync(file, JSON.stringify({ version, id, prefix, stage, prefixCreated: Boolean(prefixCreated),
+      binCreated: Boolean(binCreated) }) + "\n", { flush: true });
+    syncInstallDirectory(directory);
+  }
+}
+
+export function pendingInstallStages(directory, activeId) {
+  return readdirSync(directory).flatMap((name) => {
+    const id = cleanupName.exec(name)?.[1];
+    if (!id || id === activeId || !installId.test(id)) return [];
+    const file = join(directory, name);
+    const info = lstatSync(file);
+    if (!info.isFile() || info.nlink !== 1) throw recoveryError(`安装清理记录须为普通文件（${file}）`);
+    const stage = JSON.parse(readFileSync(file, "utf8"));
+    if (stage?.id !== id || !validStage(stage)) throw recoveryError(`安装清理记录内容不符（${file}）`);
+    return [stage];
+  });
+}
+
+export function hasPendingInstallStage(directory) {
+  return existsSync(directory) && readdirSync(directory).some((name) => cleanupName.test(name));
+}
+
+export function forgetInstallStage(directory, id) {
+  installRemove(cleanupFile(directory, id));
+}
+
+export function removeInstallStage(directory, record) {
+  installRemove(record.stage, true);
+  const empty = [
+    ...(record.binCreated ? [join(record.prefix, "bin")] : []),
+    ...(record.prefixCreated ? [record.prefix] : []),
+  ];
+  for (const path of empty) {
+    try {
+      rmdirSync(path);
+      syncInstallDirectory(dirname(path));
+    } catch (err) {
+      if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(err.code)) throw err;
+    }
+  }
+  forgetInstallStage(directory, record.id);
+}
+
+export function archiveInstallRecovery(directory, record) {
+  installMove(recordFile(directory), join(directory, `install.recovery-${record.id}.json`));
+}
 
 export function apiBase(env = process.env) {
   const override = readEnv("HIFABU_UPDATE_API", env);
@@ -202,6 +393,11 @@ function isNewer(latest, current) {
   return next.length > installed.length;
 }
 
+export function isReleaseNewer(latest, current) {
+  const version = SEMVER.exec(latest);
+  return Boolean(version && isNewer(version, SEMVER.exec(current)));
+}
+
 export class ReleaseDownloadError extends Error {}
 export class ReleaseIntegrityError extends Error {}
 
@@ -333,7 +529,7 @@ export async function inspectRelease({ current = buildInfo(), fetchImpl = global
       typeof manifest.commit !== "string" || !FULL_SHA.test(manifest.commit) || typeof manifest.notes !== "string") {
     throw new Error("manifest.json 的版本信息无效");
   }
-  const upToDate = !isNewer(parsed, SEMVER.exec(current.version));
+  const upToDate = !isReleaseNewer(version, current.version);
   const check = {
     current: current.commit, latest: manifest.commit, behind: upToDate ? 0 : null, commits: [],
     upToDate, message: upToDate ? "已是最新" : `有新版本：${version}`,

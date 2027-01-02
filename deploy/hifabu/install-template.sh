@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Hifabu 正式版安装器。发布脚本把版本、地址和 SHA-256 嵌入这一行。
+# HIFABU_INSTALL_HANDOFF lets the updater grant its lock after asset preparation.
 HIFABU_RELEASE_MANIFEST=@HIFABU_RELEASE_MANIFEST@
 INSTALL_PATH_DEFAULTS='@HIFABU_INSTALL_PATHS@'
 
@@ -30,19 +31,15 @@ main() {
 
   # 下面这些是全局变量（不加 local）：EXIT trap 在 main 返回之后才触发，那时 local 已经没了。
   PREFIX=""
-  local WANT_PORT LEGACY=0
+  local LEGACY=0
   local UPDATING=0; [ "${HIFABU_UPDATE:-}" = 1 ] && UPDATING=1
   if [ "${HIFABU_RELEASE_MANIFEST:0:1}" = @ ]; then
     LEGACY=1
   fi
   STEP="准备"
   TMP="$(mktemp -d "${TMPDIR:-/tmp}/hifabu-install.XXXXXX")"
-  BIN_FILES=(hifabu vk) LOCK=""
-  APP_BACKED_UP=0 APP_REPLACED=0 PREV_BACKED_UP=0 NODE_REPLACED=0 BIN_TOUCHED=0 STAGE=""
-  HAD_APP=0 SERVICE_STOPPED=0 SERVICE_TOUCHED=0 SERVICE_INSTALLED=0 DONE=0
-  OLD_PORT="" OLD_SERVICE_LABEL="" OLD_MANAGER="" OLD_OFFLINE="" FAIL_REASON=""
+  HAD_APP=0 DONE=0 HELPER_STARTED=0 HELPER_PID="" FAIL_REASON=""
   META=""
-  INSTALL_MARKER=""
 
   # ------------------------------------------------------------ 输出与失败处理
   say() { printf '▸ %s\n' "$*"; }
@@ -52,18 +49,13 @@ main() {
     exit 1
   }
   cleanup() {
-    local code=$? keep_backup=0
+    local code=$?
     if [ "$DONE" != 1 ]; then
       if [ "$code" = 0 ]; then code=1; fi
       if [ -z "$FAIL_REASON" ]; then
         printf '安装失败 [install_failed]：在「%s」这一步（退出码 %s）。\n' "$STEP" "$code" >&2
       fi
-      if ! rollback; then
-        keep_backup=1
-        printf '  未能恢复升级前的后台服务，请查看上方错误。安装备份保留在 %s。\n' "$TMP" >&2
-        if [ -n "$STAGE" ]; then printf '  程序文件备份位于 %s。\n' "$STAGE" >&2; fi
-      fi
-      if [ "$HAD_APP" = 1 ] && [ "${HIFABU_UPDATE:-}" != 1 ]; then
+      if [ "$HELPER_STARTED" = 0 ] && [ "$HAD_APP" = 1 ] && [ "${HIFABU_UPDATE:-}" != 1 ]; then
         local reason="${FAIL_REASON:-「${STEP}」执行失败（退出码 ${code}）}"
         "$PREFIX/node/bin/node" --no-warnings --input-type=module -e '
           import { pathToFileURL } from "node:url";
@@ -75,71 +67,19 @@ main() {
           printf '  写入升级失败事件未成功。\n' >&2
       fi
     fi
-    if [ "$keep_backup" = 0 ]; then
-      rm -rf "$TMP"
-      [ -z "$STAGE" ] || rm -rf "$STAGE"
-    fi
-    [ -z "$INSTALL_MARKER" ] || rm -f "$INSTALL_MARKER" || true
-    [ -z "$LOCK" ] || rmdir "$LOCK" || true
+    rm -rf "$TMP"
     exit "$code"
   }
   trap cleanup EXIT
-  trap 'exit 130' INT TERM
-
-  installed_cli() {
-    if [ -x "$PREFIX/bin/hifabu" ]; then printf '%s\n' "$PREFIX/bin/hifabu"
-    else printf '%s\n' "$PREFIX/bin/vk"; fi
+  interrupt() {
+    trap '' INT TERM
+    if [ -n "$HELPER_PID" ]; then
+      kill -TERM "$HELPER_PID" 2>/dev/null || true
+      wait "$HELPER_PID" || true
+    fi
+    exit 130
   }
-
-  # 停止或恢复升级前的服务时，旧程序可能只认旧变量名。
-  previous_cli() (
-    if [ -n "${HIFABU_HOME+x}" ]; then export VK_HOME="$HIFABU_HOME"; fi
-    export HIFABU_PREFIX="$PREFIX" VERSEKIT_PREFIX="$PREFIX"
-    export HIFABU_SERVICE_LABEL="$OLD_SERVICE_LABEL" VERSEKIT_SERVICE_LABEL="$OLD_SERVICE_LABEL"
-    export HIFABU_SERVICE_MANAGER="$OLD_MANAGER" VERSEKIT_SERVICE_MANAGER="$OLD_MANAGER"
-    export HIFABU_OFFLINE="$OLD_OFFLINE" VERSEKIT_OFFLINE="$OLD_OFFLINE"
-    "$@"
-  )
-
-  # 失败时回到安装前：旧程序放回去（升级）或把服务卸掉（首次），绝不留下半启动的服务。
-  rollback() {
-    local cli file failed=0 removed=0
-    cli="$(installed_cli)"
-    if [ "$SERVICE_TOUCHED" = 1 ] && {
-      [ "$SERVICE_INSTALLED" = 1 ] || [ ! -f "$TMP/service.prev" ] || ! cmp -s "$TMP/service.prev" "$META"
-    }; then
-      "$cli" service uninstall --service-only --human >&2 && removed=1 || failed=1
-    fi
-    if [ "$APP_REPLACED" = 1 ]; then rm -rf "$PREFIX/app" || failed=1; fi
-    if [ "$APP_BACKED_UP" = 1 ] && [ -d "$PREFIX/app.prev" ]; then mv "$PREFIX/app.prev" "$PREFIX/app" || failed=1; fi
-    if [ "$PREV_BACKED_UP" = 1 ]; then mv "$STAGE/app.prev" "$PREFIX/app.prev" || failed=1; fi
-    if [ "$NODE_REPLACED" = 1 ] || { [ -n "$STAGE" ] && [ -d "$STAGE/node.prev" ]; }; then
-      rm -rf "$PREFIX/node" || failed=1
-      if [ -d "$STAGE/node.prev" ]; then mv "$STAGE/node.prev" "$PREFIX/node" || failed=1; fi
-    fi
-    if [ "$BIN_TOUCHED" = 1 ]; then
-      for file in "${BIN_FILES[@]}"; do
-        rm -f "$PREFIX/bin/$file" "$PREFIX/bin/$file.new" || failed=1
-        if [ -e "$STAGE/bin.prev/$file" ] || [ -L "$STAGE/bin.prev/$file" ]; then
-          mv "$STAGE/bin.prev/$file" "$PREFIX/bin/$file" || failed=1
-        fi
-      done
-    fi
-    if [ "$SERVICE_STOPPED" = 1 ]; then
-      cli="$(installed_cli)"
-      cp -p "$TMP/service.prev" "$META" || failed=1
-      if [ "$removed" = 1 ]; then
-        # 新服务已提交后才失败；此时旧定义可能已经删除，需要旧版重新生成。
-        previous_cli "$cli" service install --port "$OLD_PORT" --human >&2 || failed=1
-      else
-        previous_cli "$cli" service start --human >&2 || failed=1
-      fi
-      curl -fsS --max-time 2 -o /dev/null "http://127.0.0.1:$OLD_PORT/today" || failed=1
-      curl -fsS --max-time 2 -o /dev/null "http://127.0.0.1:$OLD_PORT/api/now" || failed=1
-      if [ "$failed" = 0 ]; then printf '  已恢复升级前的后台服务。\n' >&2; fi
-    fi
-    [ "$failed" = 0 ]
-  }
+  trap interrupt INT TERM
 
   # ------------------------------------------------------------ 平台
   STEP="检查系统"
@@ -271,38 +211,8 @@ main() {
     IFS= read -r -d '' BUILD
     IFS= read -r -d '' LEGACY_BUILD
   } <"$TMP/home-paths"
-  export HIFABU_PREFIX="$PREFIX"
 
-  STEP="锁定安装目录"
-  mkdir -p "$(dirname "$PREFIX")"
-  if mkdir "$PREFIX.install.lock" 2>/dev/null; then
-    LOCK="$PREFIX.install.lock"
-  else
-    die "无法锁定安装目录：$PREFIX.install.lock" "等其他安装完成，或检查安装目录的写权限"
-  fi
-  local OLD_VERSION="" OLD_COMMIT="" OLD_RELEASE="" OLD_BUILD
-  if [ -f "$PREFIX/app/package.json" ]; then
-    HAD_APP=1
-    OLD_VERSION="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$PREFIX/app/package.json" | head -1)"
-    OLD_BUILD="$PREFIX/app/$BUILD"
-    [ -f "$OLD_BUILD" ] || OLD_BUILD="$PREFIX/app/$LEGACY_BUILD"
-    OLD_RELEASE="$(sed -n 's/.*"release": *"\([^"]*\)".*/\1/p' "$OLD_BUILD" 2>/dev/null | head -1 || true)"
-    OLD_COMMIT="$(sed -n 's/.*"commit": *"\([0-9a-f]\{40\}\)".*/\1/p' "$OLD_BUILD" 2>/dev/null | head -1 || true)"
-  fi
-  if [ -f "$META" ]; then
-    cp -p "$META" "$TMP/service.prev"
-    OLD_PORT="$(sed -n 's/.*"port": *\([0-9]*\).*/\1/p' "$TMP/service.prev" | head -1)"
-    OLD_SERVICE_LABEL="$(sed -n 's/.*"label": *"\([^"]*\)".*/\1/p' "$TMP/service.prev" | head -1)"
-    OLD_MANAGER="$(sed -n 's/.*"manager": *"\([^"]*\)".*/\1/p' "$TMP/service.prev" | head -1)"
-    if grep -q '"offline": *true' "$TMP/service.prev"; then OLD_OFFLINE=1; fi
-    # R4 的自动更新器把已安装的标签传回安装脚本，识别并转换这个旧默认值。
-    if [ "$OLD_SERVICE_LABEL" = com.versekit.daemon ] && [ "${HIFABU_SERVICE_LABEL:-}" = com.versekit.daemon ]; then
-      export HIFABU_SERVICE_LABEL=com.hifabu.daemon
-    elif [ -n "$OLD_SERVICE_LABEL" ] && [ "$OLD_SERVICE_LABEL" != com.versekit.daemon ] && [ -z "${HIFABU_SERVICE_LABEL+x}" ]; then
-      export HIFABU_SERVICE_LABEL="$OLD_SERVICE_LABEL"
-    fi
-  fi
-  WANT_PORT="${HIFABU_PORT:-${OLD_PORT:-8787}}"
+  if [ -f "$PREFIX/app/package.json" ]; then HAD_APP=1; fi
 
   # 清单是发布脚本生成的 JSON，安装前还没有私有 Node，用系统 Perl 解析。
   manifest_fields() {
@@ -390,7 +300,6 @@ main() {
         binary="$(find "$TMP/$file-x" -type f -name "$file" -print -quit)"
         [ -n "$binary" ] || die "压缩包里没有 $file 可执行文件" "请联系发布方"
         COMPONENT_BINS+=("$binary")
-        BIN_FILES+=("$file")
       done
     } <"$TMP/fields"
   fi
@@ -426,63 +335,10 @@ main() {
     "$APP_COMMIT" "$NEW_VERSION" "$RELEASE" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$TMP/app-x/$BUILD"
   cp -p "$TMP/app-x/$BUILD" "$TMP/app-x/$LEGACY_BUILD"
 
-  # ------------------------------------------------------------ 换上新程序
-  STEP="安装程序文件"
-  # 下载和校验都过了才动已安装的东西：任何一步失败都不会破坏现有版本。
-  local OLD_CLI file
-  OLD_CLI="$(installed_cli)"
-  mkdir -p "$PREFIX/bin"
-  STAGE="$(mktemp -d "$PREFIX/.install.XXXXXX")"
-  mkdir "$STAGE/bin.prev"
-  mv "$TMP/app-x" "$STAGE/app"
-  if [ "$LEGACY" = 0 ]; then mv "$TMP/node-x" "$STAGE/node"; fi
-  for file in "${BIN_FILES[@]}"; do
-    if [ -e "$PREFIX/bin/$file" ] || [ -L "$PREFIX/bin/$file" ]; then
-      cp -pP "$PREFIX/bin/$file" "$STAGE/bin.prev/$file"
-    fi
-  done
-  if [ -x "$OLD_CLI" ] && [ -d "$PREFIX/app" ] && [ -n "$OLD_PORT" ]; then
-    SERVICE_STOPPED=1
-    local STOP_OUT STOP_REASON
-    if ! STOP_OUT="$(previous_cli "$OLD_CLI" service stop 2>"$TMP/service-stop.err")"; then
-      STOP_REASON="$("$PREFIX/node/bin/node" -e '
-        try { console.log(JSON.parse(process.argv[1]).error.message); } catch {}
-      ' "$STOP_OUT")"
-      die "不能停止旧服务：${STOP_REASON:-$(cat "$TMP/service-stop.err")}" "检查 hifabu service status 后重试"
-    fi
-    # 旧版 CLI 在服务停止失败时也可能退出 0，必须核对进程和端口状态。
-    if ! "$PREFIX/node/bin/node" -e '
-      const status = JSON.parse(process.argv[1]);
-      process.exit(status.ok && !status.loaded && !status.running && !status.reachable ? 0 : 1);
-    ' "$STOP_OUT"; then
-      die "旧服务仍在运行或状态无法确认：$OLD_SERVICE_LABEL" "检查 hifabu service status 后重试"
-    fi
-  fi
-  if [ "$LEGACY" = 0 ]; then
-    if [ -d "$PREFIX/node" ]; then mv "$PREFIX/node" "$STAGE/node.prev"; fi
-    NODE_REPLACED=1
-    mv "$STAGE/node" "$PREFIX/node"
-  fi
-  local NODE="$PREFIX/node/bin/node"
-  BIN_TOUCHED=1
-  local index=0
-  for file in ${COMPONENTS[@]+"${COMPONENTS[@]}"}; do
-    cp "${COMPONENT_BINS[$index]}" "$PREFIX/bin/$file.new"
-    chmod +x "$PREFIX/bin/$file.new"
-    mv -f "$PREFIX/bin/$file.new" "$PREFIX/bin/$file"
-    index=$((index + 1))
-  done
-  if [ -e "$PREFIX/app.prev" ]; then
-    mv "$PREFIX/app.prev" "$STAGE/app.prev"
-    PREV_BACKED_UP=1
-  fi
-  if [ -d "$PREFIX/app" ]; then
-    mv "$PREFIX/app" "$PREFIX/app.prev"
-    APP_BACKED_UP=1
-  fi
-  APP_REPLACED=1
-  mv "$STAGE/app" "$PREFIX/app"
-  local HIFABU="$PREFIX/bin/hifabu"
+  # The helper uses the verified Node and package to do the locked transaction.
+  STEP="安装程序文件与后台服务"
+  local HIFABU="$TMP/hifabu" NODE_STAGE="$TMP/node-x"
+  if [ "$LEGACY" = 1 ]; then NODE_STAGE=""; fi
   cat >"$HIFABU.new" <<'EOF'
 #!/bin/sh
 if [ "${0##*/}" = vk ]; then printf '%s\n' 'vk 已改名为 hifabu' >&2; fi
@@ -494,65 +350,50 @@ cli="$bin/../app/packages/cli/src/hifabu.mjs"
 exec "$bin/../node/bin/node" --no-warnings "$cli" "$@"
 EOF
   chmod +x "$HIFABU.new"
-  mv -f "$HIFABU.new" "$HIFABU"
-  ln -sfn hifabu "$PREFIX/bin/vk"
-  export PATH="$PREFIX/bin:$PATH"
-
-  # ------------------------------------------------------------ 4. init + 服务
-  STEP="初始化（hifabu init）"
-  say "初始化数据库（hifabu init）……"
-  local INIT_OUT
-  if ! INIT_OUT="$("$HIFABU" init --human 2>&1)"; then
-    die "hifabu init 失败：$INIT_OUT" "运行 $HIFABU init --human 看具体报错"
-  fi
-
-  STEP="选端口"
-  local PORT="$WANT_PORT"
-  port_free() { "$NODE" -e 'const s=require("node:net").createServer();s.on("error",()=>process.exit(1));s.listen(+process.argv[1],"127.0.0.1",()=>s.close(()=>process.exit(0)))' "$1" 2>/dev/null; }
-  if ! port_free "$PORT"; then
-    local n=0 cand
-    PORT=""
-    while [ $n -lt 30 ]; do
-      n=$((n + 1)); cand=$((WANT_PORT + n))
-      if port_free "$cand"; then PORT="$cand"; break; fi
-    done
-    [ -n "$PORT" ] || die "端口 $WANT_PORT 被占用，附近也没有空闲端口" "用 HIFABU_PORT=<空闲端口> 重新运行"
-    say "端口 $WANT_PORT 被别的程序占用，改用 $PORT"
-  fi
-
-  STEP="注册后台服务"
-  "$NODE" --no-warnings --input-type=module -e '
-    import { pathToFileURL } from "node:url";
-    const { describeInstall } = await import(pathToFileURL(process.argv[1]));
-    console.log(describeInstall());
-  ' "$PREFIX/app/packages/cli/src/service.mjs" ||
-    die "无法预告服务注册信息" "请联系发布方"
-  say "注册后台服务并启动（端口 ${PORT}）"
-  local extra=(); [ "${HIFABU_OFFLINE-$OLD_OFFLINE}" = 1 ] && extra=(--offline)
-  mkdir -p "$(dirname "$META")"
-  INSTALL_MARKER="$(dirname "$META")/install.in-progress"
-  (umask 077; printf '%s\n' "$$" > "$INSTALL_MARKER")
-  SERVICE_TOUCHED=1
-  local SVC_OUT
-  if ! SVC_OUT="$("$HIFABU" service install --port "$PORT" ${extra[@]+"${extra[@]}"} --human 2>&1)"; then
-    printf '%s\n' "$SVC_OUT" >&2
-    [ -f "$LOGF" ] && { printf '  日志最后几行（%s）：\n' "$LOGF" >&2; tail -n 8 "$LOGF" >&2 || true; }
-    local CAUSE
-    CAUSE="$(sed -n 's/^出错：//p' <<<"$SVC_OUT" | tail -1)"
-    die "${CAUSE:-后台服务未能启动（端口 ${PORT}）}" "看上面的日志；修好后重新运行安装命令"
-  fi
-  SERVICE_INSTALLED=1
-  printf '%s\n' "$SVC_OUT" | sed 's/^/  /'
-
-  STEP="等控制台起来"
-  say "等控制台起来（最多 30 秒）……"
-  local i=0 code=""
-  while [ $i -lt 60 ]; do
-    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:$PORT/today" </dev/null || true)"
-    [ "$code" = 200 ] && break
-    i=$((i + 1)); sleep 0.5
+  mv "$HIFABU.new" "$HIFABU"
+  ln -s hifabu "$TMP/vk"
+  local -a BIN_ARGS=(bin/hifabu "$HIFABU" bin/vk "$TMP/vk")
+  local index=0
+  for file in ${COMPONENTS[@]+"${COMPONENTS[@]}"}; do
+    chmod +x "${COMPONENT_BINS[$index]}"
+    BIN_ARGS+=("bin/$file" "${COMPONENT_BINS[$index]}")
+    index=$((index + 1))
   done
-  [ "$code" = 200 ] || die "控制台 http://127.0.0.1:$PORT/today 没有返回 200（拿到 ${code:-无响应}）" "运行 hifabu service status 与查看 $LOGF 排查；修好后重新运行安装命令"
+  HELPER_STARTED=1
+  "$STAGED_NODE" --no-warnings --input-type=module -e '
+    import { pathToFileURL } from "node:url";
+    const [module, shellPid, app, node, result, ...pairs] = process.argv.slice(1);
+    const bin = {};
+    for (let i = 0; i < pairs.length; i += 2) bin[pairs[i]] = pairs[i+1];
+    try {
+      const { installPrepared } = await import(pathToFileURL(module));
+      await installPrepared({ shellPid, app, node, bin, result });
+    } catch (error) {
+      console.error("原因：" + error.message);
+      process.exitCode = 1;
+    }
+  ' "$TMP/app-x/packages/cli/src/service.mjs" "$$" "$TMP/app-x" "$NODE_STAGE" "$TMP/install-result" "${BIN_ARGS[@]}" &
+  HELPER_PID=$!
+  if ! wait "$HELPER_PID"; then
+    HELPER_PID=""
+    die "安装程序或后台服务失败，见上方原因" "检查安装与服务日志后重新运行"
+  fi
+  HELPER_PID=""
+  local PORT OLD_VERSION OLD_COMMIT OLD_RELEASE
+  perl -MJSON::PP -e '
+    my $r = decode_json(do { local $/; <STDIN> });
+    print join("\0", $r->{prefix}, $r->{port}, $r->{old}{version}, $r->{old}{commit} // "",
+      $r->{oldRelease} // "", $r->{old}{fromInstall} ? 1 : 0), "\0";
+  ' <"$TMP/install-result" >"$TMP/install-fields"
+  {
+    IFS= read -r -d '' PREFIX
+    IFS= read -r -d '' PORT
+    IFS= read -r -d '' OLD_VERSION
+    IFS= read -r -d '' OLD_COMMIT
+    IFS= read -r -d '' OLD_RELEASE
+    IFS= read -r -d '' HAD_APP
+  } <"$TMP/install-fields"
+  export PATH="$PREFIX/bin:$PATH"
 
   # ------------------------------------------------------------ 5. PATH 与收尾
   STEP="配置 PATH"
@@ -582,19 +423,13 @@ EOF
   STEP="打开控制台"
   local URL="http://127.0.0.1:$PORT"
   if [ "${HIFABU_NO_OPEN:-}" != 1 ] && [ "$UPDATING" != 1 ]; then
-    if [ "$OS" = darwin ]; then open "$URL" >/dev/null 2>&1 || true
-    elif command -v xdg-open >/dev/null 2>&1; then xdg-open "$URL" >/dev/null 2>&1 || true; fi
+    (
+      unset HIFABU_CHANGE_ID HIFABU_INSTALL_HANDOFF HIFABU_INSTALL_UPDATE_PID
+      if [ "$OS" = darwin ]; then open "$URL" >/dev/null 2>&1 || true
+      elif command -v xdg-open >/dev/null 2>&1; then xdg-open "$URL" >/dev/null 2>&1 || true; fi
+    )
   fi
 
-  # 后台更新要在「新版本起来后自检」通过之后才丢掉旧程序，所以那种情况留给更新程序清。
-  [ "$UPDATING" = 1 ] || rm -rf "$PREFIX/app.prev"
-  if [ "$HAD_APP" = 1 ] && [ "$LEGACY" = 0 ] && [ -z "$OLD_RELEASE" ]; then
-    "$NODE" --no-warnings --input-type=module -e '
-      import { pathToFileURL } from "node:url";
-      const { recordReleaseTransition } = await import(pathToFileURL(process.argv[1]));
-      console.log(recordReleaseTransition());
-    ' "$PREFIX/app/packages/cli/src/service.mjs" || printf '  记录正式版本切换失败，请查看日志目录权限。\n' >&2
-  fi
   DONE=1
   local OLD_LABEL NEW_LABEL
   OLD_LABEL="$(version_label "$OLD_VERSION" "$OLD_COMMIT")"

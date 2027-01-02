@@ -220,16 +220,15 @@ test("ACC-brand-12 安装器和内核按相同规则解析带符号链接和 .. 
     let coreMeta, r;
     try {
       coreMeta = homePaths({ HIFABU_HOME: suppliedRoot }).serviceMeta;
-      r = await sh(h, "bash", ["-x", script], { env: { HIFABU_HOME: suppliedRoot } });
+      r = await sh(h, "bash", ["-c", 'PS4=\'+ ${META-} \'; set -x; source "$1"', "_", script], { env: { HIFABU_HOME: suppliedRoot } });
     } finally {
       chmodSync(legacyState, 0o700);
     }
     assert.equal(coreMeta, join(h.home, "data", ".local/state", misplacedLegacy ? "hifabu" : "versekit", "service.json"));
     assert.equal(r.code, 1, r.stdout + r.stderr);
     assert.match(r.stderr, /无法读取内嵌版本清单/);
-    const copied = r.stderr.split("\n").find((line) => line.startsWith("+ cp -p ") && line.includes("service.prev"));
-    if (misplacedLegacy) assert.equal(copied, undefined, r.stderr);
-    else assert.ok(copied?.includes(coreMeta), r.stderr);
+    assert.ok(r.stderr.split("\n").some((line) => line.startsWith("+ ") && line.includes(coreMeta)), r.stderr);
+    assert.doesNotMatch(r.stderr, /^\+ .* cp -p .*service\.prev/m, "旧服务快照只在校验后、持锁期间读取");
   }
 });
 

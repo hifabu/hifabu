@@ -251,7 +251,7 @@ test("ACC-win-04 / ACC-win-09 Windows PowerShell 5.1 installs, upgrades and roll
       assert.match(result.reason, /\/api\/now/);
       return true;
     });
-    assert.notEqual(readFileSync(launcher, "utf8"), legacyLauncher);
+    assert.equal(readFileSync(launcher, "utf8"), legacyLauncher);
     await assertLegacy();
 
     publish("97.0.2", { missingBiliup: true });

@@ -1,4 +1,5 @@
 # Hifabu Windows x64 release installer. The publisher embeds the manifest and wraps the UTF-8 source.
+# HIFABU_INSTALL_HANDOFF lets the updater grant its lock after asset preparation.
 & {
     $ErrorActionPreference = 'Stop'
     $manifestText = @'
@@ -7,23 +8,12 @@
     $step = '检查系统和安装目录'
     $remedy = '请在 Windows x64 的 PowerShell 5.1 中重试，并确认安装目录可写'
     $stage = $null
-    $lock = $null
-    $lockAcquired = $false
-    $oldService = $null
-    $oldBuild = $null
-    $oldStopped = $false
-    $serviceTouched = $false
-    $installMarker = $null
-    $prefixCreated = $false
-    $binCreated = $false
-    $swaps = New-Object 'System.Collections.Generic.List[object]'
     $savedEnv = @{}
     $oldPath = $env:Path
     $oldEncoding = [Console]::OutputEncoding
     $oldTls = [Net.ServicePointManager]::SecurityProtocol
     $utf8 = New-Object System.Text.UTF8Encoding
     $success = $false
-    $keepBackup = $false
 
     function Say($message) { [Console]::WriteLine("› $message") }
 
@@ -42,6 +32,55 @@
             $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
         }
         [Environment]::SetEnvironmentVariable($name, $value, 'Process')
+    }
+
+    function Invoke-InstallHelper($node, $entry, $module, $inputs, $cancelFile) {
+        # Keep the helper outside the PowerShell console's Ctrl-C process group.
+        # Cancellation is sent explicitly so the helper can finish its rollback.
+        $info = New-Object Diagnostics.ProcessStartInfo
+        $info.FileName = $node
+        $info.Arguments = '--no-warnings "{0}" "{1}" "{2}"' -f $entry, $module, $inputs
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $info.StandardOutputEncoding = $utf8
+        $info.StandardErrorEncoding = $utf8
+        $process = [Diagnostics.Process]::Start($info)
+        $stdout = $process.StandardOutput.ReadLineAsync()
+        $stderr = $process.StandardError.ReadLineAsync()
+        $pump = {
+            while ($null -ne $stdout -and $stdout.IsCompleted) {
+                $line = $stdout.GetAwaiter().GetResult()
+                $stdout = $null
+                if ($null -ne $line) {
+                    [Console]::WriteLine($line)
+                    $stdout = $process.StandardOutput.ReadLineAsync()
+                }
+            }
+            while ($null -ne $stderr -and $stderr.IsCompleted) {
+                $line = $stderr.GetAwaiter().GetResult()
+                $stderr = $null
+                if ($null -ne $line) {
+                    [Console]::Error.WriteLine($line)
+                    $stderr = $process.StandardError.ReadLineAsync()
+                }
+            }
+        }
+        try {
+            while (!$process.HasExited -or $null -ne $stdout -or $null -ne $stderr) {
+                . $pump
+                Start-Sleep -Milliseconds 25
+            }
+            return $process.ExitCode
+        } finally {
+            if (!$process.HasExited) {
+                [IO.File]::WriteAllText($cancelFile, 'SIGINT', $utf8)
+                while (!$process.WaitForExit(25)) { . $pump }
+            }
+            . $pump
+            $process.Dispose()
+        }
     }
 
     function Save-Asset($asset, $output, $name, $overrideUrl) {
@@ -98,57 +137,6 @@
         return $found[0].FullName
     }
 
-    # Upgrades and rollbacks replace the app directory, so resolve the entry on every call.
-    # Releases before the rename only ship vk.mjs.
-    function Get-HifabuCli {
-        $current = Join-Path $app 'packages/cli/src/hifabu.mjs'
-        $legacy = Join-Path $app 'packages/cli/src/vk.mjs'
-        if (!(Test-Path -LiteralPath $current) -and (Test-Path -LiteralPath $legacy)) { return $legacy }
-        return $current
-    }
-
-    function Invoke-Hifabu {
-        # Windows PowerShell turns redirected stderr into ErrorRecords for native commands.
-        $ErrorActionPreference = 'Continue'
-        $result = & $node --no-warnings (Get-HifabuCli) @args 2> $cliErrors
-        if ($LASTEXITCODE -ne 0) {
-            $detail = @($result) + @(Get-Content -LiteralPath $cliErrors -ErrorAction SilentlyContinue)
-            throw "hifabu $($args -join ' ') 失败（退出码 $LASTEXITCODE）：$($detail -join ' ')"
-        }
-        return ($result -join "`n")
-    }
-
-    function Swap-Path($path, $source, $backup) {
-        if (Test-Path -LiteralPath $path) { Move-Item -LiteralPath $path -Destination $backup }
-        $swaps.Add(@{ Path = $path; Backup = $backup })
-        if ($source) { Move-Item -LiteralPath $source -Destination $path }
-    }
-
-    function Test-PortFree($port) {
-        $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $port)
-        $listener.ExclusiveAddressUse = $true
-        try { $listener.Start(); return $true }
-        catch [Net.Sockets.SocketException] { return $false }
-        finally { $listener.Stop() }
-    }
-
-    function Wait-Today($address) {
-        $until = [DateTime]::UtcNow.AddSeconds(30)
-        do {
-            try {
-                $request = [Net.HttpWebRequest][Net.WebRequest]::Create("$address/today")
-                $request.Proxy = $null
-                $request.AllowAutoRedirect = $false
-                $request.Timeout = 1500
-                $response = $request.GetResponse()
-                try { if ([int]$response.StatusCode -eq 200) { return } }
-                finally { $response.Dispose() }
-            } catch [Net.WebException] {}
-            Start-Sleep -Milliseconds 500
-        } while ([DateTime]::UtcNow -lt $until)
-        throw "$address/today 没有返回 HTTP 200"
-    }
-
     try {
         if ($env:OS -ne 'Windows_NT' -or
             "$env:PROCESSOR_ARCHITECTURE $env:PROCESSOR_ARCHITEW6432" -notmatch '\bAMD64\b' -or
@@ -187,54 +175,10 @@
         if (!$prefix -or $prefix -eq [IO.Path]::GetPathRoot($prefix).TrimEnd('\', '/')) {
             throw '安装目录不能是磁盘根目录'
         }
-        Set-InstallEnv 'HIFABU_PREFIX' $prefix
         Set-InstallEnv 'HIFABU_HOME' ([IO.Path]::GetFullPath($userHome))
         $bin = Join-Path $prefix 'bin'
-        $app = Join-Path $prefix 'app'
-        $previous = Join-Path $prefix 'app.prev'
-        $nodeDir = Join-Path $prefix 'node'
-        $node = Join-Path $nodeDir 'node.exe'
-        $data = $defaults.current
-        foreach ($directory in $defaults.legacy.config, $defaults.legacy.state) {
-            $candidate = Join-Path $env:HIFABU_HOME $directory
-            if (!(Test-Path -LiteralPath $candidate)) { continue }
-            if (!(Test-Path -LiteralPath $candidate -PathType Container)) { throw "无法读取数据目录 $candidate" }
-            try { $occupied = [bool](Get-ChildItem -LiteralPath $candidate -Force | Select-Object -First 1) }
-            catch [System.UnauthorizedAccessException] { $occupied = $true }
-            if ($occupied) {
-                $data = $defaults.legacy
-                break
-            }
-        }
-        $state = Join-Path $env:HIFABU_HOME $data.state
-        $metaFile = Join-Path $env:HIFABU_HOME $data.serviceMeta
-        $logFile = Join-Path $env:HIFABU_HOME $data.log
-        $buildFile = Join-Path $app $defaults.build
-        if (!(Test-Path -LiteralPath $buildFile)) { $buildFile = Join-Path $app $defaults.legacyBuild }
-        $stageName = [Guid]::NewGuid().ToString('N')
-        $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $prefix))
-        $hasher = [Security.Cryptography.SHA256]::Create()
-        try { $lockName = [BitConverter]::ToString($hasher.ComputeHash($utf8.GetBytes($prefix.ToUpperInvariant()))) }
-        finally { $hasher.Dispose() }
-        $lock = [Threading.Mutex]::new($false, "Local\HifabuInstall-$lockName")
-        try { $lockAcquired = $lock.WaitOne(0) }
-        catch [Threading.AbandonedMutexException] { $lockAcquired = $true }
-        if (!$lockAcquired) { throw "另一个安装器正在使用 $prefix，请等它结束" }
-        $stage = "$prefix.install-$stageName"
+        $stage = Join-Path ([IO.Path]::GetTempPath()) ("hifabu-install-" + [Guid]::NewGuid().ToString('N'))
         $null = New-Item -ItemType Directory -Path $stage
-        $cliErrors = Join-Path $stage 'cli-stderr.txt'
-        if (Test-Path -LiteralPath $buildFile) {
-            $oldBuild = Get-Content -LiteralPath $buildFile -Raw -Encoding UTF8 | ConvertFrom-Json
-        }
-        if (Test-Path -LiteralPath $metaFile) {
-            $oldService = Get-Content -LiteralPath $metaFile -Raw -Encoding UTF8 | ConvertFrom-Json
-            if (!(Test-Path -LiteralPath (Get-HifabuCli)) -or !(Test-Path -LiteralPath $node)) {
-                throw "数据目录已登记后台服务，但 $prefix 中找不到原程序"
-            }
-            if (!$env:HIFABU_SERVICE_LABEL) { Set-InstallEnv 'HIFABU_SERVICE_LABEL' $oldService.label }
-            if (!$env:HIFABU_SERVICE_MANAGER) { Set-InstallEnv 'HIFABU_SERVICE_MANAGER' $oldService.manager }
-            if (![Environment]::GetEnvironmentVariables('Process').Contains('HIFABU_OFFLINE') -and $oldService.offline) { Set-InstallEnv 'HIFABU_OFFLINE' '1' }
-        }
 
         $step = '读取锁定清单'
         $remedy = '请重新下载正式版安装脚本，仍失败请联系发布方'
@@ -248,12 +192,6 @@
             ($env:HIFABU_APP_COMMIT -and $env:HIFABU_APP_COMMIT -cne $manifest.commit)) {
             throw '程序覆盖设置与锁定清单不符'
         }
-        $wantPort = if ($env:HIFABU_PORT) { $env:HIFABU_PORT } elseif ($oldService) { $oldService.port } else { 8787 }
-        if ("$wantPort" -notmatch '^[0-9]{1,5}$' -or [int]$wantPort -lt 1 -or [int]$wantPort -gt 65535) {
-            throw 'HIFABU_PORT 必须是 1 到 65535 的整数'
-        }
-        $wantPort = [int]$wantPort
-
         $step = '下载与校验 Node'
         $remedy = '请检查网络、磁盘空间，再运行安装命令'
         $nodeArchive = Join-Path $stage "node-$($manifest.node.version)-win-x64.zip"
@@ -308,31 +246,11 @@
             [IO.File]::WriteAllText((Join-Path $appStage $name), $buildText, $utf8)
         }
 
-        if ($oldService) {
-            $step = '停止旧服务'
-            $remedy = '请用 hifabu service status 检查旧服务后重试'
-            Say '正在停止旧服务'
-            $wasRunning = (Invoke-Hifabu service status | ConvertFrom-Json).running
-            $oldStopped = $true
-            $stopped = Invoke-Hifabu service stop | ConvertFrom-Json
-            if ($stopped.running -or $stopped.reachable) { throw '旧服务仍在运行' }
-        }
-
-        $step = '安装程序文件'
-        $remedy = '请关闭占用安装目录的应用并检查写权限，再运行安装命令'
-        Say '正在安装程序文件'
-        $prefixCreated = !(Test-Path -LiteralPath $prefix)
-        $binCreated = !(Test-Path -LiteralPath $bin)
-        $null = [IO.Directory]::CreateDirectory($bin)
-        # The automatic updater may still be using the installed node.exe.
-        if (!(Test-Path -LiteralPath $node) -or
-            (Get-AssetHash $node) -ne (Get-AssetHash $nodeExe)) {
-            Swap-Path $nodeDir (Split-Path -Parent $nodeExe) (Join-Path $stage 'old-node')
-        }
-        Swap-Path $previous $null (Join-Path $stage 'older-app')
-        Swap-Path $app $appStage (Join-Path $stage 'old-app')
+        $step = '安装程序文件与后台服务'
+        $remedy = '请检查安装与服务日志后重新运行'
+        $binInputs = @{}
         foreach ($name in $componentFiles.Keys) {
-            Swap-Path (Join-Path $bin "$name.exe") $componentFiles[$name] (Join-Path $stage "old-$name.exe")
+            $binInputs["bin/$name.exe"] = $componentFiles[$name]
         }
         # An older updater rolls back without rewriting this file, and older apps only ship vk.mjs.
         # cmd.exe resumes a batch file by byte offset. "hifabu update" may still be running the
@@ -359,52 +277,49 @@ exit /b %ERRORLEVEL%
         foreach ($name in @('hifabu', 'vk')) {
             $wrapper = Join-Path $stage "$name.cmd"
             [IO.File]::WriteAllText($wrapper, $launcher, [Text.Encoding]::ASCII)
-            Swap-Path (Join-Path $bin "$name.cmd") $wrapper (Join-Path $stage "old-$name.cmd")
+            $binInputs["bin/$name.cmd"] = $wrapper
         }
-        $env:Path = "$bin;$env:Path"
-
-        $step = '初始化'
-        $remedy = '请检查数据目录的磁盘空间和写权限，然后重试'
-        Say '正在初始化数据库（hifabu init）'
-        $null = Invoke-Hifabu init --human
-
-        $step = '选择端口'
-        $remedy = '请用 HIFABU_PORT 指定空闲端口后重试'
-        $port = $wantPort
-        while ($port -le [Math]::Min($wantPort + 30, 65535) -and !(Test-PortFree $port)) { $port++ }
-        if ($port -gt [Math]::Min($wantPort + 30, 65535)) { throw "端口 $wantPort 附近没有空闲端口" }
-        if ($port -ne $wantPort) { Say "端口 $wantPort 被占用，改用 $port" }
-        $address = "http://127.0.0.1:$port"
-
-        $step = '注册后台服务'
-        $remedy = "请查看 $logFile 和 Windows 任务计划程序后重试"
-        $label = if ($env:HIFABU_SERVICE_LABEL) { $env:HIFABU_SERVICE_LABEL } else { 'com.hifabu.daemon' }
-        Say "正在注册并启动后台服务 $label（端口 $port），用于运行控制台、处理排期和采集发布数据"
-        Say "服务日志 $logFile"
-        $null = [IO.Directory]::CreateDirectory($state)
-        $installMarker = Join-Path $state 'install.in-progress'
-        [IO.File]::WriteAllText($installMarker, [string]$PID, $utf8)
-        $serviceTouched = $true
-        $installArgs = @('service', 'install', '--port', "$port", '--human')
-        if ($env:HIFABU_OFFLINE -eq '1') { $installArgs += '--offline' }
-        Say (Invoke-Hifabu @installArgs)
-        $step = '等待控制台'
-        Say '正在等待控制台（最多 30 秒）'
-        Wait-Today $address
-
+        # The helper's executable must stay put while it replaces private Node.
+        $helperNode = Join-Path $stage 'helper-node.exe'
+        [IO.File]::Copy($nodeExe, $helperNode)
+        $resultFile = Join-Path $stage 'install-result.json'
+        $configFile = Join-Path $stage 'installer-input.json'
+        $cancelFile = Join-Path $stage 'install-cancelled'
+        $inputData = @{ shellPid = $PID; app = $appStage; node = (Split-Path -Parent $nodeExe)
+                        result = $resultFile; bin = $binInputs; cancelFile = $cancelFile }
+        [IO.File]::WriteAllText($configFile, ($inputData | ConvertTo-Json -Depth 4), $utf8)
+        $helper = Join-Path $stage 'install.mjs'
+        $helperCode = @'
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+const [module, inputs] = process.argv.slice(2);
+try {
+  const { installPrepared } = await import(pathToFileURL(module));
+  await installPrepared(JSON.parse(readFileSync(inputs, "utf8")));
+} catch (error) {
+  console.error("原因：" + error.message);
+  process.exitCode = 1;
+}
+'@
+        [IO.File]::WriteAllText($helper, $helperCode, $utf8)
+        $helperExit = Invoke-InstallHelper $helperNode $helper (Join-Path $appStage 'packages/cli/src/service.mjs') $configFile $cancelFile
+        if ($helperExit -ne 0) { throw '安装程序或后台服务失败，见上方原因' }
+        $resultData = Get-Content -LiteralPath $resultFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $env:Path = "$(Join-Path $resultData.prefix 'bin');$env:Path"
+        $address = "http://127.0.0.1:$($resultData.port)"
         if ($env:HIFABU_NO_OPEN -ne '1' -and $env:HIFABU_UPDATE -ne '1') {
             $step = '打开控制台允许页'
             $remedy = '请检查 Windows 的默认浏览器设置后重试'
             Say '正在打开控制台允许页'
+            Set-InstallEnv 'HIFABU_CHANGE_ID' $null
+            Set-InstallEnv 'HIFABU_INSTALL_HANDOFF' $null
+            Set-InstallEnv 'HIFABU_INSTALL_UPDATE_PID' $null
             Start-Process $address
         }
-        if ($env:HIFABU_UPDATE -eq '1' -and (Test-Path -LiteralPath (Join-Path $stage 'old-app'))) {
-            Move-Item -LiteralPath (Join-Path $stage 'old-app') -Destination $previous
-        }
-        if ($oldBuild) {
-            if ($oldBuild.commit -eq $manifest.commit) {
+        if ($resultData.old.fromInstall) {
+            if ($resultData.old.commit -eq $manifest.commit) {
                 Say "已重新安装 $($manifest.version)（数据、配置、凭证和登录保留）"
-            } else { Say "已升级 $($oldBuild.version) → $($manifest.version)（数据、配置、凭证和登录保留）" }
+            } else { Say "已升级 $($resultData.old.version) → $($manifest.version)（数据、配置、凭证和登录保留）" }
         } else { Say "已安装 $($manifest.version)" }
         Say '新开的终端里可以直接用 hifabu；日常管理：hifabu service status | restart | stop | uninstall'
         [Console]::WriteLine("装好了，控制台地址 $address，终端可以关了")
@@ -412,64 +327,15 @@ exit /b %ERRORLEVEL%
     } catch {
         $reason = $_.Exception.Message
         [Console]::Error.WriteLine("安装失败 [install_failed]：$step`n原因：$reason`n怎么办：$remedy")
-        try {
-            if ($serviceTouched) { $null = Invoke-Hifabu service uninstall --service-only }
-            for ($i = $swaps.Count - 1; $i -ge 0; $i--) {
-                $entry = $swaps[$i]
-                if (Test-Path -LiteralPath $entry.Path) { Remove-Item -LiteralPath $entry.Path -Force -Recurse }
-                if (Test-Path -LiteralPath $entry.Backup) {
-                    Move-Item -LiteralPath $entry.Backup -Destination $entry.Path
-                }
-            }
-            if ($oldStopped) {
-                if ($serviceTouched) {
-                    Set-InstallEnv 'HIFABU_SERVICE_LABEL' $oldService.label
-                    Set-InstallEnv 'HIFABU_SERVICE_MANAGER' $oldService.manager
-                    Set-InstallEnv 'HIFABU_OFFLINE' $(if ($oldService.offline) { '1' } else { $null })
-                    $null = Invoke-Hifabu service install --port "$($oldService.port)"
-                }
-                if ($wasRunning -and !$serviceTouched) { $null = Invoke-Hifabu service start }
-                if (!$wasRunning -and $serviceTouched) { $null = Invoke-Hifabu service stop }
-                Say '已恢复升级前的后台服务'
-            }
-            if ($binCreated) { [IO.Directory]::Delete($bin) }
-            if ($prefixCreated) { [IO.Directory]::Delete($prefix) }
-        } catch {
-            $keepBackup = $true
-            [Console]::Error.WriteLine("未能恢复升级前的后台服务：$($_.Exception.Message)；备份保留在 $stage")
-        }
-        if ($oldBuild -and $env:HIFABU_UPDATE -ne '1' -and !$keepBackup) {
-            $step = '记录升级失败'
-            Set-InstallEnv 'HIFABU_INSTALL_FAILURE_REASON' $reason
-            $eventCode = @'
-const {pathToFileURL} = require("node:url");
-import(pathToFileURL(process.argv[2])).then(({emit}) => {
-  const reason = process.env.HIFABU_INSTALL_FAILURE_REASON;
-  emit({type: "update.failed", severity: "warn", payload: {error_code: "install_update_failed", reason, message: "Install upgrade failed: " + reason}});
-});
-'@
-            try {
-                $eventScript = Join-Path $stage 'emit-failure.cjs'
-                [IO.File]::WriteAllText($eventScript, $eventCode, $utf8)
-                & $node --no-warnings $eventScript (Join-Path $app 'packages/core/src/index.mjs')
-                if ($LASTEXITCODE -ne 0) { throw "Node 退出码 $LASTEXITCODE" }
-            } catch { [Console]::Error.WriteLine("写入升级失败事件失败：$($_.Exception.Message)") }
-        }
     } finally {
         foreach ($name in $savedEnv.Keys) {
             [Environment]::SetEnvironmentVariable($name, $savedEnv[$name], 'Process')
         }
         if (!$success) { $env:Path = $oldPath }
-        if ($stage -and !$keepBackup) {
+        if ($stage) {
             try { Remove-Item -LiteralPath $stage -Recurse -Force }
-            catch { Write-Warning "请手动清理安装暂存目录 $stage：$($_.Exception.Message)" }
+            catch { Write-Warning "请手动清理安装下载目录 $stage：$($_.Exception.Message)" }
         }
-        if ($installMarker) {
-            try { [IO.File]::Delete($installMarker) }
-            catch { Write-Warning "请手动清理安装标记：$($_.Exception.Message)" }
-        }
-        if ($lockAcquired) { $lock.ReleaseMutex() }
-        if ($lock) { $lock.Dispose() }
         [Console]::OutputEncoding = $oldEncoding
         [Net.ServicePointManager]::SecurityProtocol = $oldTls
     }

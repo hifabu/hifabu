@@ -1,10 +1,12 @@
 // Resolve publisher paths before reading business config or opening SQLite.
-import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { atomicWriteSync } from "./atomic-file.mjs";
 import { readEnv } from "./env.mjs";
 
 export const APP_ROOT = fileURLToPath(new URL("../../..", import.meta.url));
@@ -82,6 +84,23 @@ export const migrationDirectory = (root) => join(resolve(root), ".local", "state
 const migrationError = (code, message, cause) => Object.assign(new Error(message, { cause }), { code });
 const recordError = (cause) => migrationError("migration_record_unreadable", "迁移记录读不出来", cause);
 const migrationId = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
+const changeVariable = "HIFABU_CHANGE_ID";
+const changeRecord = (directory) => join(directory, "owner.json");
+const changeLost = () => migrationError("install_lock_lost", "安装或服务变更的持锁进程已退出，已停止改动");
+
+export function withoutHomeChange(env = process.env) {
+  const clean = { ...env };
+  delete clean[changeVariable];
+  delete clean.HIFABU_INSTALL_HANDOFF;
+  delete clean.HIFABU_INSTALL_UPDATE_PID;
+  return clean;
+}
+
+export const homeChangeId = (env = process.env) => env[changeVariable];
+
+export function homeChangeEnv(change, env = process.env) {
+  return { ...env, [changeVariable]: change.id };
+}
 
 function readRecord(file, isJournal) {
   try {
@@ -156,22 +175,94 @@ function sqliteLock(directory, filename, mode, { create = true, use = false } = 
 }
 
 /** Change and use locks are distinct. The change lock always comes first. */
-export function tryMigrationLock(directory, { create = true } = {}) {
+export function tryMigrationLock(directory, { create = true, probe = false } = {}) {
   if (create) prepareLockDirectory(directory);
   const key = lockKey(directory);
   if (migrationLocks.has(key)) return null;
   const db = sqliteLock(directory, "migration.lock", "IMMEDIATE", { create });
   if (!db) return db;
+  const id = randomUUID();
+  try {
+    if (!probe) atomicWriteSync(changeRecord(directory), JSON.stringify({ id, pid: process.pid }));
+  } catch (err) {
+    db.close();
+    throw err;
+  }
   const lock = {
+    id,
     directory,
     release() {
       if (migrationLocks.get(key) !== lock) return;
-      db.close();
-      migrationLocks.delete(key);
+      try {
+        if (!probe) rmSync(changeRecord(directory), { force: true });
+      } finally {
+        db.close();
+        migrationLocks.delete(key);
+      }
     },
   };
   migrationLocks.set(key, lock);
   return lock;
+}
+
+export function assertHomeChange(env = process.env) {
+  const directory = migrationDirectory(homeRoot(env));
+  const id = homeChangeId(env);
+  if (!id || !migrationId.test(id)) throw changeLost();
+  const own = migrationLocks.get(lockKey(directory));
+  if (own) {
+    if (own.id !== id) throw changeLost();
+    return own;
+  }
+  const checkOwner = () => {
+    try {
+      const owner = JSON.parse(readFileSync(changeRecord(directory), "utf8"));
+      if (owner.id !== id || !Number.isSafeInteger(owner.pid) || owner.pid <= 0) throw changeLost();
+      process.kill(owner.pid, 0);
+    } catch {
+      throw changeLost();
+    }
+  };
+  checkOwner();
+  const available = tryMigrationLock(directory, { create: false, probe: true });
+  available?.release();
+  if (available !== null) throw changeLost();
+  checkOwner();
+  return { id, directory };
+}
+
+export async function acquireHomeChange(env = process.env, { log = (line) => process.stderr.write(line + "\n"), check = () => {} } = {}) {
+  if (homeChangeId(env)) return { change: assertHomeChange(env), inherited: true, release() {} };
+  const directory = migrationDirectory(homeRoot(env));
+  let change = tryMigrationLock(directory);
+  if (!change) {
+    log("正在整理数据目录或变更安装，稍等");
+    do {
+      await wait(retryMs);
+      check();
+      change = tryMigrationLock(directory);
+    } while (!change);
+  }
+  try {
+    check();
+    const state = migrationState(directory);
+    if (state.journal) {
+      const result = await recover(state, change);
+      if (result?.reason && result.status !== "rolled_back") throw migrationError("migration_recovery_pending", result.reason);
+      if (migrationState(directory).journal) throw migrationError("migration_recovery_pending", defaultRecovery().reason);
+    }
+    return { change, inherited: false, release: change.release };
+  } catch (err) {
+    change.release();
+    throw err;
+  }
+}
+
+export function changeNeedsHomeUse(env = process.env) {
+  const root = resolve(homeRoot(env));
+  const { journal, marker } = migrationState(migrationDirectory(root));
+  const { legacy } = homePathLayouts(root);
+  return Boolean(journal || (!marker && (hasLegacyData(legacy) || isDirectory(legacy.program))));
 }
 
 export function ownsMigrationLock(lock) {
@@ -225,7 +316,7 @@ function needsRecovery({ marker, journal, directory }) {
   if (journal.steps.restoreSettings === "done" || !journal.steps.quiesce) return false;
   if (journal.steps.copy) return true;
   // A live runner is still quiescing. Never wait for the change lock here.
-  const probe = tryMigrationLock(directory, { create: false });
+  const probe = tryMigrationLock(directory, { create: false, probe: true });
   probe?.release();
   return probe !== null;
 }
@@ -246,6 +337,10 @@ function keepShared(key, entry) {
 function* takeHomeUse(env, { program = false } = {}) {
   const root = resolve(homeRoot(env));
   const directory = migrationDirectory(root);
+  if (homeChangeId(env)) {
+    assertHomeChange(env);
+    return { waited: false, marker: migrationState(directory).marker, release() {} };
+  }
   let waited = false;
   let announced = false;
   const unlocked = () => ({ waited, marker: null, release() {} });

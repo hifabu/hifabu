@@ -17,7 +17,7 @@ import { constants as osConstants } from "node:os";
 import { setTimeout as wait } from "node:timers/promises";
 import { paths, migrate, getMeta, isInitialised, emit, retireBilibiliCaptionFollowups, cancelQueuedXiaohongshuCollections } from "../../core/src/index.mjs";
 import { COMMANDS, findCommand, parseArgs } from "../../core/src/commands.mjs";
-import { acquireHomeUse, APP_ROOT, homePaths } from "../../core/src/home-paths.mjs";
+import { acquireHomeUse, APP_ROOT, homePaths, withoutHomeChange } from "../../core/src/home-paths.mjs";
 import { loadAdapters, buildHandlers, checkAccount, notifyLogin } from "../../core/src/adapters.mjs";
 import { createCoreHandlers, isLocalRelay, qrLoginCapability } from "../../core/src/handlers.mjs";
 import { createPublisherInbox } from "../../core/src/publisher-inbox.mjs";
@@ -1183,7 +1183,7 @@ function daemonHandlers(adapters, log, { cloud, machineRelay, uploadQueue, inbox
 function openBrowser(url) {
   try {
     const cmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "explorer.exe" : "xdg-open";
-    spawn(cmd, [url], { detached: true, windowsHide: true, stdio: "ignore" }).on("error", () => {}).unref();
+    spawn(cmd, [url], { detached: true, windowsHide: true, stdio: "ignore", env: withoutHomeChange() }).on("error", () => {}).unref();
   } catch {
     /* 没有图形界面也能用：URL 在输出里 */
   }
@@ -1382,6 +1382,7 @@ async function cmdService() {
       if (data.purged.length) console.log(`已删除数据：\n  ${data.purged.join("\n  ")}`);
       else if (data.kept_data.length) console.log(`数据已保留：\n  ${data.kept_data.join("\n  ")}\n（要连数据一起删：hifabu service uninstall --purge）`);
       if (data.warning) console.log(data.warning.message);
+      if (data.kept_locks) console.log(`已保留不含用户数据的锁文件和目录：\n  ${data.kept_locks.join("\n  ")}`);
     } else out(data);
     return data;
   } else throw new Error("用法：hifabu service status | start | stop | restart | uninstall [--purge]");
@@ -3138,10 +3139,19 @@ function usage() {
 
 const cmd = pos[0];
 let use;
+const serviceChange = cmd === "service" && ["install", "uninstall", "start", "stop", "restart"].includes(pos[1]);
+const updateChange = cmd === "update" && !has("--auto") && !has("--check");
 
 try {
+  if (cmd === "serve" || updateChange) {
+    const clean = withoutHomeChange();
+    for (const name of Object.keys(process.env)) if (!Object.hasOwn(clean, name)) delete process.env[name];
+  }
   if (cmd === "serve" && Object.hasOwn(flags, "--self-check")) {
     await cmdSelfCheck();
+  } else if (serviceChange || updateChange) {
+    // These entry points may have to stop a service that is sharing the use lock.
+    await dispatch();
   } else {
     use = await acquireHomeUse(process.env, { program: true });
     if (!(use.waited && use.marker && await runMigratedCli(use.marker))) await dispatch();
@@ -3156,7 +3166,7 @@ try {
 
 async function dispatch() {
   // Read this before starting any channel, from the same layout as the command.
-  process.env.HIFABU_FEISHU_PROFILE = readEnv("HIFABU_FEISHU_PROFILE") ?? feishuProfileName();
+  if (!serviceChange && !updateChange) process.env.HIFABU_FEISHU_PROFILE = readEnv("HIFABU_FEISHU_PROFILE") ?? feishuProfileName();
   if (!cmd || has("--help") || has("-h")) usage();
   else if (has("--version") || has("-v")) console.log(updates.displayVersion(updates.buildInfo()));
   else if (cmd === "init") cmdInit();

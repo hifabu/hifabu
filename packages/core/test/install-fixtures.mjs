@@ -58,11 +58,11 @@ export function useLegacyEntry(app) {
   renameSync(join(source, "hifabu.mjs"), join(source, "vk.mjs"));
   const alias = join(source, "vk-alias.mjs");
   writeFileSync(alias, readFileSync(alias, "utf8").replace("./hifabu.mjs", "./vk.mjs"));
-  writeFileSync(join(source, "entry.mjs"), `import { dirname } from "node:path";
+  writeFileSync(join(source, "entry.mjs"), `import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 const CLI = fileURLToPath(new URL("./vk.mjs", import.meta.url));
 export const APP_ROOT = dirname(dirname(dirname(dirname(CLI))));
-export const cliEntry = () => CLI;
+export const cliEntry = (appRoot = APP_ROOT) => join(appRoot, "packages", "cli", "src", "vk.mjs");
 `);
 }
 

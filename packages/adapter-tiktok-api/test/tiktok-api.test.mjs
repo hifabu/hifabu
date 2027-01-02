@@ -29,6 +29,7 @@ const { startMock } = await import("./mock-tiktok.mjs");
 const { injectStatusFault, statusFaults } = await import("../../core/test/submission-status-faults.mjs");
 const adapterModule = await import("../src/index.mjs");
 const { credentialPath, writeTokens, clearTokens } = await import("../src/settings.mjs");
+const { ensureAccessToken } = await import("../src/auth.mjs");
 const { updateConfig } = await import("../../core/src/config.mjs");
 
 core.migrate();
@@ -500,16 +501,156 @@ for (const platformCode of ["access_token_invalid", "spam_risk_too_many_posts"])
       assert.ok(restricted.paused_until > Date.now());
       assert.equal(events(id, "publish.needs_human")[0]?.payload.platform_error, platformCode);
     }
-    assert.equal(calls(statusPath).length, 1);
+    assert.equal(calls(statusPath).length, platformCode === "access_token_invalid" ? 2 : 1);
 
     mock.state.statusResponseFault = null;
     await drain();
     assert.equal(row(id).state, "published");
-    assert.equal(calls(statusPath).length, 2);
+    assert.equal(calls(statusPath).length, platformCode === "access_token_invalid" ? 3 : 2);
     assert.equal(calls("/v2/post/publish/video/init/").length, 1);
     assert.equal(mock.state.uploads.length, 1);
   });
 }
+
+// ------------------------------------------------------------------ ACC-tiktok-cloud-14：发布途中访问令牌到期
+
+const STATUS_PATH = "/v2/post/publish/status/fetch/";
+const refreshes = () => calls("/v2/oauth/token/").filter((r) => new URLSearchParams(r.body).get("grant_type") === "refresh_token");
+
+/** status/fetch：带 rejected(bearer) 认定失效的令牌回 access_token_invalid，否则按已发布回。 */
+function rejectTokens(t, rejected) {
+  mock.state.statusResponseFault = (res) => {
+    const bad = rejected(res.req.headers.authorization.replace("Bearer ", ""));
+    res.writeHead(bad ? 401 : 200, { "Content-Type": "application/json" }).end(JSON.stringify(bad
+      ? { error: { code: "access_token_invalid", message: "token invalid" } }
+      : { data: { status: "PUBLISH_COMPLETE", publicaly_available_post_id: [mock.state.postId] }, error: { code: "ok" } }));
+  };
+  t.after(() => { mock.state.statusResponseFault = null; });
+}
+
+/** 授权一个账号、排好一条稿，记下发布开头会取到的令牌。 */
+async function pendingPublish() {
+  reset();
+  const account = await connectedAccount();
+  const first = mock.state.accessToken;
+  const id = plan(account, { edit: { privacy: "SELF_ONLY" } });
+  mock.state.requests.length = 0;
+  const ref = store.getAccount(account.accountId).credential_ref;
+  return { account, id, first, ref };
+}
+
+const assertSettled = (id, account) => {
+  assert.equal(row(id).state, "published");
+  assert.equal(store.getAccount(account.accountId).state, "ok");
+  assert.equal(events(id, "account.expired").length, 0);
+  assert.equal(calls("/v2/post/publish/video/init/").length, 1);
+  assert.equal(mock.state.uploads.length, 1);
+};
+
+test("ACC-tiktok-cloud-14 上传途中令牌到期：查询前续期，稿件按查询结果结束", async (t) => {
+  const { account, id, first } = await pendingPublish();
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  // 访问令牌 2 小时有效，上传期间把时钟拨过去。
+  const file = credentialPath(store.getAccount(account.accountId).credential_ref);
+  const record = JSON.parse(readFileSync(file, "utf8"));
+  writeFileSync(file, JSON.stringify({ ...record, expires_at: Date.now() + 2 * 3600e3 }));
+  let uploaded = false;
+  mock.state.beforeResponse = (path) => {
+    if (!path.startsWith("/upload/")) return;
+    uploaded = true;
+    t.mock.timers.tick(2 * 3600e3 + 60e3);
+  };
+  t.after(() => { delete mock.state.beforeResponse; });
+  rejectTokens(t, (token) => uploaded && token === first);
+
+  // 心跳走真定时器，这里跳过的两小时里续不了租约，直接给足。
+  const lease = 24 * 3600e3;
+  await createRunner({ handlers: buildHandlers(adapters, { log: () => {} }), log: () => {}, leaseMs: lease, uploadLeaseMs: lease }).tick();
+  assert.equal(uploaded, true);
+  assertSettled(id, account);
+  assert.equal(refreshes().length, 1);
+  assert.equal(calls(STATUS_PATH).length, 1);
+});
+
+test("ACC-tiktok-cloud-14 查询报 access_token_invalid、令牌没换过：续期一次后重查一次", async (t) => {
+  const { account, id, first } = await pendingPublish();
+  rejectTokens(t, (token) => token === first);
+  await drain();
+  assertSettled(id, account);
+  assert.equal(refreshes().length, 1);
+  assert.equal(calls(STATUS_PATH).length, 2);
+});
+
+test("ACC-tiktok-cloud-14 查询报 access_token_invalid、令牌已被别处换过：直接用新的，不续期", async (t) => {
+  const { account, id, first, ref } = await pendingPublish();
+  rejectTokens(t, (token) => {
+    if (token !== first) return false;
+    const record = JSON.parse(readFileSync(credentialPath(ref), "utf8"));
+    writeFileSync(credentialPath(ref), JSON.stringify({ ...record, access_token: "at_elsewhere" }));
+    return true;
+  });
+  await drain();
+  assertSettled(id, account);
+  assert.equal(refreshes().length, 0);
+  assert.equal(calls(STATUS_PATH).length, 2);
+});
+
+test("ACC-tiktok-cloud-14 同一个失效令牌并发续期，refresh token 只用一次", async () => {
+  reset();
+  const { accountId } = await connectedAccount();
+  const ref = store.getAccount(accountId).credential_ref;
+  const first = mock.state.accessToken;
+  mock.state.requests.length = 0;
+  const results = await Promise.all([1, 2].map(() => ensureAccessToken(ref, { rejected: first })));
+  assert.equal(refreshes().length, 1);
+  assert.equal(results[0].token, results[1].token);
+  assert.notEqual(results[0].token, first);
+});
+
+test("ACC-tiktok-cloud-14 续期暂时失败：稿件结果不明，账号不标过期，回读只查一次", async (t) => {
+  const { account, id } = await pendingPublish();
+  let tokenRequests = 0;
+  const broken = createServer((req, res) => {
+    tokenRequests++;
+    res.writeHead(500).end();
+  });
+  await new Promise((r) => broken.listen(0, "127.0.0.1", r));
+  t.after(() => { process.env.TIKTOK_API_BASE = mock.base; broken.close(); broken.closeAllConnections(); });
+  rejectTokens(t, () => {
+    process.env.TIKTOK_API_BASE = `http://127.0.0.1:${broken.address().port}`;
+    return true;
+  });
+
+  await createRunner({ handlers: buildHandlers(adapters, { log: () => {} }), log: () => {} }).tick();
+  process.env.TIKTOK_API_BASE = mock.base;
+  assert.equal(tokenRequests, 1);
+  assert.equal(calls(STATUS_PATH).length, 1);
+  await drain();
+
+  assert.equal(row(id).state, "notify_pending");
+  assert.equal(row(id).error_code, "result_unconfirmed");
+  assert.equal(store.getAccount(account.accountId).state, "ok");
+  assert.equal(events(id, "account.expired").length, 0);
+  assert.equal(calls(STATUS_PATH).length, 2);
+  assert.equal(tokenRequests + refreshes().length, 1);
+  assert.equal(calls("/v2/post/publish/video/init/").length, 1);
+});
+
+test("ACC-tiktok-cloud-14 续期后重查仍 access_token_invalid：结果不明、账号过期一次，回读只查一次", async (t) => {
+  const { account, id } = await pendingPublish();
+  rejectTokens(t, () => true);
+  await createRunner({ handlers: buildHandlers(adapters, { log: () => {} }), log: () => {} }).tick();
+  assert.equal(calls(STATUS_PATH).length, 2);
+  assert.equal(store.getAccount(account.accountId).state, "expired");
+  await drain();
+
+  assert.equal(row(id).state, "notify_pending");
+  assert.equal(row(id).error_code, "result_unconfirmed");
+  assert.equal(events(id, "account.expired").length, 1);
+  assert.equal(calls(STATUS_PATH).length, 3);
+  assert.equal(refreshes().length, 1);
+  assert.equal(calls("/v2/post/publish/video/init/").length, 1);
+});
 
 test("Direct Post：人打开的开关、AI 生成标记都进请求", async () => {
   reset({ duetDisabled: false });

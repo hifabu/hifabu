@@ -10,7 +10,7 @@ import { tiktokAppRevision } from "../../core/src/store.mjs";
 
 export const CALLBACK_PATH = "/callback/tiktok/";
 const REFRESH_MARGIN_MS = 5 * 60e3;
-/** 续期令牌（365 天）快到期时提示，不是失败。 */
+/** 续期令牌（180 天）快到期时提示，不是失败。 */
 export const REFRESH_EXPIRING_MS = 7 * 24 * 3600e3;
 
 export function authorizeUrl({ clientKey, redirectUri, state, verifier }) {
@@ -167,6 +167,7 @@ const tokenUnused = (err) => err.tokenUnused === true || err.code === "quota" ||
 
 /**
  * 返回一个可用的 access_token：离过期不到 5 分钟就用 refresh_token 续期并写回（refresh_token 可能轮换）。
+ * rejected 是平台刚拒掉的 access_token：凭证里还是它就续期一次，已经换过就直接用新的。
  * 同一份凭证跨进程一次只有一个续期在跑；等到的一方先重新读凭证和应用版本，换过了就直接用。
  * 上次续期可能已经送达却没保存下来时：mode "auto" 要求重新授权，"legacy" 只再试一次。
  * 没授权过、refresh_token 过期或被拒 → AdapterError("auth")，core 据此转「需要重新登录」。
@@ -174,7 +175,7 @@ const tokenUnused = (err) => err.tokenUnused === true || err.code === "quota" ||
 export const ensureAccessToken = (credentialRef, options) =>
   withClientCredentials(() => accessToken(credentialRef, options));
 
-async function accessToken(credentialRef, { now, signal, mode = "legacy", lockTimeoutMs } = {}) {
+async function accessToken(credentialRef, { now, signal, mode = "legacy", lockTimeoutMs, rejected } = {}) {
   const usable = (record) => ({ token: record.access_token, record });
   const read = async () => {
     const record = credentialRef ? await readTokensAsync(credentialRef) : null;
@@ -183,14 +184,15 @@ async function accessToken(credentialRef, { now, signal, mode = "legacy", lockTi
     return record;
   };
   const rec = await read();
-  if (rec.expires_at - (now ?? Date.now()) > REFRESH_MARGIN_MS) return usable(rec);
+  const fresh = (record, at) => record.access_token !== rejected && record.expires_at - at > REFRESH_MARGIN_MS;
+  if (fresh(rec, now ?? Date.now())) return usable(rec);
 
   const file = credentialPath(credentialRef);
   return withCredentialLock(file, async () => {
     const latest = await read();
     const at = now ?? Date.now();
-    const renewed = latest.access_token !== rec.access_token && latest.expires_at > at;
-    if (renewed || latest.expires_at - at > REFRESH_MARGIN_MS) return usable(latest);
+    const renewed = latest.access_token !== rec.access_token && latest.access_token !== rejected && latest.expires_at > at;
+    if (renewed || fresh(latest, at)) return usable(latest);
     if (!latest.refresh_token || (latest.refresh_expires_at && latest.refresh_expires_at <= at)) throw relogin("续期令牌已过期");
 
     const revision = tiktokAppRevision();

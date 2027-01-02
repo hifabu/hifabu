@@ -1,10 +1,11 @@
 # 使用 Hifabu 必须先登录 Hifabu 账号：技术方案与验收口径
 
-- **日期**：2027-01-02（第二轮架构复核后定稿）
-- **状态**：定稿候选（已含所有者 2027-01-02「必须登录」与「退出/换号隔离」两项决定及两轮架构复核修订；本次只写文档与验收口径，不写产品代码，不改官网与隐私页）
+- **日期**：2027-01-02（第二轮架构复核及评论同步决定后定稿）
+- **状态**：定稿（所有者 2027-01-02 三项决定已全部落定，无待决事项；本次只写文档与验收口径，不写产品代码，不改官网与隐私页）
 - **已定决策（所有者 2027-01-02 定）**：
   1. 使用 Hifabu 的任何功能都必须先登录 Hifabu 账号，取代此前的「账号可选、单机免登录」；不做未登录过渡期。
   2. 退出 Hifabu 账号后，原账号的内容在这台电脑上不再可见；换另一个账号登录，看不到、用不了、也不会发出原账号的任何内容；数据可以不真的删除，原账号重新登录后恢复。
+  3. 账号名、账号组、标题、播放等作品数据登录后照常同步、不加开关；**评论文字默认不上传**，按 Hifabu 账号分别记录、默认关（升级上来也是关），用户可在发布机系统页自行打开，关闭时立即删除已上传评论。
 - **核心架构方向（第二轮架构复核定）**：旧扁平目录**原地不动**，只用机器级 `accounts.json` 登记归属；第二个账号才建独立子目录；换账号靠**重启守护进程**（不做进程内热切换）；升级时认不出归属的数据直接**原地封存**，不靠历史线索推断。
 - **已暂定且复核无异议**：官网下载页与安装脚本保持公开免登录下载；macOS / Windows 首次安装完成后仍打开 `http://127.0.0.1:<port>`，由控制台外壳展示全页登录门槛。
 - **架构约束核对**：遵守 `AGENTS.md` 三条约束（CLI 完整律、三端一致律、零后门律）与 `docs/PRD.md` §5.3（不加自设限制）。涉及 `commands.mjs`、`daemon.mjs`、`handlers.mjs`、`store.mjs` 的实现单须单列 `ACC-arch-09` 并在 PR 中回答 ADR-0005 §13 六问。
@@ -65,6 +66,7 @@
 | **验收口径** | `ACC-relogin-03`（`packages/core/src/store.mjs:4248, 4291`） | 平台重登后过点 ≤ 24 小时自动补发，> 24 小时退回待确认 | **严格沿用**（原账号重新登录后同样按 24 小时规则，见 §4） |
 | **验收口径** | `ACC-userfb-submit-05`（`ACCEPTANCE.md:1619`） | 没登录时说清原因和下一步，**用户写的文字不丢** | **兼容保留**：`user-feedback.preview` 未登录时存机器级暂存区再报 `cloud_login_required` 与草稿号（见 §1.4、§4A.5） |
 | **验收口径** | `ACC-relay-03`、`docs/deploy-relay.md:116`（`handlers.mjs:916-927`、`hifabu.mjs:1276`） | 用户用 `relay connect` 配过的自建中转 | **兼容保留**：已登录但未开通官方传片时继续走自建中转（`ACC-login-required-06`），配置随账号隔离 |
+| **验收口径** | `ACC-data-06`、`ACC-data-06a`、`ACC-data-06b`（`ACCEPTANCE.md:1123-1125`） | 默认同步三种子记录（含评论）、90 天保留、插件 `--comments` 查评论 | 条目前加 `（01-02 改：……）`：评论默认不上传、由云端按账号开关控制、关闭立删、未开时插件明确提示并清旧缓存，以 `ACC-login-required-11` 为准 |
 | **设计文档** | `docs/design/TIKTOK-CLOUD-AUTH-2027-01-02.md:98-100, 386` | 「不登录 Hifabu 账号的用户仍可自填 TikTok 应用凭证」 | 单 1 同步注明：仍可自填凭证且 TikTok 请求零访问 `hifabu.com`，但使用 Hifabu 须先登录 Hifabu 账号 |
 | **架构与产品文档** | `docs/BLUEPRINT.md:497`（D11）、`docs/PRD.md:29, 295, 339, 367`、`PRODUCT.md:14, 36` | 单机模式默认、开源用户不必有服务器 | 单 1 同步注明：单机运行（成片与平台登录留本机）仍为默认，但使用功能须先登录 Hifabu 账号 |
 | **ADR 与设计稿** | `docs/adr-0003-distributed.md:35, 87`、`docs/adr-0004-multi-user.md:38, 110`、`docs/adr-0005-saas-architecture.md:66, 82, 100, 208, 349, 380, 382, 419, 421`、`docs/design/account/BRIEF.md:12, 22, 77, 98`、`docs/design/account/proposals.html:111, 136, 273, 279`、`docs/design/download/DESIGN.md:36` | 单机隐含用户不登录、单机不需要账号 | 单 1 在 ADR-0005 补记 2027-01-02 决定；设计稿随单 3 更新 |
@@ -273,6 +275,48 @@
 
 ---
 
+## 4B. 评论文字默认不上传与同步开关设计（所有者 2027-01-02 定，`ACC-login-required-11`）
+
+### 4B.1 产品与数据边界
+
+- **照常同步、不加开关**：账号名、账号组、作品标题、播放/点赞/收藏/分享/涨粉/留存/流量来源等作品表现数据，登录后照常同步到 `hifabu.com`。
+- **评论文字默认不上传**：
+  - 发布机本机照常采集（`ACC-data-10`）并在「数据」页单条作品显示评论（`ACC-bi-05`），不受影响；
+  - 评论同步开关**按 Hifabu 账号分别记录**，默认关闭，**升级上来的已有账号同样默认关闭**；
+  - 用户可在发布机「系统」页（及等价 CLI 命令，走 `commands.mjs` 一次定义）主动打开或关闭。
+
+### 4B.2 源码改动点（云端、发布机、制作机）
+
+1. **云端唯一状态源与旧版发布机防写入（`packages/cloud/src/`）**：
+   - `stats.sql` 新增增量表 `stat_preference`（`user_id TEXT PRIMARY KEY, comments_sync INTEGER NOT NULL DEFAULT 0 CHECK (comments_sync IN (0, 1)), updated_at INTEGER NOT NULL` STRICT，不升 `user_version`，同 `stat_deletion` 模式）；缺行即 `0`（默认关）。
+   - `commands.mjs`（`CLOUD_COMMANDS`）新增 `stats.comments.set`（`POST /api/stats/comments-sync`，`roles: ["executor"]`，`permission: "machine"`，参数 `{ enabled: "boolean" }`）；`stats.push` 与 `stats.query` 响应体均附带布尔字段 `commentsSync`。
+   - **如何识别用户已明确打开**：只有发布机在用户主动操作后调用 `stats.comments.set({ enabled: true })`，云端才将该 `user_id` 的 `comments_sync` 置为 `1`。
+   - **旧版发布机继续上传时服务端不再收**：旧版发布机（`packages/core/src/stats-push.mjs:114-117`）仍会在 `stats.push` 携带 `comments` 数组。`stats-store.mjs:300-307` 在处理 `batch.comments` 前先查 `stat_preference.comments_sync`：为 `0` 时**不写入 `stat_comment`**、不推进 `stat_version`，对每条评论记录返回 `"accepted"`（防止旧版发布机反复重试或报 400）。
+   - **已有评论删除与备份保留期**：
+     - **存量清理（云端上线触发）**：新版 `openStatsStore` 建表后执行一次性幂等清理，删除所有 `comments_sync != 1` 账号在 `stat_comment` 中的既有行并推进对应用户的 `stat_version`（使制作机旧缓存失效）；
+     - **关闭开关即时删除**：调用 `stats.comments.set({ enabled: false })` 时，云端在同一事务内将 `comments_sync` 置 `0`、执行 `DELETE FROM stat_comment WHERE user_id = ?` 立即删掉该账号全部已上传评论并推进 `stat_version`；
+     - **备份中何时消失（如实说明）**：`packages/cloud/src/backup.mjs:13-20` 每日备份 `stats.db`，保留窗口为 `retentionMs = 13d + 5m`（最长 **14 天**，`pruneBackups` 自动滚动删除）。已删除的评论在线上数据库立即清除，在历史每日备份中随 14 天滚动清理自然消失。
+2. **发布机侧（`packages/core/src/`、`packages/web/public/system.html`）**：
+   - `commands.mjs` 新增本机命令 `stats.comments.sync`（或 get/set，CLI 与 HTTP 派生），系统页放开关（按账号目录 `config.json` 缓存并同步云端；未配置或升级默认 `false`）。
+   - `packages/core/src/stats-push.mjs:114-117`：仅当当前账号 `commentsSync === true` 时才生成 `comments` 候选项上传；为 `false` 时跳过，作品指标照常上传。
+   - **打开/关闭执行顺序**：先调云端 `stats.comments.set` 成功后再落本地状态，失败报错不假装成功；关闭或重新打开时清本地 `pushed_hash` 里 `comments:*` 记录（关闭防残留，再打开时自动补传本机已有评论）。
+3. **制作机插件侧（`packages/cli/src/maker-stats.mjs`、`packages/core/src/stats-feedback.mjs`）**：
+   - `stats.query`（`stats-store.mjs:339-342`）在 `commentsSync === false` 时返回 `commentsSync: false` 且 `post.comments = null`。
+   - **明确提示而非说成没有评论**：`maker-stats.mjs:76-85` 与 `stats-feedback.mjs:241-261` 在用户带 `--comments` 查询且 `commentsSync === false` 时，明确输出「评论没有同步，可在发布机系统页打开」，不得说成「没有评论」或「还没有作品数据」。
+   - **清理插件本机缓存里的旧评论**：① 任意查询收到云端 `commentsSync === false` 时，立即清理本机 `stats/` 缓存目录中含评论的缓存文件（或抹去已缓存响应中的 `comments` 字段并重写）；② 读到缺少 `commentsSync` 字段的旧格式缓存且本次带 `--comments` 时，不得直接展示旧评论，须向云端核对（离线时提示连上 Hifabu 核对评论同步状态）。
+
+### 4B.3 发版先后顺序、新旧组合与是否可独立先发版
+
+- **严格发版顺序**：① **先上线云端 + 同步更新隐私政策**（上线即默认关闭、清理存量 `stat_comment`、静默拦截旧发布机上传的评论、返回 `commentsSync: false`）；② **再发发布机与制作机插件**（两者互不强依赖）。
+- **新旧组合核对**：
+  - 新云端 + 旧发布机：旧发布机发来的 `comments` 被新云端静默忽略不入库（回 `accepted` 不报错），指标照常同步；
+  - 新云端 + 旧插件：`stat_version` 推进令旧缓存失效，重查无旧评论；插件升级后给出明确提示并清理旧评论缓存；
+  - 旧云端 + 新发布机（不推荐顺序，仍须容错）：新发布机默认不上传评论；用户点开开关时调新接口 404 明确报错，不假装成功。
+- **能否不等「必须登录」先独立发版：可以，且建议允许独立先发**。
+  - **依据**：① 作品数据与评论同步本来就只发生在已登录 Hifabu 账号的发布机和制作机之间，与「未登录门槛」「`accounts.json` 目录隔离」「换号重启」零代码耦合；② 提前独立上线可更早实现「默认不上传评论、清理服务端既有评论」的隐私收敛；③ 后续上线「必须登录」与换号隔离时，该开关天然按 Hifabu 账号隔离（云端按 `user_id`、本机按账号 `config.json`），零返工。
+
+---
+
 ## 5. 与 `ACC-tiktok-cloud-05`、自填凭证、自建中转等现有口径的关系
 
 ### 5.1 明确不变的口径与边界
@@ -304,9 +348,10 @@
     >
     > 从 `<V>` 版起，使用 Hifabu 需要登录 Hifabu 账号。更早的版本在一台电脑上使用时可以不登录，这种情况下不会向我们发送任何数据。
   - §1 补明发布机登录后上报的数据项：
-    > Once you sign in on your publishing computer, we receive its name, IP address and approximate location, your account group names and account display names, and your posts’ titles, performance data and comment text. Your videos and platform logins are not part of this.
+    > Once you sign in on your publishing computer, we receive its name, IP address and approximate location, your account group names and account display names, and your posts’ titles and performance data. Comment text is not uploaded by default; it is synced only if you turn it on in the publishing computer's System settings, and turning it off deletes synced comments immediately (backups expire within 14 days). Your videos and platform logins are not part of this.
     >
-    > 在发布机登录后，我们会收到这台电脑的名字、IP 地址和大致位置、账号组名和账号显示名，以及作品标题、表现数据和评论文字。成片和各平台登录信息不在其中。
+    > 在发布机登录后，我们会收到这台电脑的名字、IP 地址和大致位置、账号组名和账号显示名，以及作品标题和表现数据。评论文字默认不上传，只有你在发布机「系统」页主动打开后才会同步；关闭后已上传的评论会立即删除（备份中的副本最多保留 14 天）。成片和各平台登录信息不在其中。
+  - §4 同步改写原「along with comment text stripped of commenter information / 以及去掉评论者信息的评论文字」一句，写明评论文字默认不上传，仅在用户主动打开同步开关后上传（保留 90 天，关闭即删，备份最多保留 14 天）。
 - **服务条款（`site/terms/index.html`）**：保留 `off by default` 对中转服务器的说明；§3 改为：
   > Starting with version `<V>`, you need a Hifabu account to use Hifabu. Transfer through our relay server remains off until it is turned on for your account.
   >
@@ -346,7 +391,7 @@
 | **单 3** | 发布机控制台全页登录门槛、数据目录显示、封存提示与退出提示 | `ACC-login-required-07` | `packages/web/public/shell.js`、`system.html`、`today.html`、`api.js`、`docs/design/` 任务书与设计页、`packages/core/test/consistency.test.mjs`、`scripts/design-accept.mjs` | 不新增接口算退出条数；不做封存认领按钮；登录页不露原账号标题/账号名/邮箱；界面不出现命令行；保留 `consistency.test.mjs`「其余页面不写『这台电脑』」断言；先写任务书过 `design:check` | 单 2 | **与单 2、单 4 同版出厂** · 无需 `ACC-arch-09` |
 | **单 4** | 制作机插件与 CLI 统一登录拦截及本机原地登记隔离 | `ACC-login-required-08`, `14` | `packages/cli/src/maker.mjs`、`maker-feedback.mjs`、`maker-stats.mjs`、`plugins/hifabu/skills/user-feedback/SKILL.md`、`plugins/hifabu/skills/handoff/`、`packages/cli/test/maker*.test.mjs` | 放行 `cloud.*` 与 `status`；未登录草稿不自动认领；`.hifabu/project.json` 保持项目级；不搬既有 `queue/`；不改直连与中转协议 | 单 2 | **与单 2、单 3 同版出厂** · 无需 `ACC-arch-09` |
 | **单 5（后续单）** | 账号服务请求支持环境变量代理 | `ACC-login-required-09` | `packages/cloud/src/transport.mjs`（复用 `packages/adapter-tiktok-api/src/proxy.mjs`）、对应单测 | 回环地址直连不走代理；不改 `ADR-0008` 平台发布代理路由 | **触发条件**：需支持仅靠 `HTTPS_PROXY`/`HTTP_PROXY` 上网且无系统透明代理的用户登录，或收到代理环境登录失败反馈时启动 | 独立发版 · 无需 `ACC-arch-09` |
-| **待定单** | 作品数据自动上传开关（如选 B） | `ACC-login-required-11` | 待定 | 定之前不开实现单 | 待所有者决定（§10） | 视决定评估 `ACC-arch-09` |
+| **单 6（可独立先发）** | 评论文字默认不上传、云端清理与发布机/插件同步开关 | `ACC-login-required-11` | `packages/core/src/commands.mjs`、`stats-push.mjs`、`stats-feedback.mjs`、`packages/cloud/src/stats.sql`、`stats-store.mjs`、`stats-api.mjs`、`packages/web/public/system.html`、`packages/cli/src/maker-stats.mjs`、隐私政策评论段与对应单测 | 账号名/账号组/标题/播放等作品数据照常同步不加开关；发布机本机采集与显示评论不变；不升 `stats.db` 的 `user_version`；先上云端与隐私页再发客户端 | 无（可独立先于单 2–4 发版） | 独立发版（云端先行） · **需 `ACC-arch-09`** |
 
 ---
 
@@ -361,12 +406,11 @@
   2. 不禁止未登录时的安装、更新（含自动更新）、卸载（含 `--purge`）或诊断，登录页直接显示本机根数据目录；
   3. 发布机对任一已登录角色都放行；不关闭用户已配过的自建中转；
   4. 原账号重新登录后沿用既有 24 小时补发规则（`ACC-relogin-03`），不新增过点一律退回确认的步骤；
-  5. 不新增设备数上限或登录频率限制；不强制自填 TikTok 应用凭证的用户改用云端内置授权。
+  5. 不新增设备数上限或登录频率限制；不强制自填 TikTok 应用凭证的用户改用云端内置授权；
+  6. 评论同步默认为关是数据最小化保护，用户可在发布机系统页随时开启或关闭，不影响本机采集和查看评论。
 
 ---
 
-## 10. 待所有者决定的问题（定之前不开对应实现单）
+## 10. 待所有者决定的问题
 
-| # | 问题 | 选项与后果 |
-|---|---|---|
-| **1** | **强制登录后，作品标题、播放数据和评论文字会自动传到 `hifabu.com`，现在没有关闭开关。要保持这样吗？**（对应 `ACC-login-required-11`，定之前不开实现单） | - **选项 A**：保持自动上传。以前不想上传的人可以不登录，强制登录后不再有免登录选项；隐私页按 §6.1 直说。<br>- **选项 B**：加一个「不上传作品数据」开关。多做一个设置；关掉后在另一台电脑上看不到作品数据。 |
+**无。** 所有者 2027-01-02 已对「必须登录」「退出/换号隔离」「作品数据与评论同步」全部拍板，当前方案无未决事项。
